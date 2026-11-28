@@ -49,6 +49,12 @@ struct ComposerEditor {
     char           *text;      /* snapshot the tokens point into */
     GArray         *tokens;    /* Token */
     SymbolTable    *symbols;
+    int             n_chars;   /* characters in `text` */
+    /* characters edited since the last re-lex (current coordinates);
+     * dirty_lo > dirty_hi = nothing, retag_all = everything */
+    int             dirty_lo, dirty_hi;
+    gboolean        retag_all;
+    GtkTextMark    *bracket_marks[2];   /* where the bracket tag is now */
 
     Completion     *completion;
     guint           update_id;
@@ -70,6 +76,7 @@ struct ComposerEditor {
     gboolean             viz_mode;
     GHashTable          *viz;           /* name -> Viz* */
     GtkTextTag          *viz_tag;       /* reserves space under a closing brace */
+    GPtrArray           *viz_marks;     /* GtkTextMark at each line carrying viz_tag */
     guint                viz_layout_id;
     guint                playhead_tick;  /* redraws the view while something plays */
     GtkAdjustment       *vadj, *hadj;   /* ref'd: we disconnect from them on destroy */
@@ -79,6 +86,7 @@ struct ComposerEditor {
 
 static void schedule_viz_layout(ComposerEditor *ed);
 static void viz_snapshot(ComposerEditor *ed, GtkSnapshot *snapshot);
+static void editor_teardown(ComposerEditor *ed);
 
 /* ------------------------------------------------------------------ */
 /*  The text view: a GtkTextView that also draws the //viz panels in    */
@@ -114,8 +122,19 @@ static void composer_text_view_size_allocate(GtkWidget *w, int width, int height
     if (ed && ed->sighelp) sighelp_present(ed->sighelp);
 }
 
+/* Everything attached to the view goes while the view is still alive.
+ * (The parameter-hint popover in particular: GtkTextView's dispose can't
+ * remove a child it didn't add itself and loops for ever warning about it.) */
+static void composer_text_view_dispose(GObject *o)
+{
+    ComposerEditor *ed = g_object_get_data(o, "composer-editor");
+    if (ed) editor_teardown(ed);
+    G_OBJECT_CLASS(composer_text_view_parent_class)->dispose(o);
+}
+
 static void composer_text_view_class_init(ComposerTextViewClass *k)
 {
+    G_OBJECT_CLASS(k)->dispose = composer_text_view_dispose;
     GTK_TEXT_VIEW_CLASS(k)->snapshot_layer = composer_text_view_snapshot_layer;
     GTK_WIDGET_CLASS(k)->size_allocate = composer_text_view_size_allocate;
 }
@@ -126,33 +145,132 @@ static void composer_text_view_init(ComposerTextView *self) { (void)self; }
 /*  Highlighting                                                        */
 /* ------------------------------------------------------------------ */
 
+/* Tags only change where tokens changed. Removing and re-applying tags
+ * across the whole buffer would make GTK re-lay out every line (the theme's
+ * bold/italic tags affect text size), which is what made typing slow. */
+static gboolean same_span(const Token *a, const Token *b, int shift)
+{
+    return a->char_start + shift == b->char_start && a->char_length == b->char_length;
+}
+
+static void retag_range(ComposerEditor *ed, int from, int to)
+{
+    GtkTextIter a, b;
+    gtk_text_buffer_get_iter_at_offset(ed->buffer, &a, from);
+    gtk_text_buffer_get_iter_at_offset(ed->buffer, &b, to);
+    for (int c = 0; c < TOK_COUNT; c++)
+        gtk_text_buffer_remove_tag(ed->buffer, ed->tags[c], &a, &b);
+}
+
+static void tag_token(ComposerEditor *ed, const Token *t)
+{
+    if (t->category == TOK_PLAIN) return;
+    GtkTextIter a, b;
+    gtk_text_buffer_get_iter_at_offset(ed->buffer, &a, t->char_start);
+    b = a;
+    gtk_text_iter_forward_chars(&b, t->char_length);
+    gtk_text_buffer_apply_tag(ed->buffer, ed->tags[t->category], &a, &b);
+}
+
+static void retag_token(ComposerEditor *ed, const Token *old, const Token *t)
+{
+    GtkTextIter a, b;
+    gtk_text_buffer_get_iter_at_offset(ed->buffer, &a, t->char_start);
+    b = a;
+    gtk_text_iter_forward_chars(&b, t->char_length);
+    if (old->category != TOK_PLAIN)
+        gtk_text_buffer_remove_tag(ed->buffer, ed->tags[old->category], &a, &b);
+    tag_token(ed, t);
+}
+
 static void relex(ComposerEditor *ed)
 {
     GtkTextIter start, end;
     gtk_text_buffer_get_bounds(ed->buffer, &start, &end);
 
+    GArray *old = ed->tokens;
+    int old_chars = ed->n_chars;
     g_free(ed->text);
-    if (ed->tokens)
-        g_array_unref(ed->tokens);
     symbols_free(ed->symbols);
-
     ed->text    = gtk_text_buffer_get_text(ed->buffer, &start, &end, TRUE);
+    ed->n_chars = gtk_text_buffer_get_char_count(ed->buffer);
     ed->tokens  = lexer_tokenize(ed->lang, ed->text, -1);
-    ed->symbols = symbols_scan(ed->lang, ed->text, ed->tokens);
+    ed->symbols = symbols_scan(ed->lang, ed->text, ed->tokens);   /* may recolour identifiers */
 
-    for (int c = 0; c < TOK_COUNT; c++)
-        gtk_text_buffer_remove_tag(ed->buffer, ed->tags[c], &start, &end);
+    const Token *n = (const Token *)ed->tokens->data;
+    int nn = (int)ed->tokens->len;
 
-    const Token *t = (const Token *)ed->tokens->data;
-    GtkTextIter a, b;
-    for (guint i = 0; i < ed->tokens->len; i++) {
-        if (t[i].category == TOK_PLAIN)
-            continue;
-        gtk_text_buffer_get_iter_at_offset(ed->buffer, &a, t[i].char_start);
-        b = a;
-        gtk_text_iter_forward_chars(&b, t[i].char_length);
-        gtk_text_buffer_apply_tag(ed->buffer, ed->tags[t[i].category], &a, &b);
+    if (!old || ed->retag_all) {
+        retag_range(ed, 0, ed->n_chars);
+        for (int i = 0; i < nn; i++) tag_token(ed, &n[i]);
+    } else {
+        const Token *o = (const Token *)old->data;
+        int no = (int)old->len, shift = ed->n_chars - old_chars;
+
+        /* tokens at the same place before the edit, and after it (shifted) */
+        int p = 0;
+        while (p < no && p < nn && same_span(&o[p], &n[p], 0)) p++;
+        int q = 0;
+        while (q < no - p && q < nn - p && same_span(&o[no - 1 - q], &n[nn - 1 - q], shift)) q++;
+
+        /* the changed stretch, widened to whatever was edited and to whole tokens */
+        int lo = p > 0 ? n[p - 1].char_start + n[p - 1].char_length : 0;
+        int hi = q > 0 ? n[nn - q].char_start : ed->n_chars;
+        if (ed->dirty_lo <= ed->dirty_hi) { lo = MIN(lo, ed->dirty_lo); hi = MAX(hi, ed->dirty_hi); }
+        lo = CLAMP(lo, 0, ed->n_chars);
+        hi = CLAMP(hi, lo, ed->n_chars);
+        int a = 0;
+        while (a < nn && n[a].char_start + n[a].char_length <= lo) a++;
+        int b = nn;
+        while (b > a && n[b - 1].char_start >= hi) b--;
+        if (a < nn) lo = MIN(lo, n[a].char_start);
+        if (b > a)  hi = MAX(hi, n[b - 1].char_start + n[b - 1].char_length);
+
+        if (hi > lo) retag_range(ed, lo, hi);
+        for (int i = a; i < b; i++) tag_token(ed, &n[i]);
+
+        /* same place but a new colour (e.g. a typedef appeared): just those */
+        for (int i = 0; i < MIN(p, a); i++)
+            if (o[i].category != n[i].category) retag_token(ed, &o[i], &n[i]);
+        for (int k = 0; k < q; k++) {
+            int i = nn - 1 - k;
+            if (i < b) break;
+            if (o[no - 1 - k].category != n[i].category) retag_token(ed, &o[no - 1 - k], &n[i]);
+        }
     }
+    if (old) g_array_unref(old);
+    ed->dirty_lo = G_MAXINT; ed->dirty_hi = -1;
+    ed->retag_all = FALSE;
+}
+
+/* Keep track of what was edited, so relex() can retag exactly that. */
+static void on_insert_text(GtkTextBuffer *buf, GtkTextIter *loc, const char *text, int len, gpointer data)
+{
+    (void)buf;
+    ComposerEditor *ed = data;
+    int o = gtk_text_iter_get_offset(loc), n = (int)g_utf8_strlen(text, len);
+    if (ed->dirty_lo <= ed->dirty_hi) {
+        if (ed->dirty_lo > o)  ed->dirty_lo += n;
+        if (ed->dirty_hi >= o) ed->dirty_hi += n;
+    }
+    ed->dirty_lo = MIN(ed->dirty_lo, o);
+    ed->dirty_hi = MAX(ed->dirty_hi, o + n);
+}
+
+static int map_delete(int x, int a, int b) { return x <= a ? x : x >= b ? x - (b - a) : a; }
+
+static void on_delete_range(GtkTextBuffer *buf, GtkTextIter *s, GtkTextIter *e, gpointer data)
+{
+    (void)buf;
+    ComposerEditor *ed = data;
+    int a = gtk_text_iter_get_offset(s), b = gtk_text_iter_get_offset(e);
+    if (a > b) { int t = a; a = b; b = t; }
+    if (ed->dirty_lo <= ed->dirty_hi) {
+        ed->dirty_lo = map_delete(ed->dirty_lo, a, b);
+        ed->dirty_hi = map_delete(ed->dirty_hi, a, b);
+    }
+    ed->dirty_lo = MIN(ed->dirty_lo, a);
+    ed->dirty_hi = MAX(ed->dirty_hi, a);
 }
 
 /* ------------------------------------------------------------------ */
@@ -181,11 +299,25 @@ static char bracket_char(ComposerEditor *ed, int index)
     return strchr("()[]{}", c) ? c : 0;
 }
 
+static void clear_brackets(ComposerEditor *ed)
+{
+    for (int k = 0; k < 2; k++) {
+        GtkTextMark *m = ed->bracket_marks[k];
+        if (!m || gtk_text_mark_get_deleted(m)) continue;
+        GtkTextIter a, b;
+        gtk_text_buffer_get_iter_at_mark(ed->buffer, &a, m);
+        b = a;
+        gtk_text_iter_forward_char(&b);
+        gtk_text_buffer_remove_tag(ed->buffer, ed->bracket_tag, &a, &b);
+        gtk_text_buffer_delete_mark(ed->buffer, m);
+        ed->bracket_marks[k] = NULL;
+    }
+}
+
 static void update_brackets(ComposerEditor *ed)
 {
-    GtkTextIter start, end, cursor;
-    gtk_text_buffer_get_bounds(ed->buffer, &start, &end);
-    gtk_text_buffer_remove_tag(ed->buffer, ed->bracket_tag, &start, &end);
+    GtkTextIter cursor;
+    clear_brackets(ed);
     if (!ed->tokens)
         return;
 
@@ -221,6 +353,7 @@ static void update_brackets(ComposerEditor *ed)
         gtk_text_buffer_get_iter_at_offset(ed->buffer, &a, t->char_start);
         gtk_text_buffer_get_iter_at_offset(ed->buffer, &b, t->char_start + 1);
         gtk_text_buffer_apply_tag(ed->buffer, ed->bracket_tag, &a, &b);
+        ed->bracket_marks[k] = gtk_text_buffer_create_mark(ed->buffer, NULL, &a, TRUE);
     }
 }
 
@@ -871,9 +1004,32 @@ static gboolean viz_layout(gpointer data)
     ComposerEditor *ed = data;
     ed->viz_layout_id = 0;
 
-    GtkTextIter s, e;
-    gtk_text_buffer_get_bounds(ed->buffer, &s, &e);
-    gtk_text_buffer_remove_tag(ed->buffer, ed->viz_tag, &s, &e);
+    /* the lines that should carry a panel, in order */
+    GArray *want = g_array_new(FALSE, FALSE, sizeof(int));
+    if (ed->viz_mode)
+        for (int i = 0; i < ed->n_funcs; i++)
+            if (ed->funcs[i].viz) g_array_append_val(want, ed->funcs[i].end_line);
+
+    /* nothing moved: leave the tags alone (touching them re-lays out the text) */
+    gboolean same = want->len == ed->viz_marks->len;
+    for (guint i = 0; same && i < want->len; i++) {
+        GtkTextIter it;
+        gtk_text_buffer_get_iter_at_mark(ed->buffer, &it, g_ptr_array_index(ed->viz_marks, i));
+        same = gtk_text_iter_get_line(&it) == g_array_index(want, int, i);
+    }
+    if (!same) {
+        for (guint i = 0; i < ed->viz_marks->len; i++) {
+            GtkTextMark *m = g_ptr_array_index(ed->viz_marks, i);
+            GtkTextIter a, b;
+            gtk_text_buffer_get_iter_at_mark(ed->buffer, &a, m);
+            gtk_text_iter_set_line_offset(&a, 0);
+            b = a;
+            if (!gtk_text_iter_ends_line(&b)) gtk_text_iter_forward_to_line_end(&b);
+            gtk_text_buffer_remove_tag(ed->buffer, ed->viz_tag, &a, &b);
+        }
+        g_ptr_array_set_size(ed->viz_marks, 0);
+    }
+    g_array_unref(want);
 
     GHashTableIter hi;
     gpointer key, val;
@@ -886,11 +1042,13 @@ static gboolean viz_layout(gpointer data)
             if (!ed->funcs[i].viz) continue;
             Viz *v = viz_get(ed, ed->funcs[i].name);
             v->end_line = ed->funcs[i].end_line;
+            if (same) continue;
             GtkTextIter a, b;
             gtk_text_buffer_get_iter_at_line(ed->buffer, &a, v->end_line);
             b = a;
             if (!gtk_text_iter_ends_line(&b)) gtk_text_iter_forward_to_line_end(&b);
             gtk_text_buffer_apply_tag(ed->buffer, ed->viz_tag, &a, &b);
+            g_ptr_array_add(ed->viz_marks, gtk_text_buffer_create_mark(ed->buffer, NULL, &a, TRUE));
         }
     }
     gtk_widget_queue_draw(GTK_WIDGET(ed->view));
@@ -921,6 +1079,7 @@ static void editor_free(gpointer data)
     if (ed->viz_layout_id)
         g_source_remove(ed->viz_layout_id);
     g_hash_table_unref(ed->viz);
+    g_ptr_array_unref(ed->viz_marks);
     g_free(ed->busy_fn);
     g_free(ed->playing_fn);
     g_object_unref(ed->buffer);
@@ -934,10 +1093,8 @@ static void editor_free(gpointer data)
     g_free(ed);
 }
 
-static void on_destroy(GtkWidget *w, gpointer data)
+static void editor_teardown(ComposerEditor *ed)
 {
-    (void)w;
-    ComposerEditor *ed = data;
     g_signal_handlers_disconnect_by_data(ed->buffer, ed);
     g_signal_handlers_disconnect_by_data(ed->vadj, ed);
     g_signal_handlers_disconnect_by_data(ed->hadj, ed);
@@ -995,6 +1152,8 @@ ComposerEditor *composer_editor_new(const Language *lang)
     gtk_widget_set_cursor_from_name(ed->gutter, "default");
 
     ed->viz = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, viz_free);
+    ed->viz_marks = g_ptr_array_new();   /* marks belong to the buffer */
+    ed->dirty_lo = G_MAXINT; ed->dirty_hi = -1;
     ed->viz_tag = gtk_text_buffer_create_tag(ed->buffer, "viz-space",
                                              "pixels-below-lines", VIZ_HEIGHT + VIZ_GAP, NULL);
 
@@ -1015,6 +1174,8 @@ ComposerEditor *composer_editor_new(const Language *lang)
     theme_add_listener(on_theme_changed, ed);
 
     g_signal_connect(ed->buffer, "changed", G_CALLBACK(on_changed), ed);
+    g_signal_connect(ed->buffer, "insert-text", G_CALLBACK(on_insert_text), ed);
+    g_signal_connect(ed->buffer, "delete-range", G_CALLBACK(on_delete_range), ed);
     g_signal_connect_after(ed->buffer, "insert-text", G_CALLBACK(on_insert_text_after), ed);
     g_signal_connect(ed->buffer, "mark-set", G_CALLBACK(on_mark_set), ed);
 
@@ -1032,7 +1193,6 @@ ComposerEditor *composer_editor_new(const Language *lang)
     g_signal_connect(focus, "leave", G_CALLBACK(on_focus_leave), ed);
     gtk_widget_add_controller(GTK_WIDGET(ed->view), focus);
 
-    g_signal_connect(ed->scroller, "destroy", G_CALLBACK(on_destroy), ed);
     g_object_set_data_full(G_OBJECT(ed->scroller), "composer-editor", ed, editor_free);
 
     ed->text_dirty = TRUE;
@@ -1047,6 +1207,7 @@ GtkTextView   *composer_editor_view(ComposerEditor *ed)   { return ed->view; }
 void composer_editor_set_text(ComposerEditor *ed, const char *text)
 {
     completion_hide(ed->completion);
+    ed->retag_all = TRUE;
     gtk_text_buffer_begin_irreversible_action(ed->buffer);
     gtk_text_buffer_set_text(ed->buffer, text, -1);
     gtk_text_buffer_end_irreversible_action(ed->buffer);

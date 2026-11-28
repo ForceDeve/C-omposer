@@ -1,4 +1,4 @@
-#include <composer.h>
+#include <cm7.h>
 
 /*
  * Test functions.

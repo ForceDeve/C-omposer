@@ -2,7 +2,7 @@
  * source.h — reading a song's source text: translating the language's
  * extras into C, finding its functions, and building it into a runner.
  *
- * Shared by the command-line compiler (composerc) and the editor, so both
+ * Shared by the command-line compiler (cm7) and the editor, so both
  * run code exactly the same way.
  */
 #pragma once

@@ -21,7 +21,7 @@ struct Sidebar {
 static void show_project(Sidebar *s, const char *dir);
 
 static const char *audio_ext[] = { ".wav", ".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aiff", ".aif", NULL };
-static const char *code_ext[]  = { ".cmp", ".c", ".h", ".txt", ".md", ".ini", NULL };
+static const char *code_ext[]  = { ".cm7", ".c", ".h", ".txt", ".md", ".ini", NULL };
 
 static gboolean has_ext(const char *name, const char **exts)
 {
@@ -161,7 +161,7 @@ static void bind_row(GtkSignalListItemFactory *f, GtkListItem *item, gpointer da
     gtk_image_set_from_icon_name(GTK_IMAGE(icon),
         dir ? "folder-symbolic"
         : sidebar_is_audio(name) ? "audio-x-generic-symbolic"
-        : g_str_has_suffix(name, ".cmp") ? "text-x-script-symbolic"
+        : g_str_has_suffix(name, ".cm7") ? "text-x-script-symbolic"
         : "text-x-generic-symbolic");
     gtk_label_set_text(GTK_LABEL(label), name);
     gtk_widget_set_tooltip_text(expander, sidebar_is_audio(name)

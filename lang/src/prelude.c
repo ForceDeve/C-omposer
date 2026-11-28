@@ -1,7 +1,7 @@
 /*
- * prelude.c — the language's built-in functions (see composer.h).
+ * prelude.c — the language's built-in functions (see cm7.h).
  */
-#include "composer.h"
+#include "cm7.h"
 
 #include <stdarg.h>
 
@@ -12,18 +12,18 @@ void tempo(double bpm)
     if (bpm > 1 && bpm < 2000) audio.bpm = bpm;
 }
 
-uint32_t composer_ms(double ms)
+uint32_t cm7_ms(double ms)
 {
     return (uint32_t)(ms / 1000.0 * audio.bpm / 60.0 * TICKS_PER_BEAT + 0.5);
 }
 
-uint32_t composer_seconds(double s) { return composer_ms(s * 1000.0); }
+uint32_t cm7_seconds(double s) { return cm7_ms(s * 1000.0); }
 
 void play(sound s)  { song_play(&the_song, s); }
 void layer(sound s) { song_layer(&the_song, s); }
 void rest(uint32_t ticks) { song_rest(&the_song, ticks); }
 
-sound composer_take_song(void)
+sound cm7_take_song(void)
 {
     sound s = the_song.mix;
     if (the_song.cursor > s.length) {           /* trailing rest() counts */
@@ -115,8 +115,8 @@ chord chord_of(int count, ...)
     return c;
 }
 
-note  composer_default_note(void)  { return 60; }
-chord composer_default_chord(void) { return chord_of(3, 60, 64, 67); }
+note  cm7_default_note(void)  { return 60; }
+chord cm7_default_chord(void) { return chord_of(3, 60, 64, 67); }
 
 /* ---- the runner -------------------------------------------------- */
 
@@ -126,7 +126,7 @@ static int usage(const char *exe)
     return 2;
 }
 
-int composer_run(int argc, char **argv, const composer_entry *entries, int n)
+int cm7_run(int argc, char **argv, const cm7_entry *entries, int n)
 {
     if (argc >= 2 && !strcmp(argv[1], "list")) {
         for (int i = 0; i < n; i++) printf("%s\n", entries[i].name);

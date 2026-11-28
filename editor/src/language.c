@@ -371,9 +371,9 @@ static const char *const number_units[] = {
 static const char *const aggregate_keywords[] = { "struct", "union", NULL };
 static const char *const member_access[]      = { ".", "->", NULL };
 
-static const Language composer_language = {
-    .name                  = "C-omposer",
-    .file_extension        = "cmp",
+static const Language cm7_language = {
+    .name                  = "Cm7",
+    .file_extension        = "cm7",
 
     .line_comment          = "//",
     .block_comment_start   = "/*",
@@ -414,7 +414,7 @@ static const Language composer_language = {
 
 const Language *language_get(void)
 {
-    return &composer_language;
+    return &cm7_language;
 }
 
 /* ------------------------------------------------------------------ */

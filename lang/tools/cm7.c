@@ -1,11 +1,11 @@
 /*
- * composerc — the command-line compiler.
+ * cm7 — the command-line compiler.
  *
- *   composerc song.csus                 render main() to song.mp3
- *   composerc song.csus -o song.wav     any format: wav mp3 flac ogg opus m4a
- *   composerc song.csus --call chorus   render one function on its own
- *   composerc song.csus --list          show the playable functions
- *   composerc song.csus --emit-c        print the generated C
+ *   cm7 song.cm7                 render main() to song.mp3
+ *   cm7 song.cm7 -o song.wav     any format: wav mp3 flac ogg opus m4a
+ *   cm7 song.cm7 --call chorus   render one function on its own
+ *   cm7 song.cm7 --list          show the playable functions
+ *   cm7 song.cm7 --emit-c        print the generated C
  *
  * Write songs in any editor; this turns them into audio files.
  */
@@ -36,7 +36,7 @@ static char *read_file(const char *path)
 static int usage(void)
 {
     fprintf(stderr,
-            "usage: composerc <song> [-o out.mp3] [--call function] [--list] [--emit-c]\n");
+            "usage: cm7 <song> [-o out.mp3] [--call function] [--list] [--emit-c]\n");
     return 2;
 }
 
@@ -54,7 +54,7 @@ int main(int argc, char **argv)
     }
     if (!in) return usage();
     char *text = read_file(in);
-    if (!text) { fprintf(stderr, "composerc: cannot read %s: %s\n", in, strerror(errno)); return 1; }
+    if (!text) { fprintf(stderr, "cm7: cannot read %s: %s\n", in, strerror(errno)); return 1; }
 
     if (emit) {
         char *c = src_harness(text, in);
@@ -72,8 +72,8 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    char dir[] = "/tmp/composerc_XXXXXX";
-    if (!mkdtemp(dir)) { perror("composerc"); free(text); return 1; }
+    char dir[] = "/tmp/cm7_XXXXXX";
+    if (!mkdtemp(dir)) { perror("cm7"); free(text); return 1; }
     char exe[sizeof dir + 16];
     snprintf(exe, sizeof exe, "%s/song", dir);
 
@@ -84,7 +84,7 @@ int main(int argc, char **argv)
     free(text);
 
     char default_out[4096];
-    if (!out) {                                 /* song.csus -> song.mp3 */
+    if (!out) {                                 /* song.cm7 -> song.mp3 */
         snprintf(default_out, sizeof default_out, "%s", in);
         char *dot = strrchr(default_out, '.');
         char *slash = strrchr(default_out, '/');
@@ -106,7 +106,7 @@ int main(int argc, char **argv)
         rc = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
         if (rc == 0) printf("wrote %s\n", out);
     } else {
-        fprintf(stderr, "composerc: build failed\n");
+        fprintf(stderr, "cm7: build failed\n");
         rc = 1;
     }
 
