@@ -26,7 +26,16 @@ struct Runner {
     char         *cwd;
 };
 
-typedef struct { RunnerBuildDone done; gpointer data; } Waiter;
+typedef struct { RunnerBuildDone done; gpointer data; GDestroyNotify free_data; } Waiter;
+
+static void drop_waiters(GArray *waiters)
+{
+    for (guint i = 0; i < waiters->len; i++) {
+        Waiter *w = &g_array_index(waiters, Waiter, i);
+        if (w->free_data) w->free_data(w->data);
+    }
+    g_array_set_size(waiters, 0);
+}
 
 /* ------------------------------------------------------------------ */
 
@@ -59,6 +68,7 @@ static void runner_clear(gpointer data)
     g_free(r->dir); g_free(r->exe); g_free(r->cwd);
     g_free(r->built_hash); g_free(r->built_log);
     g_free(r->pending_text); g_free(r->pending_label);
+    drop_waiters(r->pending_waiters);
     g_array_unref(r->pending_waiters);
     g_clear_object(&r->cancel);
 }
@@ -121,6 +131,7 @@ static void build_finished(GObject *src, GAsyncResult *res, gpointer user)
             Waiter *w = &g_array_index(j->waiters, Waiter, i);
             w->done(j->ok, j->log ? j->log : "", w->data);
         }
+        g_array_set_size(j->waiters, 0);
         if (r->pending_text) {
             char *t = r->pending_text, *l = r->pending_label;
             GArray *waiters = r->pending_waiters;
@@ -130,6 +141,8 @@ static void build_finished(GObject *src, GAsyncResult *res, gpointer user)
             g_array_unref(waiters);
             g_free(t); g_free(l);
         }
+    } else {
+        drop_waiters(j->waiters);
     }
 }
 
@@ -142,12 +155,13 @@ static void build_job_free(gpointer p)
     g_free(j);
 }
 
-typedef struct { RunnerBuildDone done; gpointer data; char *log; Runner *r; } Cached;
+typedef struct { RunnerBuildDone done; gpointer data; GDestroyNotify free_data; char *log; Runner *r; } Cached;
 
 static gboolean cached_done(gpointer p)
 {
     Cached *c = p;
     if (!g_cancellable_is_cancelled(c->r->cancel)) c->done(TRUE, c->log, c->data);
+    else if (c->free_data) c->free_data(c->data);
     runner_unref(c->r);
     g_free(c->log);
     g_free(c);
@@ -165,7 +179,7 @@ static void start_build(Runner *r, const char *text, const char *label, GArray *
         for (guint i = 0; i < waiters->len; i++) {
             Waiter *w = &g_array_index(waiters, Waiter, i);
             Cached *c = g_new0(Cached, 1);
-            *c = (Cached){ w->done, w->data, g_strdup(r->built_log), runner_ref(r) };
+            *c = (Cached){ w->done, w->data, w->free_data, g_strdup(r->built_log), runner_ref(r) };
             g_idle_add(cached_done, c);
         }
         g_free(hash);
@@ -192,10 +206,11 @@ static void start_build(Runner *r, const char *text, const char *label, GArray *
     g_object_unref(task);
 }
 
-void runner_build(Runner *r, const char *text, const char *label, RunnerBuildDone done, gpointer data)
+void runner_build(Runner *r, const char *text, const char *label,
+                  RunnerBuildDone done, gpointer data, GDestroyNotify free_data)
 {
     GArray *one = g_array_new(FALSE, FALSE, sizeof(Waiter));
-    Waiter w = { done, data };
+    Waiter w = { done, data, free_data };
     g_array_append_val(one, w);
     start_build(r, text, label, one);
     g_array_unref(one);
@@ -210,6 +225,7 @@ typedef struct {
     char   *path;
     RunnerRenderDone done;
     gpointer data;
+    GDestroyNotify free_data;
 } RenderJob;
 
 static void render_finished(GObject *src, GAsyncResult *res, gpointer user)
@@ -222,6 +238,8 @@ static void render_finished(GObject *src, GAsyncResult *res, gpointer user)
     if (!g_cancellable_is_cancelled(j->r->cancel)) {
         if (err && !out) out = g_strdup(err->message);
         j->done(ok, out ? out : "", j->path, j->data);
+    } else if (j->free_data) {
+        j->free_data(j->data);
     }
     g_clear_error(&err);
     g_free(out);
@@ -230,7 +248,8 @@ static void render_finished(GObject *src, GAsyncResult *res, gpointer user)
     g_free(j);
 }
 
-void runner_render(Runner *r, const char *function, const char *path, RunnerRenderDone done, gpointer data)
+void runner_render(Runner *r, const char *function, const char *path,
+                   RunnerRenderDone done, gpointer data, GDestroyNotify free_data)
 {
     GError *err = NULL;
     GSubprocessLauncher *l = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
@@ -243,7 +262,7 @@ void runner_render(Runner *r, const char *function, const char *path, RunnerRend
         return;
     }
     RenderJob *j = g_new0(RenderJob, 1);
-    *j = (RenderJob){ runner_ref(r), g_strdup(path), done, data };
+    *j = (RenderJob){ runner_ref(r), g_strdup(path), done, data, free_data };
     g_subprocess_communicate_utf8_async(p, NULL, r->cancel, render_finished, j);
     g_object_unref(p);
 }

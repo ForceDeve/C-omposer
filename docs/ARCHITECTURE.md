@@ -113,8 +113,8 @@ need either translator rules or, eventually, the real parser/interpreter.
 
 | File | Job |
 |---|---|
-| `main.c` | The window: header bar (▶ / 🔨 / ■, ☰ menu), open/save, templates, output panel, export, run modes, sidebar wiring, actions & shortcuts (`composer_window_new` :1166). Biggest file; a candidate for splitting. |
-| `editor.c` / `.h` | The code widget (`ComposerEditor`): `GtkTextView` subclass, the per-change update (re-lex → symbols → tags → brackets → gutter → completion), auto-indent/pairs, gutter with line numbers and ▶, `//viz` panels drawn in the text layer. |
+| `main.c` | The window: tabs (`Doc` = one tab: editor, file, runner, export path; `Window` = header bar, output, status bar, sidebar, run mode), open/save, unsaved-changes prompts, templates, export, run modes, actions & shortcuts (`window_new`, `doc_new`). Only the visible tab does live work. |
+| `editor.c` / `.h` | The code widget (`ComposerEditor`): `GtkTextView` subclass, the per-change update (re-lex → symbols → tags → brackets → gutter → completion), auto-indent/pairs, gutter with line numbers and ▶, `//viz` panels drawn in the text layer. Highlighting is re-lexed in full but **re-tagged only where tokens changed**: touching tags across the whole buffer makes GTK re-lay out every line (the theme's bold/italic tags affect text size). Everything attached to the view is torn down in the view's `dispose`. |
 | `lexer.c` | Table-driven tokenizer: reads only `Language` (no hard-coded keywords). |
 | `tokens.h` | Token categories (`TOK_KEYWORD`, `TOK_NOTE`, …). Add one here + a style in `theme.c`. |
 | `language.c` | ★ The syntax tables (above). |
@@ -138,6 +138,8 @@ rebuilds and re-renders every `//viz` function so the panels stay live.
 ```sh
 cmake -B build -G Ninja && cmake --build build
 (cd build && ctest)                     # test_music, test_audio, test_source
+xvfb-run -a ./build/editor/test_tabs    # the window code: tabs, prompts, closing
+xvfb-run -a ./build/editor/bench_editor # timings: open, type, move the cursor
 ./build/editor/C_omposer
 ./build/lang/cm7 song.cm7 -o song.mp3
 ```

@@ -9,8 +9,9 @@
 
 ## Using the editor
 
+- **Tabs**: every file opens in a tab of the same window (an already-open file is just focused; an untouched template tab is reused). Ctrl+N/Ctrl+T new tab, Ctrl+W close, Ctrl+PgUp/PgDn or Ctrl+Tab switch, Alt+1…9 jump, middle-click closes, drag to reorder. Unsaved tabs ask before closing. *☰ → New window* (Ctrl+Shift+N) for a second window.
 - **Header bar**: **▶** runs `main()` live in the interpreter (F5); **🔨** compiles the song to an audio file and plays it (Ctrl+B; asks where once, *☰ → Export audio as…* to change; mp3, wav, flac, ogg, opus or m4a by extension); **■** stops. The lit button is the current mode: in interpreter mode `//viz` panels and background visuals stay live as you type.
-- **Templates** live in *☰ → New from template*: *Basic C program* (the default), *Test functions*, and your own. *Save this file as a template…* adds one to `~/.config/c-omposer/templates/`. Unsaved work is never replaced: a template opens in a new window instead.
+- **Templates** live in *☰ → New from template*: *Basic C program* (the default), *Test functions*, and your own. *Save this file as a template…* adds one to `~/.config/c-omposer/templates/`. Unsaved work is never replaced: a template opens in a new tab instead.
 - **▶ in the margin** plays any function on its own: no arguments, or only `note`/`chord` arguments (played with C4 / a C major chord). Functions returning a `part`, `note` or `chord` are played with a plain beep. Click ■ to stop.
 - **Output** panel: compiler errors (pointing at your file and line), `printf` output, render times.
 

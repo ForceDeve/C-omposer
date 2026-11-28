@@ -16,8 +16,8 @@ add_custom_command(
         DEPENDS ${TEMPLATE_FILES} ${CMAKE_CURRENT_SOURCE_DIR}/embed_templates.cmake
         COMMENT "Embedding editor templates")
 
-add_executable(C_omposer
-        src/main.c
+# Everything but main.c, so tests/benchmarks can drive the real widgets.
+add_library(composer_core STATIC
         src/editor.c
         src/completion.c
         src/symbols.c
@@ -32,8 +32,21 @@ add_executable(C_omposer
         src/prefs.c
         ${TEMPLATES_C}
 )
-target_link_libraries(C_omposer PRIVATE PkgConfig::GTK4 cm7_runtime)
-target_compile_options(C_omposer PRIVATE -Wall -Wextra)
-target_compile_definitions(C_omposer PRIVATE
+target_link_libraries(composer_core PUBLIC PkgConfig::GTK4 cm7_runtime)
+target_include_directories(composer_core PUBLIC src)
+target_compile_options(composer_core PRIVATE -Wall -Wextra)
+target_compile_definitions(composer_core PUBLIC
         COMPOSER_THEME_DIR="${CMAKE_CURRENT_SOURCE_DIR}/themes"
         COMPOSER_ICON_DIR="${CMAKE_CURRENT_SOURCE_DIR}/icons")
+
+add_executable(C_omposer src/main.c)
+target_link_libraries(C_omposer PRIVATE composer_core)
+target_compile_options(C_omposer PRIVATE -Wall -Wextra)
+
+# Timing of the editor's hot paths (needs a display: xvfb-run works).
+add_executable(bench_editor tests/bench_editor.c)
+target_link_libraries(bench_editor PRIVATE composer_core)
+
+# The window code itself: tabs, unsaved-changes prompts, closing (needs a display).
+add_executable(test_tabs tests/test_tabs.c)
+target_link_libraries(test_tabs PRIVATE composer_core)

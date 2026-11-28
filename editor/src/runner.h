@@ -21,10 +21,14 @@ const char *runner_dir(Runner *r);           /* scratch directory for renders */
 /* Songs run in this folder (the project), so load_sample("samples/x.wav") works. */
 void        runner_set_cwd(Runner *r, const char *dir);
 
-void runner_build(Runner *r, const char *text, const char *label, RunnerBuildDone done, gpointer data);
+/* `done` gets `data` and owns it from then on. If the runner is freed first,
+ * `done` is never called and `free_data` (may be NULL) releases `data`. */
+void runner_build(Runner *r, const char *text, const char *label,
+                  RunnerBuildDone done, gpointer data, GDestroyNotify free_data);
 
 /* Render one function of the last successful build to `path`. */
-void runner_render(Runner *r, const char *function, const char *path, RunnerRenderDone done, gpointer data);
+void runner_render(Runner *r, const char *function, const char *path,
+                   RunnerRenderDone done, gpointer data, GDestroyNotify free_data);
 
 /* Play an audio file (stops anything already playing). */
 gboolean runner_play(Runner *r, const char *path, RunnerPlayDone done, gpointer data, char **error);
