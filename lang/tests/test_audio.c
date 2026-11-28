@@ -147,7 +147,7 @@ static void test_wav_roundtrip(void)
         s.l[i] = 0.5f * sinf(i * 0.05f);
         s.r[i] = -0.25f * sinf(i * 0.031f);
     }
-    char path[] = "/tmp/composer_test_XXXXXX.wav";
+    char path[] = "/tmp/cm7_test_XXXXXX.wav";
     int fd = mkstemps(path, 4);
     if (fd >= 0) close(fd);
     CHECK(sound_save(&s, path) == 0, "save wav");
@@ -284,7 +284,7 @@ static void test_export_formats(void)
     if (system("command -v ffmpeg >/dev/null 2>&1") != 0) { printf("  (ffmpeg not found, skipping mp3)\n"); return; }
     sound s = sound_new(9600);
     for (uint32_t i = 0; i < s.frames; i++) s.l[i] = s.r[i] = 0.5f * sinf(i * 0.06f);
-    char path[] = "/tmp/composer_test_XXXXXX.mp3";
+    char path[] = "/tmp/cm7_test_XXXXXX.mp3";
     int fd = mkstemps(path, 4);
     if (fd >= 0) close(fd);
     CHECK(sound_save(&s, path) == 0, "mp3 export");

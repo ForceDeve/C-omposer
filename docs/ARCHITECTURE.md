@@ -1,0 +1,143 @@
+# How Cm7 and C-omposer work (and where to change things)
+
+**Cm7** is the language (source files `.cm7`, compiler `cm7`, prelude `cm7.h`).
+**C-omposer** is the GTK4 editor for it. Both live in this repo:
+
+```
+lang/      Cm7: runtime library (cm7_runtime), the translator, the cm7 CLI, tests
+editor/    C-omposer: the GTK editor (links cm7_runtime for scanning/building)
+```
+
+## Status (2026-11-28)
+
+| Piece | State |
+|---|---|
+| Music types (`note`, `scale`, `chord`, EDO tunings) | Done, tested (`test_music`). |
+| Sound engine (synth, drums, sampler/chopper, effects, export) | Done, tested (`test_audio`). |
+| Prelude (`play`, `beep`, `synth`, `pattern`, …) | Done: `lang/include/cm7.h` + `lang/src/prelude.c`. |
+| "Compiler" | **Not a real compiler yet.** Cm7 source is translated to C line-for-line (note literals and units only) and built with gcc against `cm7_runtime`. Anything that is valid C (plus those extras) works; anything else is a gcc error. |
+| Interpreter | **Not started.** Editor "interpreter mode" is the same gcc build, re-run on every edit (cached by text hash). |
+| `cm7` CLI | Works: `cm7 song.cm7 -o song.mp3`, `--call fn`, `--list`, `--emit-c`. |
+| Editor | Highlighting, completion, parameter hints, ▶ per function, `//viz` waveform panels, projects sidebar, themes, templates, visualizer backgrounds. |
+| Live audio output | None: everything renders to a file and plays it via `pw-play`/`paplay`/`aplay`. |
+
+### Known drift between the editor and the language
+
+The editor's word list (`editor/src/language.c`) was written before the runtime, so a few entries
+highlight/complete but **don't exist** when you build:
+
+- types `duration`, `tempo`, `time_sig`, `instrument`, `track`, `melody`
+- keywords `repeat { }`, `parallel { }`, `section { }` (the translator doesn't know them; `repeat(sound, n)` the *function* does exist)
+- constants `MAJ MIN DIM AUG SUS2 SUS4 DOM7 MAJ7 MIN7`, `WHOLE HALF QUARTER EIGHTH SIXTEENTH`
+- units `hz`, `st`, `ct` are coloured but not translated; `bar`/`bars` *are* translated but not coloured
+
+Either implement them in `lang/` or delete them from the table; that's a design call.
+
+## The pipeline: what happens to a `.cm7` file
+
+```
+song.cm7
+  │  src_scan_functions()   lang/src/source.c:273   finds top-level functions, return types,
+  │                                                 note/chord params, "//viz" markers
+  │  src_translate()        lang/src/source.c:103   C4 → 60, 2b → BEATS(2), 3bars → BARS(3),
+  │                                                 250ms → MS(250), 2s → SECONDS(2), 120bpm → 120
+  │  src_harness()          lang/src/source.c:379   #include <cm7.h>, your code (main renamed),
+  │                                                 one wrapper per playable function, a runner main()
+  │  src_build()            lang/src/source.c:427   gcc -std=gnu2x … libcm7_runtime.a -lm
+  ▼
+runner executable:   ./runner list            → playable function names
+                     ./runner call fn out.wav → cm7_run() (lang/src/prelude.c:129) renders fn, limits to −1 dBTP, saves
+```
+
+The CLI (`lang/tools/cm7.c`) and the editor (`editor/src/runner.c`) both drive exactly this; the
+editor just does it in a background thread and caches the build. Each function render is its own
+process, so a crashing song can't take the editor down.
+
+A function is **playable** (gets a ▶ / can be `--call`ed) if it has no parameters or only `note`/`chord`
+ones (filled with C4 / C major). What its return value turns into: `sound` as is, `part` → beep,
+`note`/`chord` → beep, `void`/other → whatever it `play()`ed.
+
+## Where types and functions are defined
+
+There are **two layers**, and adding something to the language usually touches both:
+
+1. **What really exists** (the compiler/runtime): `lang/include/*.h` + `lang/src/*.c`
+2. **What the editor knows about** (colour, completion, hints, `.` members): `editor/src/language.c`
+
+### Layer 1: the runtime
+
+| Thing | Declared | Implemented |
+|---|---|---|
+| `note` (uint8_t), `scale`, `chord`, EDO functions, chord naming | `lang/include/music.h` (`note` :31, `scale` :122, `chord` :152) | `lang/src/music.c` |
+| `sound`, `part`, `synth_patch`, `drum_kit`, `sampler`, `song`, presets, effects | `lang/include/audio.h` (`sound` :66, `part` :107, `synth_patch` :172, `song` :275) | `audio_core.c` (sound/part/song/files), `synth.c`, `sampler.c`, `fx.c` |
+| Prelude: `play layer rest tempo beep beep_chord synth drum_machine load_sample pattern one_note one_chord chord_of mix then repeat` | `lang/include/cm7.h` | `lang/src/prelude.c` |
+| Note literals & units (`C4`, `2b`, `120bpm`) | — | `lang/src/source.c`: `note_literal()` :85, unit table :170 |
+| Playability rules, `//viz` | `lang/include/source.h` | `lang/src/source.c` |
+
+Every song is compiled with `#include <cm7.h>`, which pulls in `audio.h` and `music.h`, so **anything
+declared in those three headers is callable from Cm7**.
+
+### Layer 2: the editor's view of the language — `editor/src/language.c`
+
+- `words[]` (:130) — one row per keyword / type / built-in / constant:
+  `{ word, category, detail, doc, snippet, type, members }`.
+  - `detail` for a built-in is its signature, e.g. `"sound beep(note n, uint32_t length)"`; the
+    parameter-hint popup parses it, so write it as a real C prototype.
+  - `snippet`: `$0` = cursor, `\n` newline, `\t` indent.
+  - `members`: for types, a `LangMember` list (`scale_members` :31 etc.) shown after `.`/`->`.
+    Mirror the struct in `music.h`/`audio.h`.
+- `number_units[]` (:360) — which suffixes colour as units.
+- `cm7_language` (:374) — name, `.cm7` extension, comment/string style, note-literal rules,
+  indent, auto-pairs, completion trigger length.
+
+Your own `typedef`/`struct`/functions in a song are found automatically (`editor/src/symbols.c`); no table needed.
+
+### Recipes
+
+**Add a built-in function** (e.g. `sound arp(chord c, uint32_t step)`):
+1. Declare it in `lang/include/cm7.h`, implement it in `lang/src/prelude.c` (or in `audio.h`/`fx.c` if it's engine-level).
+2. Add a row in `words[]` with `TOK_BUILTIN`, signature as `detail`, return type as `type`.
+3. Optional: a test in `lang/tests/`.
+
+**Add a type**: define it in `music.h`/`audio.h` (behaviour in the matching `.c`), then a `TOK_MUSIC_TYPE` row + a `LangMember` list in `language.c`.
+
+**Add a constant**: `enum`/`#define` in a header, then a `CONST(...)` row.
+
+**Add a unit** (e.g. `440hz`): add the rewrite in `src_translate()`'s unit table (`source.c` :170) and make sure the suffix is in `number_units[]`.
+
+**Rename something / change syntax**: the editor side is just the tables. The language side is whatever
+`src_translate()` rewrites plus C itself; deeper syntax changes (new keywords, `fn` instead of `void`)
+need either translator rules or, eventually, the real parser/interpreter.
+
+## How the editor works
+
+| File | Job |
+|---|---|
+| `main.c` | The window: header bar (▶ / 🔨 / ■, ☰ menu), open/save, templates, output panel, export, run modes, sidebar wiring, actions & shortcuts (`composer_window_new` :1166). Biggest file; a candidate for splitting. |
+| `editor.c` / `.h` | The code widget (`ComposerEditor`): `GtkTextView` subclass, the per-change update (re-lex → symbols → tags → brackets → gutter → completion), auto-indent/pairs, gutter with line numbers and ▶, `//viz` panels drawn in the text layer. |
+| `lexer.c` | Table-driven tokenizer: reads only `Language` (no hard-coded keywords). |
+| `tokens.h` | Token categories (`TOK_KEYWORD`, `TOK_NOTE`, …). Add one here + a style in `theme.c`. |
+| `language.c` | ★ The syntax tables (above). |
+| `symbols.c` | Finds your typedefs/structs/enums/#defines/variables/functions for colouring & completion. |
+| `completion.c` | Completion popup, incl. `a.b->c` member chains. |
+| `sighelp.c` | Parameter-hint popup inside `( )`. |
+| `runner.c` | Background build (thread + hash cache), render (subprocess `runner call fn out.wav`), playback. |
+| `theme.c` / `theme.h` | ★ Colours & fonts: built-in defaults (`default_styles` :24) + INI theme loader (format in `theme.h`). |
+| `themes/*.ini` | Bundled themes; yours go in `~/.config/c-omposer/themes/`. |
+| `settings.c`, `prefs.c` | `~/.config/c-omposer/settings.ini` and the Preferences dialog. |
+| `sidebar.c` | Projects sidebar (folders, samples, snippets, drag & drop). |
+| `visuals.c` | Optional background image / audio visualizers (off = zero cost). |
+| `templates/*.cm7` | "New from template"; embedded at build time (list them in `editor/CMakeLists.txt` `TEMPLATE_NAMES`). |
+
+**Run modes** (`main.c`): *Compiler* (🔨, Ctrl+B) builds, renders `main()` to your chosen file and plays it.
+*Interpreter* (▶, F5) builds and plays `main()`; while this mode is on, each edit (50 ms debounce)
+rebuilds and re-renders every `//viz` function so the panels stay live.
+
+## Build & test
+
+```sh
+cmake -B build -G Ninja && cmake --build build
+(cd build && ctest)                     # test_music, test_audio, test_source
+./build/editor/C_omposer
+./build/lang/cm7 song.cm7 -o song.mp3
+```

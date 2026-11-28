@@ -48,7 +48,7 @@ int main(void)
 
     /* scanning functions */
     const char *src =
-        "#include <composer.h>\n"                        /* 0 */
+        "#include <cm7.h>\n"                        /* 0 */
         "typedef struct { int a; } thing;\n"             /* 1 */
         "static sound beat(void) {\n"                    /* 2 */
         "    if (1) { }\n"                               /* 3 */

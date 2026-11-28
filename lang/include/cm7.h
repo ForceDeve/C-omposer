@@ -1,5 +1,5 @@
 /*
- * composer.h — the language prelude: everything a song can use without
+ * cm7.h — the language prelude: everything a song can use without
  * declaring it. Every song is built with this included.
  *
  *     int main(void) {
@@ -26,10 +26,10 @@
 /* ---- time ------------------------------------------------------- */
 
 void     tempo(double bpm);               /* from here on               */
-uint32_t composer_ms(double ms);          /* ticks at the current tempo */
-uint32_t composer_seconds(double s);
-#define MS(x)      composer_ms(x)         /* 250ms -> MS(250)           */
-#define SECONDS(x) composer_seconds(x)    /* 2s    -> SECONDS(2)        */
+uint32_t cm7_ms(double ms);          /* ticks at the current tempo */
+uint32_t cm7_seconds(double s);
+#define MS(x)      cm7_ms(x)         /* 250ms -> MS(250)           */
+#define SECONDS(x) cm7_seconds(x)    /* 2s    -> SECONDS(2)        */
 
 /* ---- the song ---------------------------------------------------- */
 
@@ -64,9 +64,9 @@ static inline sound repeat(sound s, int times) { return sound_repeat(s, times); 
 typedef struct {
     const char *name;
     sound (*call)(void);
-} composer_entry;
+} cm7_entry;
 
-note  composer_default_note(void);        /* C4, for functions taking a note   */
-chord composer_default_chord(void);       /* C major, for functions taking one */
-sound composer_take_song(void);           /* what play() collected            */
-int   composer_run(int argc, char **argv, const composer_entry *entries, int n);
+note  cm7_default_note(void);        /* C4, for functions taking a note   */
+chord cm7_default_chord(void);       /* C major, for functions taking one */
+sound cm7_take_song(void);           /* what play() collected            */
+int   cm7_run(int argc, char **argv, const cm7_entry *entries, int n);

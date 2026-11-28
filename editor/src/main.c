@@ -47,7 +47,7 @@ typedef struct {
 static GList *all_windows;          /* ComposerWindow*: settings apply to every window */
 static GList *all_windows_for_templates(void) { return all_windows; }
 
-/* Templates, generated at build time from the .cmp files in editor/templates. */
+/* Templates, generated at build time from the .cm7 files in editor/templates. */
 extern const char TEMPLATE_basic[];
 extern const char TEMPLATE_test_functions[];
 
@@ -161,7 +161,7 @@ static GtkFileDialog *make_dialog(ComposerWindow *w, const char *title)
     gtk_file_dialog_set_title(d, title);
     GtkFileFilter *f = gtk_file_filter_new();
     char *pattern = g_strdup_printf("*.%s", language_get()->file_extension);
-    gtk_file_filter_set_name(f, "C-omposer files");
+    gtk_file_filter_set_name(f, "Cm7 source");
     gtk_file_filter_add_pattern(f, pattern);
     GListStore *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
     g_list_store_append(filters, f);
@@ -244,7 +244,7 @@ static void show_chooser(ComposerWindow *w, gboolean save)
         save ? "_Save" : "_Open", "_Cancel");
     GtkFileFilter *f = gtk_file_filter_new();
     char *pattern = g_strdup_printf("*.%s", language_get()->file_extension);
-    gtk_file_filter_set_name(f, "C-omposer files");
+    gtk_file_filter_set_name(f, "Cm7 source");
     gtk_file_filter_add_pattern(f, pattern);
     gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(d), f);
     GtkFileFilter *all = gtk_file_filter_new();
@@ -303,7 +303,7 @@ static void act_new(GSimpleAction *a, GVariant *p, gpointer data)
     composer_window_new(w->app, NULL);         /* starts from the basic template */
 }
 
-/* Your own templates: ~/.config/c-omposer/templates/<name>.cmp */
+/* Your own templates: ~/.config/c-omposer/templates/<name>.cm7 */
 static char *user_template_dir(void)
 {
     char *dir = settings_dir();
@@ -365,7 +365,7 @@ static void fill_template_menu(GMenu *m)
     GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
     const char *f;
     while (d && (f = g_dir_read_name(d)))
-        if (g_str_has_suffix(f, ".cmp")) g_ptr_array_add(names, g_strdup(f));
+        if (g_str_has_suffix(f, ".cm7")) g_ptr_array_add(names, g_strdup(f));
     if (d) g_dir_close(d);
     g_ptr_array_sort(names, by_string);
     for (guint i = 0; i < names->len; i++) {
@@ -413,7 +413,7 @@ static void save_template_now(GtkWidget *button, gpointer data)
             if (*c == '/' || *c == '\\' || *c == ' ') *c = '_';
         char *dir = user_template_dir();
         g_mkdir_with_parents(dir, 0755);
-        char *file = g_strconcat(clean, ".cmp", NULL);
+        char *file = g_strconcat(clean, ".cm7", NULL);
         char *path = g_build_filename(dir, file, NULL);
         char *text = composer_editor_get_text(tp->w->editor);
         GError *err = NULL;
@@ -452,7 +452,7 @@ static void act_save_template(GSimpleAction *a, GVariant *p, gpointer data)
     gtk_label_set_xalign(GTK_LABEL(label), 0);
     gtk_label_set_wrap(GTK_LABEL(label), TRUE);
     tp->entry = gtk_entry_new();
-    char *base = w->file ? g_file_get_basename(w->file) : g_strdup("my template.cmp");
+    char *base = w->file ? g_file_get_basename(w->file) : g_strdup("my template.cm7");
     char *dot = strrchr(base, '.');
     if (dot) *dot = '\0';
     gtk_editable_set_text(GTK_EDITABLE(tp->entry), base);
@@ -714,7 +714,7 @@ static void export_rendered(gboolean ok, const char *out, const char *path, gpoi
     output_append(w, out);
     if (ok) {
         char *label = source_label(w);
-        char *msg = g_strdup_printf("Wrote %s\n(from a terminal: composerc %s -o %s)", path, label, path);
+        char *msg = g_strdup_printf("Wrote %s\n(from a terminal: cm7 %s -o %s)", path, label, path);
         output_append(w, msg);
         set_status(w, "Compiled");
         g_free(msg); g_free(label);
@@ -1045,7 +1045,7 @@ static void side_project_changed(const char *dir, gpointer data)
     }
 }
 
-/* A new project: samples/, snippets/ and a main.cmp to start from. */
+/* A new project: samples/, snippets/ and a main.cm7 to start from. */
 static void create_project(ComposerWindow *w, const char *dir)
 {
     const char *sub[] = { "samples", "snippets" };
@@ -1054,10 +1054,10 @@ static void create_project(ComposerWindow *w, const char *dir)
         g_mkdir_with_parents(p, 0755);
         g_free(p);
     }
-    char *main_file = g_build_filename(dir, "main.cmp", NULL);
+    char *main_file = g_build_filename(dir, "main.cm7", NULL);
     if (!g_file_test(main_file, G_FILE_TEST_EXISTS))
         g_file_set_contents(main_file, templates[0].text, -1, NULL);
-    char *snippet = g_build_filename(dir, "snippets", "four_on_the_floor.cmp", NULL);
+    char *snippet = g_build_filename(dir, "snippets", "four_on_the_floor.cm7", NULL);
     if (!g_file_test(snippet, G_FILE_TEST_EXISTS))
         g_file_set_contents(snippet,
             "sound four_on_the_floor(void) {\n"

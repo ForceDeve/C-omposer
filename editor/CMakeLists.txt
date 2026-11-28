@@ -6,7 +6,7 @@ set(TEMPLATE_NAMES basic test_functions)
 set(TEMPLATES_C ${CMAKE_CURRENT_BINARY_DIR}/templates_data.c)
 set(TEMPLATE_FILES)
 foreach(name ${TEMPLATE_NAMES})
-    list(APPEND TEMPLATE_FILES ${CMAKE_CURRENT_SOURCE_DIR}/templates/${name}.cmp)
+    list(APPEND TEMPLATE_FILES ${CMAKE_CURRENT_SOURCE_DIR}/templates/${name}.cm7)
 endforeach()
 string(REPLACE ";" "\;" TEMPLATE_NAMES_ARG "${TEMPLATE_NAMES}")
 add_custom_command(
@@ -32,7 +32,7 @@ add_executable(C_omposer
         src/prefs.c
         ${TEMPLATES_C}
 )
-target_link_libraries(C_omposer PRIVATE PkgConfig::GTK4 lang_music)
+target_link_libraries(C_omposer PRIVATE PkgConfig::GTK4 cm7_runtime)
 target_compile_options(C_omposer PRIVATE -Wall -Wextra)
 target_compile_definitions(C_omposer PRIVATE
         COMPOSER_THEME_DIR="${CMAKE_CURRENT_SOURCE_DIR}/themes"
