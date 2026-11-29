@@ -30,6 +30,7 @@ add_library(composer_core STATIC
         src/sidebar.c
         src/visuals.c
         src/prefs.c
+        src/runinfo.c
         ${TEMPLATES_C}
 )
 target_link_libraries(composer_core PUBLIC PkgConfig::GTK4 cm7_runtime)
@@ -50,3 +51,19 @@ target_link_libraries(bench_editor PRIVATE composer_core)
 # The window code itself: tabs, unsaved-changes prompts, closing (needs a display).
 add_executable(test_tabs tests/test_tabs.c)
 target_link_libraries(test_tabs PRIVATE composer_core)
+
+# Opens a song in the editor, waits for live renders, saves a PNG (needs a display).
+add_executable(screenshot tests/screenshot.c)
+target_link_libraries(screenshot PRIVATE composer_core)
+
+# What the "." popup offers, typed into the real editor (needs a display).
+add_executable(test_completion tests/test_completion.c)
+target_link_libraries(test_completion PRIVATE composer_core)
+
+# `cmake --install` puts the editor, its icon and a menu entry in place, so
+# docks/taskbars (Wayland ones especially, which go by the .desktop file)
+# show the logo too.
+install(TARGETS C_omposer RUNTIME DESTINATION bin)
+install(FILES icons/hicolor/scalable/apps/dev.composer.CComposer.svg
+        DESTINATION share/icons/hicolor/scalable/apps)
+install(FILES data/dev.composer.CComposer.desktop DESTINATION share/applications)

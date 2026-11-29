@@ -33,7 +33,23 @@ typedef struct {
     char      *state;        /* "rendering…", an error, ... or NULL */
     gint64     play_start;   /* monotonic µs, 0 = not playing */
     int        end_line;     /* line of the closing brace, -1 = not shown */
+    gboolean   wave, midi;   /* which panels it has: //viz, //midi */
+    EditorNote *notes;       /* //midi: what was played */
+    int        n_notes;
+    double     midi_seconds;
+    gboolean   has_midi;     /* a render has reported its notes */
 } Viz;
+
+/* //show: the values one line reported, anchored to the line by a mark. */
+typedef struct { double at; char *name, *text; } ShowVal;
+typedef struct {
+    GtkTextMark *mark;
+    int          gen;
+    char        *function;   /* the render they came from */
+    GPtrArray   *vals;       /* ShowVal*, in the order they happened */
+} ShowLine;
+typedef struct { int line; graphene_rect_t r; } ShowPill;   /* drawn this frame (for tooltips) */
+#define MAX_SHOWS 256
 
 struct ComposerEditor {
     const Language *lang;
@@ -75,8 +91,16 @@ struct ComposerEditor {
     char                *playing_fn;
     gboolean             viz_mode;
     GHashTable          *viz;           /* name -> Viz* */
-    GtkTextTag          *viz_tag;       /* reserves space under a closing brace */
-    GPtrArray           *viz_marks;     /* GtkTextMark at each line carrying viz_tag */
+    GtkTextTag          *panel_tags[2]; /* reserve space for 1 or 2 panels under a closing brace */
+    GPtrArray           *viz_marks;     /* GtkTextMark at each line carrying a panel tag */
+    GArray              *viz_counts;    /* panels on that line */
+    src_show             src_shows[MAX_SHOWS];   /* the //show lines in the text */
+    int                  n_src_shows;
+    GPtrArray           *show_lines;    /* ShowLine* */
+    int                  show_gen;
+    GArray              *pills;         /* ShowPill */
+    gint64               play_start;    /* when playing_fn started (µs) */
+    double               play_length;   /* how long the playhead/live values need updating */
     guint                viz_layout_id;
     guint                playhead_tick;  /* redraws the view while something plays */
     GtkAdjustment       *vadj, *hadj;   /* ref'd: we disconnect from them on destroy */
@@ -470,6 +494,9 @@ static gboolean update_idle(gpointer data)
     if (ed->text_dirty) {
         relex(ed);
         ed->n_funcs = src_scan_functions(ed->text, ed->funcs, MAX_FUNCS);
+        int had = ed->n_src_shows;
+        ed->n_src_shows = src_scan_shows(ed->text, ed->src_shows, MAX_SHOWS);
+        if (had || ed->n_src_shows) gtk_widget_queue_draw(GTK_WIDGET(ed->view));
         ed->text_dirty = FALSE;
         schedule_viz_layout(ed);
     }
@@ -884,7 +911,7 @@ static void on_gutter_motion(GtkEventControllerMotion *m, double x, double y, gp
 static void viz_free(gpointer p)
 {
     Viz *v = p;
-    g_free(v->lo); g_free(v->hi); g_free(v->state);
+    g_free(v->lo); g_free(v->hi); g_free(v->state); g_free(v->notes);
     g_free(v);
 }
 
@@ -958,10 +985,302 @@ static void draw_viz(cairo_t *cr, int w, int h, Viz *v)
 #undef FG
 }
 
+/* ---- //midi: piano roll ---------------------------------------------- */
+
+static void draw_card(cairo_t *cr, int w, int h, const GdkRGBA *fg)
+{
+    double r = 6;
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, w - r - 0.5, r + 0.5, r, -G_PI / 2, 0);
+    cairo_arc(cr, w - r - 0.5, h - r - 0.5, r, 0, G_PI / 2);
+    cairo_arc(cr, r + 0.5, h - r - 0.5, r, G_PI / 2, G_PI);
+    cairo_arc(cr, r + 0.5, r + 0.5, r, G_PI, 3 * G_PI / 2);
+    cairo_close_path(cr);
+    cairo_set_source_rgba(cr, fg->red, fg->green, fg->blue, 0.05);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, fg->red, fg->green, fg->blue, 0.14);
+    cairo_set_line_width(cr, 1);
+    cairo_stroke(cr);
+}
+
+static void pitch_label(double pitch, char *buf, size_t size)
+{
+    static const char *pc[12] = { "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B" };
+    int p = (int)floor(pitch + 0.5);
+    g_snprintf(buf, size, "%s%d", pc[((p % 12) + 12) % 12], (int)floor(p / 12.0) - 1);
+}
+
+static void draw_midi(cairo_t *cr, int w, int h, Viz *v, double elapsed)
+{
+    GdkRGBA fg;
+    if (!gdk_rgba_parse(&fg, theme_get()->foreground)) gdk_rgba_parse(&fg, "#ffffff");
+    draw_card(cr, w, h, &fg);
+    PangoLayout *layout = pango_cairo_create_layout(cr);
+    PangoFontDescription *font = pango_font_description_from_string("Sans 8");
+    pango_layout_set_font_description(layout, font);
+    pango_font_description_free(font);
+
+    double seconds = v->midi_seconds, lo = 1e9, hi = -1e9;
+    int tones = 0, drums = 0, samples = 0;
+    for (int i = 0; i < v->n_notes; i++) {
+        const EditorNote *n = &v->notes[i];
+        seconds = MAX(seconds, n->start + n->length);
+        if (n->kind == EDITOR_DRUM) drums++;
+        else if (n->kind == EDITOR_SAMPLE) samples++;
+        else { tones++; lo = MIN(lo, n->pitch); hi = MAX(hi, n->pitch); }
+    }
+    char info[160];
+    if (!v->has_midi) g_snprintf(info, sizeof info, "%s", v->state ? v->state : "MIDI: waiting for a render…");
+    else if (!v->n_notes) g_snprintf(info, sizeof info, "MIDI: no notes (plain audio)");
+    else {
+        char a[16] = "", b[16] = "";
+        if (tones) { pitch_label(lo, a, sizeof a); pitch_label(hi, b, sizeof b); }
+        g_snprintf(info, sizeof info, "MIDI · %d note%s%s%s%s%s%s", tones, tones == 1 ? "" : "s",
+                   tones ? " · " : "", a, tones ? "–" : "", b,
+                   drums ? " · drums" : "");
+        if (samples) g_strlcat(info, samples == 1 ? " · 1 sample" : " · samples", sizeof info);
+    }
+    pango_layout_set_text(layout, info, -1);
+    cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.6);
+    cairo_move_to(cr, 10, 3);
+    pango_cairo_show_layout(cr, layout);
+
+    if (v->has_midi && v->n_notes && seconds > 0) {
+        double x0 = 8, ww = w - 16;
+        double top = 18, bottom = h - 5;
+        double sample_lane = samples ? 11 : 0, drum_lane = drums ? 10 : 0;
+        double ptop = top + sample_lane + (samples ? 2 : 0), pbot = bottom - drum_lane - (drums ? 2 : 0);
+        if (tones) { lo = floor(lo) - 1; hi = ceil(hi) + 1; }
+        double span = MAX(hi - lo, 12), row = (pbot - ptop) / span;
+#define X(t) (x0 + ww * (t) / seconds)
+#define Y(p) (pbot - ((p) - lo) * row)
+        if (tones) {                                         /* a faint line at every C */
+            cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.07);
+            for (double c = ceil(lo / 12) * 12; c <= hi; c += 12) {
+                cairo_rectangle(cr, x0, Y(c) - 0.5, ww, 1);
+                cairo_fill(cr);
+            }
+        }
+        for (int i = 0; i < v->n_notes; i++) {
+            const EditorNote *n = &v->notes[i];
+            double x = X(n->start), wd = MAX(1.5, X(n->start + n->length) - x - 0.5);
+            double a = 0.45 + 0.55 * CLAMP(n->velocity, 1, 127) / 127.0;
+            switch (n->kind) {
+            case EDITOR_SAMPLE:                              /* "this is a sample": a bar with its name */
+                cairo_set_source_rgba(cr, 0.78, 0.47, 0.92, 0.30);
+                cairo_rectangle(cr, x, top, wd, sample_lane);
+                cairo_fill(cr);
+                cairo_save(cr);
+                cairo_rectangle(cr, x, top, wd, sample_lane);
+                cairo_clip(cr);
+                {
+                    PangoLayout *l2 = pango_cairo_create_layout(cr);
+                    PangoFontDescription *f2 = pango_font_description_from_string("Sans 6.5");
+                    pango_layout_set_font_description(l2, f2);
+                    pango_font_description_free(f2);
+                    pango_layout_set_text(l2, n->label[0] ? n->label : "sample", -1);
+                    cairo_set_source_rgba(cr, 0.95, 0.85, 1.0, 0.95);
+                    cairo_move_to(cr, x + 3, top - 1);
+                    pango_cairo_show_layout(cr, l2);
+                    g_object_unref(l2);
+                }
+                cairo_restore(cr);
+                break;
+            case EDITOR_DRUM:
+                cairo_set_source_rgba(cr, 0.90, 0.60, 0.30, a);
+                cairo_rectangle(cr, x, bottom - drum_lane, MIN(wd, 3), drum_lane);
+                cairo_fill(cr);
+                break;
+            default: {
+                double y = Y(n->pitch), hh = CLAMP(row * 0.9, 5, 10), r = MIN(2, hh / 2);
+                if (n->kind == EDITOR_SAMPLE_NOTE) cairo_set_source_rgba(cr, 0.78, 0.47, 0.92, a);
+                else                               cairo_set_source_rgba(cr, 0.38, 0.69, 0.94, a);
+                cairo_new_sub_path(cr);                      /* a rounded note */
+                cairo_arc(cr, x + wd - r, y - hh / 2 + r, r, -G_PI / 2, 0);
+                cairo_arc(cr, x + wd - r, y + hh / 2 - r, r, 0, G_PI / 2);
+                cairo_arc(cr, x + r, y + hh / 2 - r, r, G_PI / 2, G_PI);
+                cairo_arc(cr, x + r, y - hh / 2 + r, r, G_PI, 3 * G_PI / 2);
+                cairo_close_path(cr);
+                cairo_fill(cr);
+            } }
+        }
+        if (elapsed >= 0 && elapsed <= seconds) {             /* playhead */
+            cairo_set_source_rgba(cr, 0.9, 0.75, 0.48, 0.95);
+            cairo_set_line_width(cr, 1.5);
+            cairo_move_to(cr, X(elapsed), top); cairo_line_to(cr, X(elapsed), bottom); cairo_stroke(cr);
+        }
+#undef X
+#undef Y
+    }
+    g_object_unref(layout);
+}
+
+/* ---- //show: values at the end of their line -------------------------- */
+
+static ShowLine *show_line_at(ComposerEditor *ed, int line)
+{
+    for (guint i = 0; i < ed->show_lines->len; i++) {
+        ShowLine *sl = g_ptr_array_index(ed->show_lines, i);
+        GtkTextIter it;
+        gtk_text_buffer_get_iter_at_mark(ed->buffer, &it, sl->mark);
+        if (gtk_text_iter_get_line(&it) == line) return sl;
+    }
+    return NULL;
+}
+
+static double play_elapsed(ComposerEditor *ed)
+{
+    return ed->playing_fn && ed->play_start ? (g_get_monotonic_time() - ed->play_start) / 1e6 : -1;
+}
+
+/* What one name shows: its value, the value now (when playback moves
+ * through a loop), or "?" when it took several values with no timing. */
+static void show_value_text(ComposerEditor *ed, ShowLine *sl, const char *name, GString *out)
+{
+    ShowVal *first = NULL, *now = NULL;
+    int count = 0, distinct = 0;
+    gboolean timed = FALSE;
+    double elapsed = sl && sl->function && !g_strcmp0(sl->function, ed->playing_fn) ? play_elapsed(ed) : -1;
+    for (guint i = 0; sl && i < sl->vals->len; i++) {
+        ShowVal *v = g_ptr_array_index(sl->vals, i);
+        if (strcmp(v->name, name)) continue;
+        if (!first) { first = v; distinct = 1; }
+        else {
+            if (strcmp(v->text, first->text)) distinct = MAX(distinct, 2);
+            if (v->at != first->at) timed = TRUE;
+        }
+        if (elapsed >= 0 && v->at <= elapsed + 1e-6) now = v;
+        count++;
+    }
+    if (!first)              g_string_append_printf(out, "%s: not reached", name);
+    else if (distinct == 1) {
+        g_string_append_printf(out, "%s = %s", name, first->text);
+        if (count > 1) g_string_append_printf(out, "  (×%d)", count);
+    }
+    else if (timed && now)   g_string_append_printf(out, "%s = %s  ▸", name, now->text);
+    else                     g_string_append_printf(out, "%s = ?  %d values in a loop (hover to see them)", name, count);
+}
+
+static void shows_snapshot(ComposerEditor *ed, GtkSnapshot *snapshot)
+{
+    g_array_set_size(ed->pills, 0);
+    if (!ed->n_src_shows) return;
+    GdkRectangle vis;
+    gtk_text_view_get_visible_rect(ed->view, &vis);
+    GdkRGBA fg, warn = { 0.90, 0.75, 0.48, 1 };
+    if (!gdk_rgba_parse(&fg, theme_get()->foreground)) gdk_rgba_parse(&fg, "#ffffff");
+    int lines = gtk_text_buffer_get_line_count(ed->buffer);
+    /* only the visible lines: asking where an off-screen line is makes GTK lay it out */
+    GtkTextIter top_it, bottom_it;
+    gtk_text_view_get_line_at_y(ed->view, &top_it, vis.y, NULL);
+    gtk_text_view_get_line_at_y(ed->view, &bottom_it, vis.y + vis.height, NULL);
+    int first = gtk_text_iter_get_line(&top_it), last = gtk_text_iter_get_line(&bottom_it);
+
+    for (int k = 0; k < ed->n_src_shows; k++) {
+        const src_show *sh = &ed->src_shows[k];
+        if (sh->line >= lines || sh->line < first || sh->line > last) continue;
+        GtkTextIter it;
+        gtk_text_buffer_get_iter_at_line(ed->buffer, &it, sh->line);
+        if (!gtk_text_iter_ends_line(&it)) gtk_text_iter_forward_to_line_end(&it);
+        GdkRectangle loc;
+        gtk_text_view_get_iter_location(ed->view, &it, &loc);
+        if (loc.y > vis.y + vis.height || loc.y + loc.height < vis.y) continue;
+        double x = loc.x + 18, avail = vis.x + vis.width - x - 10;
+        if (avail < 80) continue;
+
+        GString *text = g_string_new(NULL);
+        gboolean warning = FALSE, dim = FALSE;
+        ShowLine *sl = show_line_at(ed, sh->line);
+        if (!sh->n_names) { g_string_append(text, "//show what? name it: //show x"); warning = TRUE; }
+        else if (!sh->placeable) { g_string_append(text, "//show needs a line that ends with ; or {"); warning = TRUE; }
+        else if (!sl) { g_string_append(text, ed->viz_mode ? "…" : "run ▶ to see"); dim = TRUE; }
+        else for (int n = 0; n < sh->n_names; n++) {
+            if (n) g_string_append(text, "     ");
+            show_value_text(ed, sl, sh->names[n], text);
+        }
+
+        PangoLayout *layout = gtk_widget_create_pango_layout(GTK_WIDGET(ed->view), text->str);
+        PangoFontDescription *font = pango_font_description_from_string("Sans 8.5");
+        pango_layout_set_font_description(layout, font);
+        pango_font_description_free(font);
+        pango_layout_set_width(layout, (int)((avail - 12) * PANGO_SCALE));
+        pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+        int tw, th;
+        pango_layout_get_pixel_size(layout, &tw, &th);
+        double ph = th + 2, py = loc.y + (loc.height - ph) / 2;
+        graphene_rect_t r = GRAPHENE_RECT_INIT(x, py, tw + 12, ph);
+        cairo_t *cr = gtk_snapshot_append_cairo(snapshot, &r);
+        const GdkRGBA *c = warning ? &warn : &fg;
+        double rad = ph / 2;
+        cairo_new_sub_path(cr);
+        cairo_arc(cr, x + tw + 12 - rad, py + rad, rad, -G_PI / 2, G_PI / 2);
+        cairo_arc(cr, x + rad, py + rad, rad, G_PI / 2, 3 * G_PI / 2);
+        cairo_close_path(cr);
+        cairo_set_source_rgba(cr, c->red, c->green, c->blue, 0.10);
+        cairo_fill(cr);
+        cairo_set_source_rgba(cr, c->red, c->green, c->blue, dim ? 0.45 : 0.80);
+        cairo_move_to(cr, x + 6, py + 1);
+        pango_cairo_show_layout(cr, layout);
+        cairo_destroy(cr);
+        g_object_unref(layout);
+        g_string_free(text, TRUE);
+        ShowPill pill = { sh->line, r };
+        g_array_append_val(ed->pills, pill);
+    }
+}
+
+/* Hovering a value: every value it took, and when. */
+static gboolean on_query_tooltip(GtkWidget *w, int x, int y, gboolean keyboard, GtkTooltip *tip, gpointer data)
+{
+    (void)w;
+    ComposerEditor *ed = data;
+    if (keyboard) return FALSE;
+    int bx, by;
+    gtk_text_view_window_to_buffer_coords(ed->view, GTK_TEXT_WINDOW_WIDGET, x, y, &bx, &by);
+    for (guint i = 0; i < ed->pills->len; i++) {
+        ShowPill *p = &g_array_index(ed->pills, ShowPill, i);
+        if (!graphene_rect_contains_point(&p->r, &GRAPHENE_POINT_INIT(bx, by))) continue;
+        ShowLine *sl = show_line_at(ed, p->line);
+        if (!sl || !sl->vals->len) return FALSE;
+        GString *t = g_string_new(NULL);
+        guint shown = MIN(sl->vals->len, 40);
+        for (guint k = 0; k < shown; k++) {
+            ShowVal *v = g_ptr_array_index(sl->vals, k);
+            g_string_append_printf(t, "%s%s = %s   (at %.2f s)", k ? "\n" : "", v->name, v->text, v->at);
+        }
+        if (sl->vals->len > shown) g_string_append_printf(t, "\n… %u more", sl->vals->len - shown);
+        gtk_tooltip_set_text(tip, t->str);
+        g_string_free(t, TRUE);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void show_line_free(gpointer p)
+{
+    ShowLine *sl = p;
+    if (!gtk_text_mark_get_deleted(sl->mark)) gtk_text_buffer_delete_mark(gtk_text_mark_get_buffer(sl->mark), sl->mark);
+    g_object_unref(sl->mark);
+    g_ptr_array_unref(sl->vals);
+    g_free(sl->function);
+    g_free(sl);
+}
+
+static void show_val_free(gpointer p)
+{
+    ShowVal *v = p;
+    g_free(v->name); g_free(v->text); g_free(v);
+}
+
+/* ---- panels ---------------------------------------------------------- */
+
+static int panels_of(const src_function *f) { return (f->viz ? 1 : 0) + (f->midi ? 1 : 0); }
+
 /* Drawn on every frame from the lines' current positions: nothing to keep
  * in sync when the text scrolls or changes. */
 static void viz_snapshot(ComposerEditor *ed, GtkSnapshot *snapshot)
 {
+    shows_snapshot(ed, snapshot);
     if (!ed->viz_mode) return;
     GdkRectangle vis;
     gtk_text_view_get_visible_rect(ed->view, &vis);
@@ -972,19 +1291,29 @@ static void viz_snapshot(ComposerEditor *ed, GtkSnapshot *snapshot)
     g_hash_table_iter_init(&hi, ed->viz);
     while (g_hash_table_iter_next(&hi, &key, &val)) {
         Viz *v = val;
-        if (v->end_line < 0 || v->end_line >= lines) continue;
+        int panels = (v->wave ? 1 : 0) + (v->midi ? 1 : 0);
+        if (v->end_line < 0 || v->end_line >= lines || !panels) continue;
         GtkTextIter it;
         int y, h;
         gtk_text_buffer_get_iter_at_line(ed->buffer, &it, v->end_line);
         gtk_text_view_get_line_yrange(ed->view, &it, &y, &h);
-        if (h < VIZ_HEIGHT) continue;               /* space not reserved (yet) */
-        int top = y + h - VIZ_HEIGHT - VIZ_GAP / 2, x = vis.x + 14;
-        if (top > vis.y + vis.height || top + VIZ_HEIGHT < vis.y) continue;
-        graphene_rect_t rect = GRAPHENE_RECT_INIT(x, top, width, VIZ_HEIGHT);
-        cairo_t *cr = gtk_snapshot_append_cairo(snapshot, &rect);
-        cairo_translate(cr, x, top);
-        draw_viz(cr, width, VIZ_HEIGHT, v);
-        cairo_destroy(cr);
+        int reserved = panels * (VIZ_HEIGHT + VIZ_GAP);
+        if (h < reserved) continue;                  /* space not reserved (yet) */
+        double elapsed = !g_strcmp0(ed->playing_fn, key) ? play_elapsed(ed) : -1;
+        int top = y + h - reserved + VIZ_GAP / 2, x = vis.x + 14;
+        for (int k = 0; k < 2; k++) {
+            gboolean is_wave = k == 0;
+            if (is_wave ? !v->wave : !v->midi) continue;
+            if (top <= vis.y + vis.height && top + VIZ_HEIGHT >= vis.y) {
+                graphene_rect_t rect = GRAPHENE_RECT_INIT(x, top, width, VIZ_HEIGHT);
+                cairo_t *cr = gtk_snapshot_append_cairo(snapshot, &rect);
+                cairo_translate(cr, x, top);
+                if (is_wave) draw_viz(cr, width, VIZ_HEIGHT, v);
+                else         draw_midi(cr, width, VIZ_HEIGHT, v, elapsed);
+                cairo_destroy(cr);
+            }
+            top += VIZ_HEIGHT + VIZ_GAP;
+        }
     }
 }
 
@@ -998,24 +1327,34 @@ static Viz *viz_get(ComposerEditor *ed, const char *name)
     return v;
 }
 
-/* Which functions have a panel, and the space reserved under them. */
+static void remove_panel_tags(ComposerEditor *ed, GtkTextIter *a, GtkTextIter *b)
+{
+    for (int k = 0; k < 2; k++) gtk_text_buffer_remove_tag(ed->buffer, ed->panel_tags[k], a, b);
+}
+
+/* Which functions have panels, and the space reserved under them. */
 static gboolean viz_layout(gpointer data)
 {
     ComposerEditor *ed = data;
     ed->viz_layout_id = 0;
 
-    /* the lines that should carry a panel, in order */
-    GArray *want = g_array_new(FALSE, FALSE, sizeof(int));
+    /* the lines that should carry panels, in order, and how many */
+    GArray *want = g_array_new(FALSE, FALSE, sizeof(int)), *count = g_array_new(FALSE, FALSE, sizeof(int));
     if (ed->viz_mode)
-        for (int i = 0; i < ed->n_funcs; i++)
-            if (ed->funcs[i].viz) g_array_append_val(want, ed->funcs[i].end_line);
+        for (int i = 0; i < ed->n_funcs; i++) {
+            int k = panels_of(&ed->funcs[i]);
+            if (!k) continue;
+            g_array_append_val(want, ed->funcs[i].end_line);
+            g_array_append_val(count, k);
+        }
 
     /* nothing moved: leave the tags alone (touching them re-lays out the text) */
     gboolean same = want->len == ed->viz_marks->len;
     for (guint i = 0; same && i < want->len; i++) {
         GtkTextIter it;
         gtk_text_buffer_get_iter_at_mark(ed->buffer, &it, g_ptr_array_index(ed->viz_marks, i));
-        same = gtk_text_iter_get_line(&it) == g_array_index(want, int, i);
+        same = gtk_text_iter_get_line(&it) == g_array_index(want, int, i)
+               && g_array_index(ed->viz_counts, int, i) == g_array_index(count, int, i);
     }
     if (!same) {
         for (guint i = 0; i < ed->viz_marks->len; i++) {
@@ -1025,11 +1364,14 @@ static gboolean viz_layout(gpointer data)
             gtk_text_iter_set_line_offset(&a, 0);
             b = a;
             if (!gtk_text_iter_ends_line(&b)) gtk_text_iter_forward_to_line_end(&b);
-            gtk_text_buffer_remove_tag(ed->buffer, ed->viz_tag, &a, &b);
+            remove_panel_tags(ed, &a, &b);
+            gtk_text_buffer_delete_mark(ed->buffer, m);
         }
         g_ptr_array_set_size(ed->viz_marks, 0);
+        g_array_set_size(ed->viz_counts, 0);
     }
     g_array_unref(want);
+    g_array_unref(count);
 
     GHashTableIter hi;
     gpointer key, val;
@@ -1039,16 +1381,20 @@ static gboolean viz_layout(gpointer data)
 
     if (ed->viz_mode) {
         for (int i = 0; i < ed->n_funcs; i++) {
-            if (!ed->funcs[i].viz) continue;
+            int k = panels_of(&ed->funcs[i]);
+            if (!k) continue;
             Viz *v = viz_get(ed, ed->funcs[i].name);
             v->end_line = ed->funcs[i].end_line;
+            v->wave = ed->funcs[i].viz;
+            v->midi = ed->funcs[i].midi;
             if (same) continue;
             GtkTextIter a, b;
             gtk_text_buffer_get_iter_at_line(ed->buffer, &a, v->end_line);
             b = a;
             if (!gtk_text_iter_ends_line(&b)) gtk_text_iter_forward_to_line_end(&b);
-            gtk_text_buffer_apply_tag(ed->buffer, ed->viz_tag, &a, &b);
+            gtk_text_buffer_apply_tag(ed->buffer, ed->panel_tags[k - 1], &a, &b);
             g_ptr_array_add(ed->viz_marks, gtk_text_buffer_create_mark(ed->buffer, NULL, &a, TRUE));
+            g_array_append_val(ed->viz_counts, k);
         }
     }
     gtk_widget_queue_draw(GTK_WIDGET(ed->view));
@@ -1080,6 +1426,9 @@ static void editor_free(gpointer data)
         g_source_remove(ed->viz_layout_id);
     g_hash_table_unref(ed->viz);
     g_ptr_array_unref(ed->viz_marks);
+    g_array_unref(ed->viz_counts);
+    g_ptr_array_unref(ed->show_lines);
+    g_array_unref(ed->pills);
     g_free(ed->busy_fn);
     g_free(ed->playing_fn);
     g_object_unref(ed->buffer);
@@ -1154,8 +1503,15 @@ ComposerEditor *composer_editor_new(const Language *lang)
     ed->viz = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, viz_free);
     ed->viz_marks = g_ptr_array_new();   /* marks belong to the buffer */
     ed->dirty_lo = G_MAXINT; ed->dirty_hi = -1;
-    ed->viz_tag = gtk_text_buffer_create_tag(ed->buffer, "viz-space",
-                                             "pixels-below-lines", VIZ_HEIGHT + VIZ_GAP, NULL);
+    ed->panel_tags[0] = gtk_text_buffer_create_tag(ed->buffer, "panel-space-1",
+                                                   "pixels-below-lines", VIZ_HEIGHT + VIZ_GAP, NULL);
+    ed->panel_tags[1] = gtk_text_buffer_create_tag(ed->buffer, "panel-space-2",
+                                                   "pixels-below-lines", 2 * (VIZ_HEIGHT + VIZ_GAP), NULL);
+    ed->viz_counts = g_array_new(FALSE, FALSE, sizeof(int));
+    ed->show_lines = g_ptr_array_new_with_free_func(show_line_free);
+    ed->pills = g_array_new(FALSE, FALSE, sizeof(ShowPill));
+    gtk_widget_set_has_tooltip(GTK_WIDGET(ed->view), TRUE);
+    g_signal_connect(ed->view, "query-tooltip", G_CALLBACK(on_query_tooltip), ed);
 
     ed->scroller = gtk_scrolled_window_new();
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(ed->scroller), GTK_WIDGET(ed->view));
@@ -1303,13 +1659,14 @@ void composer_editor_set_viz_audio(ComposerEditor *ed, const char *function,
     gtk_widget_queue_draw(GTK_WIDGET(ed->view));
 }
 
+/* Redraws while something plays: the waveform and MIDI playheads, and
+ * //show values that follow the song through a loop. */
 static gboolean playhead_tick(GtkWidget *w, GdkFrameClock *clock, gpointer data)
 {
     (void)clock;
     ComposerEditor *ed = data;
     gtk_widget_queue_draw(w);
-    Viz *v = ed->playing_fn ? g_hash_table_lookup(ed->viz, ed->playing_fn) : NULL;
-    if (!v || !v->play_start || (g_get_monotonic_time() - v->play_start) / 1e6 > v->seconds) {
+    if (!ed->playing_fn || play_elapsed(ed) > ed->play_length + 0.25) {
         ed->playhead_tick = 0;
         return G_SOURCE_REMOVE;
     }
@@ -1324,18 +1681,83 @@ void composer_editor_set_playing(ComposerEditor *ed, const char *function)
     }
     g_free(ed->playing_fn);
     ed->playing_fn = g_strdup(function);
+    ed->play_start = function ? g_get_monotonic_time() : 0;
+    ed->play_length = 0;
     if (function) {
+        /* anything that moves with the playback? */
         Viz *v = g_hash_table_lookup(ed->viz, function);
-        if (v && v->n) {
-            v->play_start = g_get_monotonic_time();
-            if (!ed->playhead_tick)
-                ed->playhead_tick = gtk_widget_add_tick_callback(GTK_WIDGET(ed->view), playhead_tick, ed, NULL);
+        if (v && v->n) { v->play_start = ed->play_start; ed->play_length = MAX(ed->play_length, v->seconds); }
+        if (v && v->has_midi && v->midi) ed->play_length = MAX(ed->play_length, v->midi_seconds);
+        for (guint i = 0; i < ed->show_lines->len; i++) {
+            ShowLine *sl = g_ptr_array_index(ed->show_lines, i);
+            if (g_strcmp0(sl->function, function)) continue;
+            for (guint k = 0; k < sl->vals->len; k++)
+                ed->play_length = MAX(ed->play_length, ((ShowVal *)g_ptr_array_index(sl->vals, k))->at);
         }
+        if (ed->play_length > 0 && !ed->playhead_tick)
+            ed->playhead_tick = gtk_widget_add_tick_callback(GTK_WIDGET(ed->view), playhead_tick, ed, NULL);
     }
     gtk_widget_queue_draw(GTK_WIDGET(ed->view));
     gtk_widget_queue_draw(ed->gutter);
 }
 
+void composer_editor_set_midi(ComposerEditor *ed, const char *function, const EditorNote *notes, int n, double seconds)
+{
+    Viz *v = viz_get(ed, function);
+    g_free(v->notes);
+    v->notes = n ? g_memdup2(notes, (gsize)n * sizeof *notes) : NULL;
+    v->n_notes = n;
+    v->midi_seconds = seconds;
+    v->has_midi = TRUE;
+    gtk_widget_queue_draw(GTK_WIDGET(ed->view));
+}
+
+void composer_editor_shows_begin(ComposerEditor *ed) { ed->show_gen++; }
+
+void composer_editor_add_shows(ComposerEditor *ed, const char *function, const EditorShow *shows, int n, gboolean replace)
+{
+    int lines = gtk_text_buffer_get_line_count(ed->buffer);
+    GHashTable *done = g_hash_table_new(g_direct_hash, g_direct_equal);   /* lines this call refilled */
+    for (int i = 0; i < n; i++) {
+        int line = shows[i].line;
+        if (line < 0 || line >= lines) continue;
+        ShowLine *sl = show_line_at(ed, line);
+        if (!g_hash_table_contains(done, GINT_TO_POINTER(line + 1))) {
+            if (sl && !replace && sl->gen == ed->show_gen) continue;     /* someone reported it first */
+            if (!sl) {
+                sl = g_new0(ShowLine, 1);
+                GtkTextIter it;
+                gtk_text_buffer_get_iter_at_line(ed->buffer, &it, line);
+                sl->mark = g_object_ref(gtk_text_buffer_create_mark(ed->buffer, NULL, &it, TRUE));
+                sl->vals = g_ptr_array_new_with_free_func(show_val_free);
+                g_ptr_array_add(ed->show_lines, sl);
+            }
+            g_ptr_array_set_size(sl->vals, 0);
+            g_free(sl->function);
+            sl->function = g_strdup(function);
+            sl->gen = ed->show_gen;
+            g_hash_table_add(done, GINT_TO_POINTER(line + 1));
+        }
+        ShowVal *v = g_new0(ShowVal, 1);
+        v->at = shows[i].at;
+        v->name = g_strdup(shows[i].name);
+        v->text = g_strdup(shows[i].text);
+        g_ptr_array_add(sl->vals, v);
+    }
+    g_hash_table_unref(done);
+    gtk_widget_queue_draw(GTK_WIDGET(ed->view));
+}
+
+void composer_editor_shows_end(ComposerEditor *ed)
+{
+    for (guint i = ed->show_lines->len; i-- > 0;)
+        if (((ShowLine *)g_ptr_array_index(ed->show_lines, i))->gen < ed->show_gen)
+            g_ptr_array_remove_index(ed->show_lines, i);
+    gtk_widget_queue_draw(GTK_WIDGET(ed->view));
+}
+
 const char *composer_editor_playing(ComposerEditor *ed) { return ed->playing_fn; }
 
 Visuals *composer_editor_visuals(ComposerEditor *ed) { return ed->visuals; }
+
+struct Completion *composer_editor_completion(ComposerEditor *ed) { return ed->completion; }

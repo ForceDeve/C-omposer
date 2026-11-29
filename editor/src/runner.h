@@ -30,6 +30,11 @@ void runner_build(Runner *r, const char *text, const char *label,
 void runner_render(Runner *r, const char *function, const char *path,
                    RunnerRenderDone done, gpointer data, GDestroyNotify free_data);
 
+/* Where a render of `path` leaves its //midi and //show side files
+ * (<prefix>.notes, <prefix>.show): next to renders in the scratch
+ * directory, and in the scratch directory for exports elsewhere. */
+char *runner_info_prefix(Runner *r, const char *path);
+
 /* Play an audio file (stops anything already playing). */
 gboolean runner_play(Runner *r, const char *path, RunnerPlayDone done, gpointer data, char **error);
 void     runner_stop(Runner *r);

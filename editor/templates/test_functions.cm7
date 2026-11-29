@@ -4,8 +4,10 @@
  * Test functions.
  *   ▶ in the margin plays a function on its own. Functions that take a
  *     note or a chord are played with C4 / a C major chord.
- *   //viz after a function's closing brace shows its sound right under it
- *     (Interpreter mode).
+ *   //viz after a function's closing brace shows its sound right under it,
+ *   //midi shows the notes it played (both: } //viz //midi). Interpreter mode.
+ *   //show at the end of a line shows what a variable holds; in a loop it
+ *     follows the playback, or shows "?" (hover for every value).
  */
 
 /* A plain beep, one beat long. */
@@ -25,7 +27,14 @@ sound pad(chord c) {
 
 /* A chord on its own is played as a beep chord. */
 chord a_minor_seventh(void) {
-    return chord_of(4, A3, C4, E4, G4);
+    chord c = make_chord("Am7"); //show
+    return chord_octave(c, -1);
+}
+
+/* The same chord in 31 equal steps per octave. */
+chord a_minor_seventh_31(void) {
+    chord c = chord_to_edo(a_minor_seventh(), 31); //show
+    return c;
 }
 
 /* A melody: its notes are played with a plain beep. */
@@ -34,7 +43,7 @@ part arpeggio(void) {
     note line[8] = { C4, E4, G4, B4, C5, B4, G4, E4 };
     for (int i = 0; i < 8; i++)
         part_note(&p, BEATS(i * 0.5), 0.5b, line[i], 100);
-    return p;
+    return p; //show
 }
 
 sound beat(void) {
@@ -50,11 +59,11 @@ sound acid(void) {
     for (int i = 0; i < 16; i++)
         part_note(&p, BEATS(i * 0.5), 0.4b, line[i % 8], i % 4 == 0 ? 127 : 90);
     return fx_delay(synth(PATCH_ACID_BASS, p), 0.75b, 0.3, 0.5, 0.25, true);
-} //viz
+} //viz //midi
 
 sound chorus(void) {
-    return mix(beat(), mix(acid(), pad(chord_of(4, A3, C4, E4, G4))));
-} //viz
+    return mix(beat(), mix(acid(), pad(make_chord("Am7/G"))));
+} //viz //midi
 
 int main(void) {
     tempo(124bpm);

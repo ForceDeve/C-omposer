@@ -17,9 +17,12 @@
 #include "settings.h"
 
 #include "runner.h"
+#include "runinfo.h"
 #include "sidebar.h"
 #include "prefs.h"
 #include "audio.h"
+
+#define COMPOSER_APP_ID "dev.composer.CComposer"   /* also the icon and .desktop name */
 
 typedef enum { MODE_INTERPRETER, MODE_COMPILER } RunMode;
 
@@ -841,6 +844,26 @@ static double show_render(Doc *d, const char *function, const char *path, gboole
     return seconds;
 }
 
+/* What a render reported besides audio: its notes (//midi) and //show values.
+ * Read even when the render failed or was silent: //show still has values. */
+static void load_info(Doc *d, const char *function, const char *path, gboolean replace)
+{
+    char *prefix = runner_info_prefix(d->runner, path);
+    EditorNote *notes;
+    int n;
+    double seconds;
+    if (runinfo_notes(prefix, &notes, &n, &seconds)) {
+        composer_editor_set_midi(d->editor, function, notes, n, seconds);
+        g_free(notes);
+    }
+    EditorShow *shows;
+    if (runinfo_shows(prefix, &shows, &n)) {
+        composer_editor_add_shows(d->editor, function, shows, n, replace);
+        g_free(shows);
+    }
+    g_free(prefix);
+}
+
 /* Stop whatever any tab of this window is playing. */
 static void stop_all(Window *w)
 {
@@ -878,6 +901,7 @@ static void play_rendered(gboolean ok, const char *out, const char *path, gpoint
     Doc *d = j->d;
     output_append(d->w, out);
     composer_editor_set_busy(d->editor, NULL);
+    load_info(d, j->function, path, TRUE);
     if (ok) {
         show_render(d, j->function, path, TRUE);
         char *err = NULL;
@@ -959,6 +983,7 @@ static void export_rendered(gboolean ok, const char *out, const char *path, gpoi
     Job *j = data;
     Doc *d = j->d;
     output_append(d->w, out);
+    load_info(d, "main", path, TRUE);
     if (ok) {
         char *label = doc_name(d);
         char *msg = g_strdup_printf("Wrote %s\n(from a terminal: cm7 %s -o %s)", path, label, path);
@@ -1118,8 +1143,12 @@ static void viz_rendered(gboolean ok, const char *out, const char *path, gpointe
     VizJob *j = data;
     Doc *d = j->d;
     if (j->gen == d->live_gen) {
+        load_info(d, j->function, path, FALSE);
+        const src_function *f = find_function(d, j->function);
         if (ok) {
-            show_render(d, j->function, path, FALSE);
+            if (f && f->viz) show_render(d, j->function, path, FALSE);
+        } else if (f && !f->viz && !f->midi) {
+            /* rendered only for its //show lines: a silent function is fine */
         } else {
             char *first = g_strdup(out && *out ? out : "render failed");
             char *nl = strchr(first, '\n');
@@ -1136,7 +1165,11 @@ static void viz_rendered(gboolean ok, const char *out, const char *path, gpointe
 
 static void render_next_viz(Doc *d, guint gen)
 {
-    if (gen != d->live_gen || !d->viz_queue->len) return;
+    if (gen != d->live_gen) return;
+    if (!d->viz_queue->len) {                  /* all rendered: drop //show values nobody reported */
+        composer_editor_shows_end(d->editor);
+        return;
+    }
     char *name = g_ptr_array_steal_index(d->viz_queue, 0);
     composer_editor_set_viz_state(d->editor, name, "rendering…");
     char *file = g_strdup_printf("viz_%s.wav", name);
@@ -1175,16 +1208,26 @@ static gboolean live_update(gpointer data)
     g_ptr_array_set_size(d->viz_queue, 0);
     const src_function *fn;
     int n = composer_editor_functions(d->editor, &fn);
+    gboolean need_main = FALSE;
     for (int i = 0; i < n; i++) {
-        if (!fn[i].viz) continue;
+        gboolean panel = fn[i].viz || fn[i].midi;
+        if (!panel && !fn[i].has_show) continue;
         if (!fn[i].playable) {
-            composer_editor_set_viz_state(d->editor, fn[i].name, "can't play: takes arguments other than a note/chord");
+            if (panel) composer_editor_set_viz_state(d->editor, fn[i].name, "can't play: takes arguments other than a note/chord");
+            if (fn[i].has_show) need_main = TRUE;   /* its //show lines are reached through main() */
             continue;
         }
         g_ptr_array_add(d->viz_queue, g_strdup(fn[i].name));
-        composer_editor_set_viz_state(d->editor, fn[i].name, "building…");
+        if (panel) composer_editor_set_viz_state(d->editor, fn[i].name, "building…");
+    }
+    if (need_main) {
+        const src_function *m = find_function(d, "main");
+        gboolean queued = FALSE;
+        for (guint i = 0; i < d->viz_queue->len; i++) queued |= !strcmp(g_ptr_array_index(d->viz_queue, i), "main");
+        if (m && m->playable && !queued) g_ptr_array_add(d->viz_queue, g_strdup("main"));
     }
     if (!d->viz_queue->len) return G_SOURCE_REMOVE;
+    composer_editor_shows_begin(d->editor);
     char *text = composer_editor_get_text(d->editor);
     char *label = doc_name(d);
     VizJob *j = g_new0(VizJob, 1);
@@ -1726,7 +1769,8 @@ static void on_startup(GApplication *app, gpointer data)
 {
     (void)data;
     gtk_icon_theme_add_search_path(gtk_icon_theme_get_for_display(gdk_display_get_default()),
-                                   COMPOSER_ICON_DIR);        /* the hammer */
+                                   COMPOSER_ICON_DIR);        /* the hammer, the app icon */
+    gtk_window_set_default_icon_name(COMPOSER_APP_ID);  /* icons/hicolor/scalable/apps/<id>.svg */
     if (!theme_apply(settings_get()->theme))       /* CSS, colours, light/dark */
         theme_apply("c-omposer-dark");
 
@@ -1775,7 +1819,7 @@ static void on_open(GApplication *app, GFile **files, int n, const char *hint, g
 
 int main(int argc, char **argv)
 {
-    GtkApplication *app = gtk_application_new("dev.composer.CComposer",
+    GtkApplication *app = gtk_application_new(COMPOSER_APP_ID,
                                               G_APPLICATION_HANDLES_OPEN | G_APPLICATION_NON_UNIQUE);
     g_signal_connect(app, "startup", G_CALLBACK(on_startup), NULL);
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), NULL);

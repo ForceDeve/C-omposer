@@ -251,13 +251,14 @@ static char *member_type(const Language *lang, const SymbolTable *syms, const ch
     return NULL;
 }
 
-/* Returns the type name the chain evaluates to, or NULL. */
-static char *resolve_chain(const Language *lang, const SymbolTable *syms, GArray *chain)
+/* Returns the type name the chain evaluates to, or NULL. `offset` is where
+ * the chain is (a name means the declaration visible there). */
+static char *resolve_chain(const Language *lang, const SymbolTable *syms, GArray *chain, int offset)
 {
     Segment *first = &g_array_index(chain, Segment, 0);
     char *type = NULL;
 
-    const Symbol *s = symbols_lookup(syms, first->name);
+    const Symbol *s = symbols_lookup_at(syms, first->name, offset);
     if (s && (s->kind == SYM_VARIABLE || s->kind == SYM_FUNCTION)) {
         type = base_type(s->type_name);
     } else {
@@ -287,11 +288,17 @@ static void collect_members(Completion *c, const SymbolTable *syms, const char *
         if (user) {
             for (guint i = 0; i < user->len; i++) {
                 const Symbol *m = g_ptr_array_index((GPtrArray *)user, i);
-                add_if_match(c->items, seen, item_new(m->name, NULL, m->type_name, NULL, "m", "member", 0), prefix);
+                char *insert = m->type_name && strchr(m->type_name, '[') ? g_strconcat(m->name, "[$0]", NULL) : NULL;
+                add_if_match(c->items, seen, item_new(m->name, insert, m->type_name, NULL, "m", "member", 0), prefix);
+                g_free(insert);
             }
         } else {
-            for (const LangMember *m = builtin; m->name; m++)
-                add_if_match(c->items, seen, item_new(m->name, NULL, m->type, m->doc, "m", "member", 0), prefix);
+            for (const LangMember *m = builtin; m->name; m++) {
+                /* an array field: put the cursor between the brackets (c.notes[|]) */
+                char *insert = m->type && strchr(m->type, '[') ? g_strconcat(m->name, "[$0]", NULL) : NULL;
+                add_if_match(c->items, seen, item_new(m->name, insert, m->type, m->doc, "m", "member", 0), prefix);
+                g_free(insert);
+            }
         }
     }
     g_hash_table_destroy(seen);
@@ -666,7 +673,7 @@ void completion_refresh(Completion *c, const Language *lang, const SymbolTable *
     g_ptr_array_set_size(c->items, 0);
 
     if (chain) {
-        char *type = resolve_chain(lang, symbols, chain);
+        char *type = resolve_chain(lang, symbols, chain, gtk_text_iter_get_offset(&start));
         if (type)
             collect_members(c, symbols, type, prefix);
         g_free(type);
@@ -752,3 +759,10 @@ gboolean completion_handle_key(Completion *c, guint keyval, GdkModifierType stat
     default:                return FALSE;
     }
 }
+
+guint completion_count(Completion *c) { return completion_is_visible(c) ? c->items->len : 0; }
+const char *completion_label(Completion *c, guint i)
+{
+    return i < c->items->len ? ((const Item *)g_ptr_array_index(c->items, i))->label : NULL;
+}
+void completion_accept(Completion *c, guint i) { accept(c, (int)i); }

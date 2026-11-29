@@ -86,6 +86,14 @@ void runner_free(Runner *r)
 
 const char *runner_dir(Runner *r) { return r->dir; }
 
+char *runner_info_prefix(Runner *r, const char *path)
+{
+    char *dir = g_path_get_dirname(path);
+    gboolean ours = !strcmp(dir, r->dir);
+    g_free(dir);
+    return ours ? g_strdup(path) : g_build_filename(r->dir, "export", NULL);
+}
+
 void runner_set_cwd(Runner *r, const char *dir)
 {
     g_free(r->cwd);
@@ -254,7 +262,9 @@ void runner_render(Runner *r, const char *function, const char *path,
     GError *err = NULL;
     GSubprocessLauncher *l = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
     if (r->cwd) g_subprocess_launcher_set_cwd(l, r->cwd);
-    GSubprocess *p = g_subprocess_launcher_spawn(l, &err, r->exe, "call", function, path, NULL);
+    char *info = runner_info_prefix(r, path);
+    GSubprocess *p = g_subprocess_launcher_spawn(l, &err, r->exe, "call", function, path, "--info", info, NULL);
+    g_free(info);
     g_object_unref(l);
     if (!p) {
         done(FALSE, err->message, path, data);
