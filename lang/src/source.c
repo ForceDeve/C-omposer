@@ -100,6 +100,188 @@ static int note_literal(const char *p, int *midi)
     return i;
 }
 
+/* ------------------------------------------------------------------ */
+/*  //show                                                             */
+/* ------------------------------------------------------------------ */
+
+/* The "//" of a line's comment, skipping strings and block comments. */
+static const char *line_comment(const char *p, const char *end)
+{
+    while (p < end) {
+        if (p[0] == '/' && p[1] == '/') return p;
+        if (p[0] == '/' && p[1] == '*') {
+            const char *c = strstr(p + 2, "*/");
+            if (!c || c >= end) return NULL;
+            p = c + 2;
+            continue;
+        }
+        if (*p == '"' || *p == '\'') {
+            char q = *p++;
+            while (p < end && *p != q) { if (*p == '\\' && p + 1 < end) p++; p++; }
+            if (p < end) p++;
+            continue;
+        }
+        p++;
+    }
+    return NULL;
+}
+
+static bool is_word_at(const char *p, const char *word, const char *line)
+{
+    size_t n = strlen(word);
+    return !strncmp(p, word, n) && !ident_char((unsigned char)p[n])
+           && (p == line || !ident_char((unsigned char)p[-1]));
+}
+
+/* The base variable of the lvalue ending just before `end` (c in c.notes[1]). */
+static bool lvalue_base(const char *line, const char *end, char *out, size_t size)
+{
+    const char *p = end;
+    for (;;) {
+        while (p > line && isspace((unsigned char)p[-1])) p--;
+        if (p > line && p[-1] == ']') {                     /* [index] */
+            int d = 0;
+            while (p > line) {
+                p--;
+                if (*p == ']') d++;
+                if (*p == '[' && --d == 0) break;
+            }
+            continue;
+        }
+        const char *e = p;
+        while (p > line && ident_char((unsigned char)p[-1])) p--;
+        if (p == e || !ident_start((unsigned char)*p)) return false;
+        const char *b = p;
+        while (b > line && isspace((unsigned char)b[-1])) b--;
+        if (b > line && b[-1] == '.') { p = b - 1; continue; }
+        if (b > line + 1 && b[-1] == '>' && b[-2] == '-') { p = b - 2; continue; }
+        snprintf(out, size, "%.*s", (int)(e - p), p);
+        return true;
+    }
+}
+
+/* What a //show line shows and where the recording call goes (NULL: nowhere). */
+static bool show_line(const char *line, const char *end, src_show *sh, const char **place)
+{
+    const char *c = line_comment(line, end);
+    if (!c) return false;
+    const char *w = c + 2;
+    while (w < end && (*w == ' ' || *w == '\t')) w++;
+    if (strncmp(w, "show", 4) || ident_char((unsigned char)w[4])) return false;
+    w += 4;
+    sh->n_names = 0;
+    *place = NULL;
+
+    /* names written after it */
+    while (w < end && sh->n_names < SRC_SHOW_NAMES) {
+        while (w < end && (*w == ' ' || *w == ',' || *w == '\t' || *w == '\r')) w++;
+        const char *s = w;
+        while (w < end && (ident_char((unsigned char)*w) || *w == '.' || *w == '[' || *w == ']'
+                           || (*w == '-' && w[1] == '>') || (*w == '>' && w > s && w[-1] == '-'))) w++;
+        if (w == s) break;
+        if (ident_start((unsigned char)*s) && w - s < 64) {
+            snprintf(sh->names[sh->n_names], 64, "%.*s", (int)(w - s), s);
+            sh->n_names++;
+        }
+    }
+
+    /* the code part: where can the call go? */
+    const char *code = line, *last = c;
+    while (code < c && isspace((unsigned char)*code)) code++;
+    while (last > code && isspace((unsigned char)last[-1])) last--;
+    bool returns = is_word_at(code, "return", line);
+    sh->placeable = last > code && (last[-1] == ';' || last[-1] == '{');
+    if (returns) *place = code;                         /* before the return */
+    else if (sh->placeable) *place = last;              /* after ; or { */
+    if (sh->n_names) return true;
+
+    /* nothing named: the variable the line declares or changes */
+    char name[64];
+    if (returns) {                                      /* return x; */
+        const char *v = code + 6;
+        while (v < last && isspace((unsigned char)*v)) v++;
+        const char *e = v;
+        while (e < last && ident_char((unsigned char)*e)) e++;
+        const char *after = e;
+        while (after < last && isspace((unsigned char)*after)) after++;
+        if (e > v && ident_start((unsigned char)*v) && after < last && *after == ';' && e - v < 64) {
+            snprintf(sh->names[0], 64, "%.*s", (int)(e - v), v);
+            sh->n_names = 1;
+        }
+        return true;
+    }
+    for (const char *q = code; q < last; q++) {         /* first assignment: x = / x += */
+        if (*q == '"' || *q == '\'') {
+            char qq = *q++;
+            while (q < last && *q != qq) { if (*q == '\\') q++; q++; }
+            continue;
+        }
+        if (*q != '=' || q[1] == '=') continue;
+        if (q > code && strchr("=!<>", q[-1]) && !(q - 1 > code && q[-2] == q[-1])) continue;
+        const char *e = q;
+        if (e > code && strchr("+-*/%&|^<>", e[-1])) e--;
+        if (e > code && (e[-1] == '<' || e[-1] == '>')) e--;   /* <<= >>= */
+        if (lvalue_base(code, e, name, sizeof name)) {
+            snprintf(sh->names[0], 64, "%s", name);
+            sh->n_names = 1;
+        }
+        return true;
+    }
+    for (const char *q = code; q + 1 < last; q++) {     /* x++  ++x  x-- */
+        if ((q[0] == '+' && q[1] == '+') || (q[0] == '-' && q[1] == '-')) {
+            if (lvalue_base(code, q, name, sizeof name)) { snprintf(sh->names[0], 64, "%s", name); sh->n_names = 1; return true; }
+            const char *v = q + 2, *e;
+            while (v < last && isspace((unsigned char)*v)) v++;
+            for (e = v; e < last && ident_char((unsigned char)*e); e++) {}
+            if (e > v && ident_start((unsigned char)*v) && e - v < 64) {
+                snprintf(sh->names[0], 64, "%.*s", (int)(e - v), v);
+                sh->n_names = 1;
+            }
+            return true;
+        }
+    }
+    for (const char *q = code; q + 1 < last; q++) {     /* f(&x): x changes */
+        if (*q == '&' && q[1] != '&' && (q == code || q[-1] != '&')) {
+            const char *v = q + 1, *e;
+            while (v < last && isspace((unsigned char)*v)) v++;
+            for (e = v; e < last && ident_char((unsigned char)*e); e++) {}
+            if (e > v && ident_start((unsigned char)*v) && e - v < 64) {
+                snprintf(sh->names[0], 64, "%.*s", (int)(e - v), v);
+                sh->n_names = 1;
+                return true;
+            }
+        }
+    }
+    if (last > code && last[-1] == ';' && lvalue_base(code, last - 1, name, sizeof name)) {
+        /* "chord c;" — a declaration: the name after a type */
+        const char *e = last - 1;
+        while (e > code && isspace((unsigned char)e[-1])) e--;
+        const char *v = e;
+        while (v > code && ident_char((unsigned char)v[-1])) v--;
+        const char *b = v;
+        while (b > code && (isspace((unsigned char)b[-1]) || b[-1] == '*')) b--;
+        if (b > code && ident_char((unsigned char)b[-1])) {
+            snprintf(sh->names[0], 64, "%s", name);
+            sh->n_names = 1;
+        }
+    }
+    return true;
+}
+
+int src_scan_shows(const char *text, src_show *out, int max)
+{
+    int n = 0, line = 0;
+    for (const char *p = text; *p && n < max; line++) {
+        const char *e = strchr(p, '\n');
+        if (!e) e = p + strlen(p);
+        const char *place;
+        src_show sh = { .line = line };
+        if (show_line(p, e, &sh, &place)) out[n++] = sh;
+        p = *e ? e + 1 : e;
+    }
+    return n;
+}
+
 char *src_translate(const char *text)
 {
     str out = { 0 };
@@ -108,7 +290,22 @@ char *src_translate(const char *text)
     bool line_start = true;
     char prev = 0;                         /* last non-space char written */
 
+    const char *show_at = NULL;            /* where this line's //show call goes */
+    src_show show = { 0 };
+
     while (*p) {
+        if (line_start) {
+            const char *e = strchr(p, '\n');
+            if (!e) e = p + strlen(p);
+            show_at = NULL;
+            if (!show_line(p, e, &show, &show_at) || !show.n_names) show_at = NULL;
+        }
+        if (p == show_at) {
+            for (int k = 0; k < show.n_names; k++)
+                str_printf(&out, " cm7_show_(%d, \"%s\", (%s));", line + 1, show.names[k], show.names[k]);
+            str_put(&out, " ");
+            show_at = NULL;
+        }
         /* #include lines stay as they are */
         if (line_start) {
             const char *q = p;
@@ -256,17 +453,14 @@ static src_param param_kind(const tok *t, int a, int b)
     return PARAM_OTHER;
 }
 
-static bool rest_of_line_has_viz(const tok *close)
+/* A marker word in the comment after a closing brace: } //viz //midi */
+static bool rest_of_line_has(const tok *close, const char *word)
 {
-    const char *p = close->s + 1;
-    while (*p && *p != '\n') {
-        if (p[0] == '/' && p[1] == '/') {
-            p += 2;
-            while (*p == ' ' || *p == '\t') p++;
-            return !strncmp(p, "viz", 3) && !ident_char((unsigned char)p[3]);
-        }
-        p++;
-    }
+    const char *p = close->s + 1, *e = strchr(p, '\n');
+    if (!e) e = p + strlen(p);
+    const char *c = line_comment(p, e);
+    for (const char *q = c; q && q < e; q++)
+        if (is_word_at(q, word, p)) return true;
     return false;
 }
 
@@ -364,11 +558,17 @@ int src_scan_functions(const char *text, src_function *out, int max)
             if (t[i].len == 1 && t[i].s[0] == '}' && --d == 0) break;
         }
         if (i >= n_tok) { f.end_line = t[n_tok - 1].line; i = n_tok - 1; }
-        else { f.end_line = t[i].line; f.viz = rest_of_line_has_viz(&t[i]); }
+        else { f.end_line = t[i].line; f.viz = rest_of_line_has(&t[i], "viz"); f.midi = rest_of_line_has(&t[i], "midi"); }
         out[found++] = f;
         stmt_start = i + 1;
     }
     free(t);
+
+    src_show shows[256];
+    int n_shows = src_scan_shows(text, shows, 256);
+    for (int k = 0; k < n_shows; k++)
+        for (int fi = 0; fi < found; fi++)
+            if (shows[k].line > out[fi].header_line && shows[k].line < out[fi].end_line) out[fi].has_show = true;
     return found;
 }
 

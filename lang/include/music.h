@@ -195,3 +195,26 @@ void chord_add(chord *c, note n);
  * 4 = seventh chord, ... from the given degree. So the I-vi-IV-V of a
  * scale is just degrees 0, 5, 3, 4. */
 chord chord_from_scale(const scale *s, int degree, int size);
+
+/* A chord from its symbol, in any tuning (edo 0 = 12), root in octave 4:
+ *   chord_make("Am7", 0)       A C E G
+ *   chord_make("C7", 31)       C E G Bb, with 31-EDO's own third and seventh
+ *   chord_make("F#m7b5/C", 12) a slash chord: the bass goes underneath
+ * Reads what chord_name() writes plus the usual spellings: maj7 M7 Δ7,
+ * m min -, dim °, dim7, m7b5 ø, aug +, sus sus2 sus4, 5, 6, 6/9, 7, 9,
+ * 11, 13, add9 add11 add13, alterations b5 #5 b9 #9 #11 b13 (bare or in
+ * parentheses), no3 no5, /bass. Notes are spelled on the chain of fifths,
+ * so in 31-EDO a diminished seventh is not a major sixth. An unreadable
+ * name gives an empty chord (count 0) and a message on stderr. */
+chord chord_make(const char *name, uint8_t edo);
+
+/* The same chord in another tuning, by spelling rather than nearest pitch:
+ * a 12-EDO chord is read first (root, third, fifth, ...) and each note is
+ * rebuilt as that interval in the new tuning, so Cdim7's Bbb stays a
+ * diminished seventh in 31-EDO. Notes of other tunings keep their
+ * chain-of-fifths spelling; notes off the chain (quarter tones) go to the
+ * nearest pitch. Octaves are kept. */
+chord chord_to_edo(chord c, uint8_t edo);
+
+/* Up (or down, negative) whole octaves, in the chord's own tuning. */
+chord chord_octave(chord c, int octaves);

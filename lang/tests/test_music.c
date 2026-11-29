@@ -5,6 +5,7 @@
 #include "music.h"
 
 #include <math.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -24,9 +25,9 @@ static int failures, checks;
 enum { C4 = 60, Db4, D4, Eb4, E4, F4, Gb4, G4, Ab4, A4, Bb4, B4,
        C5, Db5, D5, Eb5, E5, F5, Gb5, G5, Ab5, A5, Bb5, B5 };
 
-#define CHORD(...) make_chord((const note[]){__VA_ARGS__}, \
-                              sizeof((const note[]){__VA_ARGS__}))
-static chord make_chord(const note *ns, size_t n)
+#define CHORD(...) chord_of_notes((const note[]){__VA_ARGS__}, \
+                                  sizeof((const note[]){__VA_ARGS__}))
+static chord chord_of_notes(const note *ns, size_t n)
 {
     chord c = {0};
     for (size_t i = 0; i < n; i++) chord_add(&c, ns[i]);
@@ -283,6 +284,104 @@ static void test_edo(void)
     NAME(harm7, "C7");                          /* the harmonic seventh chord */
 }
 
+static bool same_notes(chord a, const note *want, int n)
+{
+    if (a.count != n) return false;
+    for (int i = 0; i < n; i++) if (a.notes[i] != want[i]) return false;
+    return true;
+}
+#define NOTES(c, ...) same_notes((c), (const note[]){__VA_ARGS__}, \
+                                 (int)(sizeof((const note[]){__VA_ARGS__}) / sizeof(note)))
+
+static void test_chord_make(void)
+{
+    /* every name chord_name() writes reads back as the same chord name */
+    static const char *names[] = {
+        "C", "Cm", "C7", "Cm7", "Cmaj7", "Cm(maj7)", "Cdim", "Cdim7", "Cm7b5", "Caug",
+        "Csus2", "Csus4", "C7sus4", "C5", "C6", "Cm6", "C6/9", "C9", "Cm9", "Cmaj9",
+        "C11", "Cm11", "C13", "Cmaj13", "C7(b9)", "C7(#9)", "C7(#11)",
+        "C7(b13)", "C7(b5)", "C7(#5)", "Cadd9", "Cmadd9", "C/E", "C/G",
+        "F#m7b5", "Bb7", "Ebmaj7", "G7(b9)", "C#maj7", "C#m", "Abm", "Cmaj7sus4(b5)",
+    };
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+        chord c = chord_make(names[i], 0);
+        char got[32];
+        chord_name(&c, got, sizeof got);
+        CHECK(!strcmp(got, names[i]), "chord_make(\"%s\") reads back as \"%s\"", names[i], got);
+    }
+
+    /* other spellings */
+    NAME(chord_make("CM7", 0), "Cmaj7");
+    NAME(chord_make("C\u03947", 0), "Cmaj7");
+    NAME(chord_make("C-7", 0), "Cm7");
+    NAME(chord_make("Cmin7", 0), "Cm7");
+    NAME(chord_make("C\u00f8", 0), "Cm7b5");
+    NAME(chord_make("C\u00b07", 0), "Cdim7");
+    NAME(chord_make("C+", 0), "Caug");
+    NAME(chord_make("Csus", 0), "Csus4");
+    NAME(chord_make("C7b9", 0), "C7(b9)");
+    NAME(chord_make("C69", 0), "C6/9");
+    NAME(chord_make("Dbmaj7", 0), "C#maj7");     /* the namer writes sharps */
+    /* same notes, read another way by the namer */
+    CHECK(NOTES(chord_make("Am7/G", 0), G4, A4, C5, E5), "Am7/G: G just under the root");
+    CHECK(NOTES(chord_make("C7(b9,#9)", 0), C4, E4, G4, Bb4, Db5, Eb5), "C7(b9,#9)");
+
+    /* where the notes go: root in octave 4, extensions above, bass below */
+    CHECK(NOTES(chord_make("C", 0), C4, E4, G4), "C");
+    CHECK(NOTES(chord_make("Am7", 0), A4, C5, E5, G5), "Am7");
+    CHECK(NOTES(chord_make("C9", 0), C4, E4, G4, Bb4, D5), "C9");
+    CHECK(NOTES(chord_make("C/E", 0), E4 - 12, C4, G4), "C/E puts E underneath");
+    CHECK(chord_make("C", 0).edo == 0 && chord_make("C", 31).edo == 31, "tuning is set");
+
+    /* unreadable names: an empty chord */
+    CHECK(chord_make("H7", 0).count == 0, "H7 is not a chord");
+    CHECK(chord_make("Cfoo", 0).count == 0, "Cfoo is not a chord");
+    CHECK(chord_make(NULL, 31).count == 0 && chord_make(NULL, 31).edo == 31, "NULL name");
+
+    /* 31-EDO: real 31-EDO intervals, spelled */
+    note c31 = edo_c4(31);
+    CHECK(NOTES(chord_make("C7", 31), c31, c31 + 10, c31 + 18, c31 + 26), "C7 in 31-EDO: 0 10 18 26");
+    CHECK(NOTES(chord_make("Cdim7", 31), c31, c31 + 8, c31 + 16, c31 + 24),
+          "Cdim7 in 31-EDO: 0 8 16 24 (Bbb is 24, A would be 23)");
+    CHECK(chord_make("C6", 31).notes[3] == c31 + 23, "C6 in 31-EDO: A is 23");
+    CHECK(NOTES(chord_make("Cm", 31), c31, c31 + 8, c31 + 18), "Cm in 31-EDO");
+    CHECK(chord_make("C#", 31).notes[0] != chord_make("Db", 31).notes[0], "C# and Db differ in 31-EDO");
+    NAME(chord_make("Am7", 31), "Am7");
+    NAME(chord_make("F#m7b5", 31), "F#m7b5");
+
+    /* converting: 12 -> 31 spells, 31 -> 12 comes back */
+    chord e12 = chord_make("E", 0), e31 = chord_to_edo(e12, 31);
+    note E31 = edo_note(31, 4, 4);
+    CHECK(NOTES(e31, E31, E31 + 10, E31 + 18), "E major -> 31-EDO: G# is a major third up");
+    CHECK(e31.edo == 31, "converted chord is 31-EDO");
+    chord db = chord_to_edo(chord_make("Dbmaj7", 0), 31);
+    CHECK(same_notes(db, chord_make("Dbmaj7", 31).notes, 4), "Dbmaj7 -> 31-EDO is spelled Db F Ab C");
+    chord cs = chord_to_edo(chord_make("C#m", 0), 31);
+    CHECK(same_notes(cs, chord_make("C#m", 31).notes, 3), "C#m -> 31-EDO is spelled C# E G#");
+    chord dim = chord_to_edo(chord_make("Cdim7", 0), 31);
+    CHECK(same_notes(dim, chord_make("Cdim7", 31).notes, 4), "Cdim7 -> 31-EDO keeps the diminished seventh");
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+        chord a = chord_make(names[i], 0);
+        chord b = chord_to_edo(chord_to_edo(a, 31), 12);
+        CHECK(same_notes(b, a.notes, a.count), "%s: 12 -> 31 -> 12 changed the notes", names[i]);
+        chord m = chord_make(names[i], 31);
+        /* 12-EDO can't tell C#maj7 from Dbmaj7 or Abm from G#m: converting
+         * picks the simpler spelling (Dbmaj7, G#m) */
+        if (strcmp(names[i], "C#maj7") && strcmp(names[i], "Abm"))
+            CHECK(same_notes(chord_to_edo(a, 31), m.notes, m.count), "%s: converting = making it in 31-EDO", names[i]);
+        chord n19 = chord_to_edo(chord_to_edo(a, 19), 12);
+        CHECK(same_notes(n19, a.notes, a.count), "%s: 12 -> 19 -> 12 changed the notes", names[i]);
+    }
+    /* quarter tones (off the chain of fifths) go to the nearest pitch */
+    chord q = { .notes = { edo_c4(24), edo_c4(24) + 7, edo_c4(24) + 14 }, .count = 3, .edo = 24 };
+    chord q12 = chord_to_edo(q, 12);
+    CHECK(q12.count == 3 && q12.notes[0] == C4 && q12.notes[2] == G4, "24-EDO C, neutral third, G -> 12");
+
+    /* octaves */
+    CHECK(NOTES(chord_octave(chord_make("C", 0), -1), C4 - 12, E4 - 12, G4 - 12), "C down an octave");
+    CHECK(chord_octave(chord_make("C", 31), 1).notes[0] == c31 + 31, "31-EDO octave is 31 steps");
+}
+
 int main(void)
 {
     test_note();
@@ -291,6 +390,7 @@ int main(void)
     test_chord_follows_notes();
     test_progressions();
     test_edo();
+    test_chord_make();
     printf("%d/%d checks passed\n", checks - failures, checks);
     return failures ? 1 : 0;
 }

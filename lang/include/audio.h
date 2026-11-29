@@ -59,11 +59,32 @@ double   ticks_to_seconds(uint32_t ticks);
 /*  sound                                                              */
 /* ------------------------------------------------------------------ */
 
+/* What a sound is made of, for the editor's //midi view: every note that
+ * was played into it, the drum hits and the samples, in frames. It rides
+ * along through mix/then/repeat/trim/play/...; songs never touch it. */
+typedef enum { MARK_NOTE, MARK_DRUM, MARK_SAMPLE_NOTE, MARK_SAMPLE } mark_kind;
+
+typedef struct {
+    uint32_t start, length;   /* frames                         */
+    note     pitch;           /* MARK_SAMPLE: unused            */
+    uint8_t  velocity;
+    uint8_t  edo;             /* tuning of pitch, 0 = 12        */
+    uint8_t  kind;            /* mark_kind                      */
+    char     label[20];       /* MARK_SAMPLE: the file's name   */
+} sound_mark;
+
+typedef struct sound_marks { sound_mark *v; uint32_t count, cap; } sound_marks;
+
 typedef struct {
     float   *l, *r;
     uint32_t frames;   /* allocated audio, including tails */
     uint32_t length;   /* musical length in frames         */
+    sound_marks *marks;  /* what's in it (NULL = nothing known) */
 } sound;
+
+void sound_mark_add(sound *s, sound_mark m);
+/* Move src's marks into dst, `offset` frames later. */
+void sound_marks_take(sound *dst, sound *src, int64_t offset);
 
 sound sound_new(uint32_t frames);              /* silent, length = frames */
 sound sound_silence(uint32_t ticks);

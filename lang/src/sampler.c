@@ -164,6 +164,7 @@ sound sampler_render(const sampler *smp, const part *notes)
         if (at + i > end) end = at + i;
     }
     if (end > out.length) out.frames = end;
+    marks_from_part(&out, notes, MARK_SAMPLE_NOTE);
     return out;
 }
 

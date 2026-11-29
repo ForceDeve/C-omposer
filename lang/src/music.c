@@ -6,6 +6,8 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <ctype.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ------------------------------------------------------------------ */
@@ -482,5 +484,303 @@ chord chord_from_scale(const scale *s, int degree, int size)
     if (size > CHORD_MAX) size = CHORD_MAX;
     for (int i = 0; i < size; i++)
         chord_add(&c, scale_degree(s, degree + 2 * i));
+    return c;
+}
+
+/* ------------------------------------------------------------------ */
+/*  chords from names, between tunings                                 */
+/* ------------------------------------------------------------------ */
+
+/* Intervals as chain-of-fifths positions above the root (C = 0): they
+ * become the right number of steps in any tuning. */
+enum {
+    IV_b9 = -5, IV_9 = 2, IV_s9 = 9,  IV_m3 = -3, IV_M3 = 4, IV_4 = -1, IV_s11 = 6,
+    IV_b5 = -6, IV_5 = 1, IV_s5 = 8,  IV_b13 = -4, IV_6 = 3, IV_bb7 = -9, IV_b7 = -2,
+    IV_M7 = 5,  IV_NONE = 100,
+};
+
+/* What a chord symbol asks for. Extensions sit an octave up. */
+typedef struct {
+    int  third, fifth, seventh;   /* IV_* or IV_NONE */
+    bool sixth;
+    bool ext[3][3];               /* [9, 11, 13][flat, natural, sharp] */
+    int  add[4], n_add;           /* "add" tones in the first octave */
+} chord_spec;
+
+/* A note name at s: letter + accidentals -> chain-of-fifths position. */
+static int read_note_name(const char **s, int *fifths)
+{
+    static const char letters[] = "FCGDAEB";
+    const char *l = strchr(letters, toupper((unsigned char)**s));
+    if (!**s || !l) return -1;
+    int f = (int)(l - letters) - 1;
+    (*s)++;
+    for (;;) {
+        if (**s == '#')                         { f += 7;  (*s)++; }
+        else if (**s == 'x')                    { f += 14; (*s)++; }
+        else if (**s == 'b')                    { f -= 7;  (*s)++; }
+        else if (!strncmp(*s, "♯", 3))     { f += 7;  *s += 3; }   /* ♯ */
+        else if (!strncmp(*s, "♭", 3))     { f -= 7;  *s += 3; }   /* ♭ */
+        else break;
+    }
+    *fifths = f;
+    return 0;
+}
+
+static bool eat(const char **s, const char *word)
+{
+    size_t n = strlen(word);
+    if (strncmp(*s, word, n)) return false;
+    *s += n;
+    return true;
+}
+
+/* A seventh-chord number: 7, 9, 11, 13 (and the naturals below it). */
+static void set_number(chord_spec *sp, int num, int seventh)
+{
+    sp->seventh = seventh;
+    if (num >= 9)  sp->ext[0][1] = true;
+    if (num == 11) sp->ext[1][1] = true;
+    if (num >= 13) sp->ext[2][1] = true;    /* 13 skips the 11, as players do */
+}
+
+static int read_int(const char **s)
+{
+    int v = 0;
+    while (isdigit((unsigned char)**s)) v = v * 10 + (*(*s)++ - '0');
+    return v;
+}
+
+/* b9 #11 b13 ... : an alteration replaces the natural tone. */
+static bool read_alteration(const char **s, chord_spec *sp)
+{
+    const char *p = *s;
+    int acc = 0;
+    if (*p == 'b' || *p == '-') { acc = -1; p++; }
+    else if (*p == '#' || *p == '+') { acc = 1; p++; }
+    if (!acc || !isdigit((unsigned char)*p)) return false;
+    int deg = read_int(&p);
+    switch (deg) {
+    case 5:  sp->fifth = acc < 0 ? IV_b5 : IV_s5; break;
+    case 9:  sp->ext[0][1] = false; sp->ext[0][acc < 0 ? 0 : 2] = true; break;
+    case 11: if (acc < 0) return false; sp->ext[1][1] = false; sp->ext[1][2] = true; break;
+    case 13: if (acc > 0) return false; sp->ext[2][1] = false; sp->ext[2][0] = true; break;
+    default: return false;
+    }
+    *s = p;
+    return true;
+}
+
+/* add9 add11 add13 add2 add4 add6 add b7 ... */
+static bool read_add(const char **s, chord_spec *sp)
+{
+    const char *p = *s;
+    while (*p == ' ') p++;
+    int acc = 0;
+    if (*p == 'b') { acc = -1; p++; } else if (*p == '#') { acc = 1; p++; }
+    if (!isdigit((unsigned char)*p)) return false;
+    int deg = read_int(&p);
+    switch (deg) {
+    case 2:  sp->add[sp->n_add++] = acc < 0 ? IV_b9 : acc > 0 ? IV_s9 : IV_9; break;
+    case 4:  sp->add[sp->n_add++] = acc > 0 ? IV_s11 : IV_4; break;
+    case 6:  sp->sixth = true; break;
+    case 7:  sp->add[sp->n_add++] = acc < 0 ? IV_b7 : IV_M7; break;
+    case 9:  sp->ext[0][acc + 1] = true; break;
+    case 11: sp->ext[1][acc > 0 ? 2 : 1] = true; break;
+    case 13: sp->ext[2][acc < 0 ? 0 : 1] = true; break;
+    default: return false;
+    }
+    if (sp->n_add > 3) sp->n_add = 3;
+    *s = p;
+    return true;
+}
+
+/* The quality part of a symbol (after the root, before any /bass). */
+static int read_quality(const char **s, chord_spec *sp)
+{
+    const char *p = *s;
+    bool first = true;
+    while (*p && *p != '/') {
+        if (*p == '(' || *p == ')' || *p == ',' || *p == ' ') { p++; continue; }
+        if (eat(&p, "maj") || eat(&p, "Maj") || eat(&p, "Δ") || eat(&p, "M")) {
+            int num = isdigit((unsigned char)*p) ? read_int(&p) : 0;     /* "maj" alone = major */
+            if (num) {
+                if (num != 7 && num != 9 && num != 11 && num != 13) return -1;
+                set_number(sp, num, IV_M7);
+            }
+        } else if (eat(&p, "dim7") || eat(&p, "°7")) {
+            sp->third = IV_m3; sp->fifth = IV_b5; sp->seventh = IV_bb7;
+        } else if (eat(&p, "dim") || eat(&p, "°")) {
+            sp->third = IV_m3; sp->fifth = IV_b5;
+        } else if (eat(&p, "ø")) {                                   /* ø, ø7 */
+            sp->third = IV_m3; sp->fifth = IV_b5; sp->seventh = IV_b7;
+            if (*p == '7') p++;
+        } else if (eat(&p, "aug") || (first && eat(&p, "+"))) {
+            sp->fifth = IV_s5;
+        } else if (eat(&p, "min") || (first && (eat(&p, "m") || eat(&p, "-")))) {
+            sp->third = IV_m3;
+        } else if (eat(&p, "sus2")) {
+            sp->third = IV_9;
+        } else if (eat(&p, "sus4") || eat(&p, "sus")) {
+            sp->third = IV_4;
+        } else if (eat(&p, "add")) {
+            if (!read_add(&p, sp)) return -1;
+        } else if (eat(&p, "no3")) {
+            sp->third = IV_NONE;
+        } else if (eat(&p, "no5")) {
+            sp->fifth = IV_NONE;
+        } else if (eat(&p, "6/9") || eat(&p, "69")) {
+            sp->sixth = true; sp->ext[0][1] = true;
+        } else if (read_alteration(&p, sp)) {
+            /* done */
+        } else if (isdigit((unsigned char)*p)) {
+            int num = read_int(&p);
+            if (num == 5 && first)  { sp->third = IV_NONE; }               /* power chord */
+            else if (num == 6)      { sp->sixth = true; }
+            else if (num == 7 || num == 9 || num == 11 || num == 13)
+                set_number(sp, num, sp->seventh == IV_NONE ? IV_b7 : sp->seventh);
+            else return -1;
+        } else {
+            return -1;
+        }
+        first = false;
+    }
+    *s = p;
+    return 0;
+}
+
+typedef struct { int fifths, octave; } spelled;
+
+static int spelled_steps(spelled t, uint8_t edo)
+{
+    int e = edo_of(edo);
+    return mod(t.fifths * edo_fifth(edo), e) + t.octave * e;
+}
+
+static int by_steps_edo;   /* (qsort has no context argument) */
+static int compare_steps(const void *a, const void *b)
+{
+    return spelled_steps(*(const spelled *)a, (uint8_t)by_steps_edo)
+         - spelled_steps(*(const spelled *)b, (uint8_t)by_steps_edo);
+}
+
+chord chord_make(const char *name, uint8_t edo)
+{
+    chord c = { .edo = edo };
+    const char *s = name ? name : "";
+    while (*s == ' ') s++;
+    int root;
+    chord_spec sp = { .third = IV_M3, .fifth = IV_5, .seventh = IV_NONE };
+    int bass = IV_NONE;
+    if (read_note_name(&s, &root) != 0 || read_quality(&s, &sp) != 0
+        || (*s == '/' && (s++, read_note_name(&s, &bass) != 0)) || *s) {
+        fprintf(stderr, "make_chord: can't read \"%s\"%s%s%s\n", name ? name : "(null)",
+                *s ? " (at \"" : "", *s ? s : "", *s ? "\")" : "");
+        return c;
+    }
+
+    /* the tones above the root, spelled, extensions an octave up */
+    spelled t[16];
+    int n = 0;
+    t[n++] = (spelled){ 0, 0 };
+    if (sp.third != IV_NONE)   t[n++] = (spelled){ sp.third, 0 };
+    if (sp.fifth != IV_NONE)   t[n++] = (spelled){ sp.fifth, 0 };
+    if (sp.sixth)              t[n++] = (spelled){ IV_6, 0 };
+    if (sp.seventh != IV_NONE) t[n++] = (spelled){ sp.seventh, 0 };
+    for (int i = 0; i < sp.n_add; i++) t[n++] = (spelled){ sp.add[i], 0 };
+    static const int ext_fifths[3][3] = {
+        { IV_b9, IV_9, IV_s9 }, { IV_NONE, IV_4, IV_s11 }, { IV_b13, IV_6, IV_NONE } };
+    for (int d = 0; d < 3; d++)
+        for (int a = 0; a < 3; a++)
+            if (sp.ext[d][a] && ext_fifths[d][a] != IV_NONE) t[n++] = (spelled){ ext_fifths[d][a], 1 };
+
+    /* too many for one chord: the fifth is the first to go, as in voicings */
+    if (n + (bass != IV_NONE) > CHORD_MAX)
+        for (int i = 1; i < n; i++)
+            if (t[i].fifths == IV_5 && t[i].octave == 0) { t[i] = t[--n]; break; }
+    by_steps_edo = edo;
+    qsort(t, (size_t)n, sizeof *t, compare_steps);
+
+    int e = edo_of(edo);
+    note r = edo_note(edo, root, 4);
+    if (bass != IV_NONE) {
+        int b = mod((bass - root) * edo_fifth(edo), e);   /* steps above the root's pitch class */
+        if (b != 0) {
+            chord_add(&c, (note)(r + b - e));
+            for (int i = 0; i < n; i++)                    /* the bass isn't doubled above */
+                if (mod(spelled_steps(t[i], edo), e) == b) { memmove(&t[i], &t[i + 1], (size_t)(n - i - 1) * sizeof *t); n--; i--; }
+        }
+    }
+    for (int i = 0; i < n && c.count < CHORD_MAX; i++)
+        chord_add(&c, (note)(r + spelled_steps(t[i], edo)));
+    return c;
+}
+
+/* How a 12-tone interval above the root is spelled in this chord. */
+static int interval_fifths(int semis, const chord_info *ci)
+{
+    switch (semis) {
+    case 0:  return 0;
+    case 1:  return IV_b9;
+    case 2:  return IV_9;
+    case 3:  return ci->third == THIRD_MAJOR ? IV_s9 : IV_m3;
+    case 4:  return IV_M3;
+    case 5:  return IV_4;
+    case 6:  return ci->fifth == FIFTH_FLAT ? IV_b5 : IV_s11;
+    case 7:  return IV_5;
+    case 8:  return ci->fifth == FIFTH_SHARP ? IV_s5 : IV_b13;
+    case 9:  return ci->seventh == SEVENTH_DIM ? IV_bb7 : IV_6;
+    case 10: return IV_b7;
+    default: return IV_M7;
+    }
+}
+
+chord chord_to_edo(chord c, uint8_t edo)
+{
+    int src = edo_of(c.edo), dst = edo_of(edo);
+    chord out = { .edo = edo };
+    if (src == dst) { out = c; out.edo = edo; return out; }
+
+    chord_info ci;
+    bool from_12 = src == 12 && chord_analyze(&c, &ci) == 0;
+    int intervals[CHORD_MAX], root_f = 0;
+    if (from_12) {
+        for (int i = 0; i < c.count && i < CHORD_MAX; i++)
+            intervals[i] = interval_fifths(mod(c.notes[i] - ci.root, 12), &ci);
+        /* spell the root (C# or Db?) so the whole chord needs the fewest
+         * sharps and flats: Db major is Db F Ab, C# minor is C# E G# */
+        static const int8_t pc_fifths[12] = { 0, -5, 2, -3, 4, -1, 6, 1, -4, 3, -2, 5 };
+        int best = 1 << 30;
+        for (int cand = pc_fifths[ci.root] - 12; cand <= pc_fifths[ci.root] + 12; cand += 12) {
+            int cost, lf, acc;
+            split_fifths(cand, &lf, &acc);
+            cost = 2 * (acc < 0 ? -acc : acc);              /* a plain root wins ties (Cdim7, not B#dim7) */
+            for (int i = 0; i < c.count && i < CHORD_MAX; i++) {
+                split_fifths(cand + intervals[i], &lf, &acc);
+                cost += acc < 0 ? -acc : acc;
+            }
+            if (cost < best || (cost == best && abs(cand) < abs(root_f))) { best = cost; root_f = cand; }
+        }
+    }
+
+    for (int i = 0; i < c.count && i < CHORD_MAX; i++) {
+        int n = c.notes[i], rel = n - edo_c4(c.edo), f;
+        if (from_12) f = root_f + intervals[i];
+        else         f = spell(mod(rel, src), c.edo);
+        if (f == -100) {                                   /* off the chain: nearest pitch */
+            chord_add(&out, (note)(edo_c4(edo) + lround(rel * (double)dst / src)));
+            continue;
+        }
+        int base = edo_note(c.edo, f, 4) - edo_c4(c.edo);  /* where that spelling sits in octave 4 */
+        int octave = 4 + floor_div(rel - base, src);
+        chord_add(&out, edo_note(edo, f, octave));
+    }
+    return out;
+}
+
+chord chord_octave(chord c, int octaves)
+{
+    for (int i = 0; i < c.count && i < CHORD_MAX; i++)
+        c.notes[i] = (note)(c.notes[i] + octaves * edo_of(c.edo));
     return c;
 }

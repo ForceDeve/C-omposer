@@ -4,6 +4,7 @@
  */
 #include "source.h"
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,6 +76,57 @@ int main(void)
               "tune: '}' in a string, and //vizzz isn't //viz");
         CHECK(!strcmp(f[6].name, "main") && f[6].ret == RET_OTHER && f[6].playable, "main");
     }
+
+    /* //midi next to //viz, in any order */
+    {
+        src_function g[4];
+        int m = src_scan_functions("sound a(void) {\n} //viz //midi\nsound b(void) {\n} // midi\n"
+                                   "sound c(void) {\n    chord x = make_chord(\"C\"); //show\n}\n", g, 4);
+        CHECK(m == 3 && g[0].viz && g[0].midi && !g[1].viz && g[1].midi && !g[0].has_show && g[2].has_show,
+              "//midi markers and has_show");
+    }
+
+    /* //show: what it shows */
+    struct { const char *line; const char *names; bool placeable; } shows[] = {
+        { "chord c = make_chord(\"Am7\"); //show",   "c",     true  },
+        { "    c = chord_to_edo(c, 31);   // show",   "c",     true  },
+        { "c.notes[1]--; //show",                     "c",     true  },
+        { "n += 7; //show",                           "n",     true  },
+        { "note n; //show",                           "n",     true  },
+        { "mode_next(&s); //show",                    "s",     true  },
+        { "for (int i = 0; i < 4; i++) { //show",     "i",     true  },
+        { "return mix(a, b); //show a, b",            "a b",   true  },  /* goes before the return */
+        { "return x; //show",                         "x",     true  },
+        { "p->root = C4; //show",                     "p",     true  },
+        { "if (a == b) { //show",                     "",      true  },
+        { "x = y //show",                             "x",     false },
+        { "play(beep(C4, 1b)); //show c.count, n",    "c.count n", true },
+        { "x = 1; // shows nothing: not the word",    NULL,    false },
+        { "printf(\"//show\"); x = 2;",               NULL,    false },
+    };
+    for (size_t i = 0; i < sizeof shows / sizeof *shows; i++) {
+        src_show sh[2];
+        int m = src_scan_shows(shows[i].line, sh, 2);
+        if (!shows[i].names) { CHECK(m == 0, "\"%s\" isn't a //show line", shows[i].line); continue; }
+        char got[256] = "";
+        for (int k = 0; m == 1 && k < sh[0].n_names; k++) {
+            if (k) strcat(got, " ");
+            strcat(got, sh[0].names[k]);
+        }
+        CHECK(m == 1 && !strcmp(got, shows[i].names) && sh[0].placeable == shows[i].placeable,
+              "\"%s\": shows \"%s\" (placeable %d), expected \"%s\"", shows[i].line, got,
+              m == 1 && sh[0].placeable, shows[i].names);
+    }
+
+    /* //show: the recording call goes on the same line */
+    T("chord c = make_chord(\"Am7\"); //show\n",
+      "chord c = make_chord(\"Am7\"); cm7_show_(1, \"c\", (c));  //show\n");
+    T("\nfor (int i = 0; i < 4; i++) { //show i\n",
+      "\nfor (int i = 0; i < 4; i++) { cm7_show_(2, \"i\", (i));  //show i\n");
+    T("return x; //show\n", " cm7_show_(1, \"x\", (x)); return x; //show\n");
+    T("x = y //show\n", "x = y //show\n");                 /* nowhere to put it: left alone */
+    T("note n = C4; //show\n", "note n = 60; cm7_show_(1, \"n\", (n));  //show\n");
+
     printf("%d/%d checks passed\n", checks - failures, checks);
     return failures ? 1 : 0;
 }

@@ -393,6 +393,7 @@ sound synth_render(const synth_patch *p, const part *notes)
     }
     free(ev);
     if (end > out.length) out.frames = end;
+    marks_from_part(&out, notes, MARK_NOTE);
     return out;
 }
 
@@ -643,5 +644,6 @@ sound drums_render(const drum_kit *k, const part *hits)
         yr = out.r[i] + a * (yr - out.r[i]);
         out.l[i] = yl; out.r[i] = yr;
     }
+    marks_from_part(&out, hits, MARK_DRUM);
     return out;
 }

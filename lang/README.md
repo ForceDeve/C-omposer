@@ -10,6 +10,17 @@
 
 `chord_from_scale(&s, degree, 3|4)` stacks thirds, so a progression is a list of degrees: I–vi–IV–V = `{0, 5, 3, 4}`.
 
+Chords by name, and between tunings:
+
+```c
+chord a = make_chord("Am7");               /* A C E G, root in octave 4      */
+chord b = make_chord("C7", 31);            /* tuning optional: 31-EDO C7      */
+chord c = chord_to_edo(a, 31);             /* the same chord, spelled, in 31  */
+chord d = chord_octave(b, -1);             /* an octave down (31 steps here)  */
+```
+
+`make_chord` reads what `chord_name` writes plus the usual spellings (`maj7 M7 Δ7`, `m min -`, `dim °`, `dim7`, `m7b5 ø`, `aug +`, `sus2 sus4`, `5 6 6/9 7 9 11 13`, `add9`, `(b9,#11)`, `no3`, `/E`). An unreadable name gives an empty chord and a message in the Output panel. Notes are spelled on the chain of fifths, so in 31-EDO a diminished seventh isn't a major sixth and C# isn't Db. `chord_to_edo` converts by spelling, not nearest pitch: a 12-EDO chord is read first (root, third, fifth…) and rebuilt interval by interval; 12-EDO can't tell C# from Db, so it picks the spelling with the fewest accidentals (Db major, C# minor). Quarter tones and other notes off the chain of fifths go to the nearest pitch. (`chord_make` is the plain-C name in `music.h`.)
+
 ## Tunings (EDO)
 
 `edo` = equal steps per octave; `0` means 12, so zero-initialised structs are standard tuning. In a tuning the note byte counts its steps (`note++` = one step). Middle C is `edo_c4(edo)`: 60 in 12-EDO (MIDI-compatible), 124 in 31-EDO, about 256/edo octaves of range.
@@ -28,7 +39,7 @@ Tests: `ctest` from the build dir, or `./build/lang/test_music`.
 
 ## The prelude (`include/cm7.h`)
 
-Every song gets: `play(sound)`, `layer`, `rest(ticks)`, `tempo(bpm)`, `beep(note, len)`, `beep_chord`, `synth(PATCH_…, part)`, `drum_machine(KIT_…, part)`, `load_sample(path)`, `pattern("x...", KICK)`, `one_note`, `one_chord`, `chord_of(n, …)`, `mix`, `then`, `repeat`, plus all of `audio.h` and `music.h`.
+Every song gets: `play(sound)`, `layer`, `rest(ticks)`, `tempo(bpm)`, `beep(note, len)`, `beep_chord`, `synth(PATCH_…, part)`, `drum_machine(KIT_…, part)`, `load_sample(path)`, `pattern("x...", KICK)`, `one_note`, `one_chord`, `chord_of(n, …)`, `make_chord(name[, edo])`, `mix`, `then`, `repeat`, plus all of `audio.h` and `music.h`.
 
 Language extras are translated to C on the same lines (`src/source.c`): note literals `C4 F#3 Bb2` → MIDI numbers, `1b` → `BEATS(1)`, `2bars` → `BARS(2)`, `250ms` → `MS(250)`, `2s` → `SECONDS(2)`, `120bpm` → `120`.
 

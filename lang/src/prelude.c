@@ -118,11 +118,144 @@ chord chord_of(int count, ...)
 note  cm7_default_note(void)  { return 60; }
 chord cm7_default_chord(void) { return chord_of(3, 60, 64, 67); }
 
+/* ---- //show: what a variable holds, each time the line runs -------- */
+
+typedef struct { int line; uint32_t at; char name[64]; char *text; } show_rec;
+static show_rec *shows;
+static int n_shows, cap_shows;
+#define SHOWS_MAX      20000
+#define SHOWS_PER_LINE 256          /* a long loop doesn't need every value */
+
+static void show_add(int line, const char *name, const char *fmt, ...)
+{
+    if (n_shows >= SHOWS_MAX) return;
+    int same = 0;
+    for (int i = n_shows - 1; i >= 0 && same < SHOWS_PER_LINE; i--)
+        if (shows[i].line == line && !strcmp(shows[i].name, name)) same++;
+    if (same >= SHOWS_PER_LINE) return;
+    if (n_shows == cap_shows) {
+        int cap = cap_shows ? cap_shows * 2 : 64;
+        show_rec *v = realloc(shows, (size_t)cap * sizeof *v);
+        if (!v) return;
+        shows = v; cap_shows = cap;
+    }
+    char text[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof text, fmt, ap);
+    va_end(ap);
+    for (char *c = text; *c; c++) if (*c == '\t' || *c == '\n') *c = ' ';
+    show_rec *r = &shows[n_shows++];
+    r->line = line;
+    r->at = the_song.cursor;               /* where the song is: lets the editor follow playback */
+    snprintf(r->name, sizeof r->name, "%s", name);
+    r->text = strdup(text);
+}
+
+/* note names of up to `max` notes, "C4 E4 G4" */
+static void put_notes(char *buf, size_t size, const note *ns, int count, uint8_t edo)
+{
+    size_t len = 0;
+    buf[0] = '\0';
+    for (int i = 0; i < count && len + 8 < size; i++) {
+        char nm[16];
+        len += (size_t)snprintf(buf + len, size - len, "%s%s", i ? " " : "", note_name_edo(ns[i], edo, nm, sizeof nm));
+    }
+}
+
+void cm7_show_note(int line, const char *name, unsigned char n)
+{
+    char nm[16];
+    show_add(line, name, "%s · %d · %.1f Hz", note_name(n, nm, sizeof nm), n, note_freq(n));
+}
+
+void cm7_show_chord(int line, const char *name, chord c)
+{
+    char nm[32], ns[160];
+    if (!c.count) { show_add(line, name, "(empty chord) · %d-EDO", edo_of(c.edo)); return; }
+    chord_name(&c, nm, sizeof nm);
+    put_notes(ns, sizeof ns, c.notes, c.count < CHORD_MAX ? c.count : CHORD_MAX, c.edo);
+    show_add(line, name, "%s · %s · %d-EDO", nm, ns, edo_of(c.edo));
+}
+
+void cm7_show_scale(int line, const char *name, scale sc)
+{
+    char mode_nm[64], ns[200];
+    note deg[32];
+    int n = scale_size(&sc);
+    if (n > 32) n = 32;
+    for (int i = 0; i < n; i++) deg[i] = scale_degree(&sc, i);
+    put_notes(ns, sizeof ns, deg, n, sc.edo);
+    show_add(line, name, "%s · %s · %d-EDO", scale_mode_name(&sc, mode_nm, sizeof mode_nm), ns, edo_of(sc.edo));
+}
+
+void cm7_show_part(int line, const char *name, part p)
+{
+    char buf[400];
+    size_t len = (size_t)snprintf(buf, sizeof buf, "%u note%s · %.2f beats", p.count, p.count == 1 ? "" : "s",
+                                  p.length / (double)TICKS_PER_BEAT);
+    for (uint32_t i = 0; i < p.count && len + 24 < sizeof buf; i++) {
+        char nm[16];
+        len += (size_t)snprintf(buf + len, sizeof buf - len, "%s%s vel %d", i ? ", " : " · ",
+                                note_name_edo(p.events[i].pitch, p.events[i].edo, nm, sizeof nm), p.events[i].velocity);
+    }
+    show_add(line, name, "%s", buf);
+}
+
+void cm7_show_sound(int line, const char *name, sound s)
+{
+    float peak = sound_peak(&s);
+    show_add(line, name, "%.2f s · peak %.1f dBFS%s", (double)s.length / audio.rate,
+             peak > 0 ? 20 * log10(peak) : -120.0, s.frames > s.length ? " · rings on" : "");
+}
+
+void cm7_show_patch(int line, const char *name, synth_patch p)
+{
+    show_add(line, name, "cutoff %.0f Hz · res %.2f · drive %.2f · env %.3f/%.3f/%.2f/%.3f · gain %.1f dB",
+             p.cutoff, p.resonance, p.drive, p.amp_env.attack, p.amp_env.decay, p.amp_env.sustain,
+             p.amp_env.release, p.gain);
+}
+
+void cm7_show_int(int line, const char *name, long long v)      { show_add(line, name, "%lld", v); }
+void cm7_show_uint(int line, const char *name, unsigned long long v) { show_add(line, name, "%llu", v); }
+void cm7_show_double(int line, const char *name, double v)      { show_add(line, name, "%g", v); }
+void cm7_show_bool(int line, const char *name, bool v)          { show_add(line, name, "%s", v ? "true" : "false"); }
+void cm7_show_str(int line, const char *name, const char *v)    { show_add(line, name, v ? "\"%s\"" : "NULL", v); }
+void cm7_show_other(int line, const char *name, ...)            { show_add(line, name, "(can't show this type)"); }
+
+/* Side files for the editor, next to `prefix`: .notes (for //midi) and
+ * .show (for //show). Only written when asked (--info), never by cm7. */
+static void write_info(const char *prefix, const sound *s)
+{
+    char path[4096];
+    snprintf(path, sizeof path, "%s.notes", prefix);
+    FILE *f = fopen(path, "w");
+    if (f) {
+        fprintf(f, "length %u %u\n", s->length, audio.rate);
+        for (uint32_t i = 0; s->marks && i < s->marks->count; i++) {
+            const sound_mark *m = &s->marks->v[i];
+            if (m->kind == MARK_SAMPLE) fprintf(f, "S %u %u %s\n", m->start, m->length, m->label);
+            else fprintf(f, "N %u %u %u %u %u %u\n", m->start, m->length, m->pitch, edo_of(m->edo), m->velocity, m->kind);
+        }
+        fclose(f);
+    }
+    snprintf(path, sizeof path, "%s.show", prefix);
+    f = fopen(path, "w");
+    if (f) {
+        for (int i = 0; i < n_shows; i++)
+            fprintf(f, "%d\t%u\t%s\t%s\n", shows[i].line, shows[i].at, shows[i].name, shows[i].text);
+        fclose(f);
+    }
+    for (int i = 0; i < n_shows; i++) free(shows[i].text);
+    free(shows);
+    shows = NULL; n_shows = cap_shows = 0;
+}
+
 /* ---- the runner -------------------------------------------------- */
 
 static int usage(const char *exe)
 {
-    fprintf(stderr, "usage: %s list | %s call <function> <out.wav|.mp3|...>\n", exe, exe);
+    fprintf(stderr, "usage: %s list | %s call <function> <out.wav|.mp3|...> [--info <prefix>]\n", exe, exe);
     return 2;
 }
 
@@ -133,12 +266,15 @@ int cm7_run(int argc, char **argv, const cm7_entry *entries, int n)
         return 0;
     }
     if (argc < 4 || strcmp(argv[1], "call")) return usage(argv[0]);
+    const char *info = argc >= 6 && !strcmp(argv[4], "--info") ? argv[5] : NULL;
     for (int i = 0; i < n; i++) {
         if (strcmp(entries[i].name, argv[2])) continue;
         audio.bpm = 120;
         the_song = song_new();
         sound s = entries[i].call();
+        if (info) write_info(info, &s);           /* //show works for silent functions too */
         if (!s.frames) {
+            sound_free(&s);
             fprintf(stderr, "%s() made no sound\n", argv[2]);
             return 3;
         }

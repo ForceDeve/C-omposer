@@ -49,9 +49,67 @@ sound sound_silence(uint32_t ticks)
     return s;
 }
 
+/* ---- marks: what a sound is made of ------------------------------- */
+
+#define MARKS_MAX 50000          /* plenty for a piano roll; repeats stop adding past it */
+
+static void marks_free(sound_marks *m)
+{
+    if (!m) return;
+    free(m->v);
+    free(m);
+}
+
+void sound_mark_add(sound *s, sound_mark m)
+{
+    if (!s->marks && !(s->marks = calloc(1, sizeof *s->marks))) return;
+    sound_marks *k = s->marks;
+    if (k->count >= MARKS_MAX) return;
+    if (k->count == k->cap) {
+        uint32_t cap = k->cap ? k->cap * 2 : 16;
+        sound_mark *v = realloc(k->v, cap * sizeof *v);
+        if (!v) return;
+        k->v = v; k->cap = cap;
+    }
+    k->v[k->count++] = m;
+}
+
+/* Copy src's marks into dst, shifted; marks moved before frame 0 are dropped. */
+static void marks_copy(sound *dst, const sound_marks *src, int64_t offset)
+{
+    if (!src) return;
+    for (uint32_t i = 0; i < src->count; i++) {
+        sound_mark m = src->v[i];
+        int64_t at = (int64_t)m.start + offset;
+        if (at < 0 || at > UINT32_MAX) continue;
+        m.start = (uint32_t)at;
+        sound_mark_add(dst, m);
+    }
+}
+
+void sound_marks_take(sound *dst, sound *src, int64_t offset)
+{
+    if (!src->marks) return;
+    if (!dst->marks && offset == 0) { dst->marks = src->marks; src->marks = NULL; return; }
+    marks_copy(dst, src->marks, offset);
+    marks_free(src->marks);
+    src->marks = NULL;
+}
+
+void marks_from_part(sound *out, const part *p, mark_kind kind)
+{
+    for (uint32_t i = 0; i < p->count; i++) {
+        const note_event *e = &p->events[i];
+        sound_mark_add(out, (sound_mark){ .start = ticks_to_frames(e->start),
+            .length = ticks_to_frames(e->length), .pitch = e->pitch,
+            .velocity = e->velocity, .edo = e->edo, .kind = (uint8_t)kind });
+    }
+}
+
 void sound_free(sound *s)
 {
     free(s->l); free(s->r);
+    marks_free(s->marks);
     *s = (sound){ 0 };
 }
 
@@ -94,9 +152,10 @@ static void mix_into(sound *a, const sound *b, uint32_t at)
 
 sound sound_mix(sound a, sound b)
 {
-    if (!a.frames) return b;
+    if (!a.frames) { sound_free(&a); return b; }
     uint32_t len = a.length > b.length ? a.length : b.length;
     mix_into(&a, &b, 0);
+    sound_marks_take(&a, &b, 0);
     a.length = len;
     sound_free(&b);
     return a;
@@ -104,9 +163,10 @@ sound sound_mix(sound a, sound b)
 
 sound sound_then(sound a, sound b)
 {
-    if (!a.frames && !a.length) return b;
+    if (!a.frames && !a.length) { sound_free(&a); return b; }
     uint32_t at = a.length;
     mix_into(&a, &b, at);
+    sound_marks_take(&a, &b, at);
     a.length = at + b.length;
     sound_free(&b);
     return a;
@@ -121,6 +181,7 @@ sound sound_repeat(sound s, int times)
     out.length = 0;
     for (int i = 0; i < times; i++) {
         mix_into(&out, &s, out.length);
+        marks_copy(&out, s.marks, out.length);
         out.length += s.length;
     }
     sound_free(&s);
@@ -151,6 +212,12 @@ sound sound_reverse(sound s)
         t = s.r[i]; s.r[i] = s.r[j]; s.r[j] = t;
     }
     s.length = s.frames;
+    if (s.marks)                                  /* the notes run backwards too */
+        for (uint32_t i = 0; i < s.marks->count; i++) {
+            sound_mark *m = &s.marks->v[i];
+            uint32_t end = m->start + m->length;
+            m->start = end < s.frames ? s.frames - end : 0;
+        }
     return s;
 }
 
@@ -161,7 +228,16 @@ sound sound_pitch(sound s, float semitones)
     float *l = resample_channel(s.l, s.frames, speed, &nl);
     float *r = resample_channel(s.r, s.frames, speed, &nr);
     if (!l || !r) { free(l); free(r); return s; }
-    sound out = { l, r, nl < nr ? nl : nr, (uint32_t)(s.length / speed) };
+    sound out = { l, r, nl < nr ? nl : nr, (uint32_t)(s.length / speed), NULL };
+    if (s.marks) {                                /* faster and higher (or slower and lower) */
+        for (uint32_t i = 0; i < s.marks->count; i++) {
+            sound_mark m = s.marks->v[i];
+            m.start = (uint32_t)(m.start / speed);
+            m.length = (uint32_t)(m.length / speed);
+            m.pitch = (note)(m.pitch + lround(semitones * edo_of(m.edo) / 12.0));
+            sound_mark_add(&out, m);
+        }
+    }
     sound_free(&s);
     return out;
 }
@@ -173,6 +249,17 @@ sound sound_trim(sound s, uint32_t start, uint32_t frames)
     sound out = sound_new(frames);
     memcpy(out.l, s.l + start, frames * sizeof(float));
     memcpy(out.r, s.r + start, frames * sizeof(float));
+    if (s.marks)                                  /* what's left of each note */
+        for (uint32_t i = 0; i < s.marks->count; i++) {
+            sound_mark m = s.marks->v[i];
+            uint32_t a = m.start, b = m.start + m.length;
+            if (b <= start || a >= start + frames) continue;
+            if (a < start) a = start;
+            if (b > start + frames) b = start + frames;
+            m.start = a - start;
+            m.length = b - a;
+            sound_mark_add(&out, m);
+        }
     sound_free(&s);
     return out;
 }
@@ -280,6 +367,7 @@ song song_new(void) { return (song){ 0 }; }
 void song_layer(song *s, sound section)
 {
     mix_into(&s->mix, &section, s->cursor);
+    sound_marks_take(&s->mix, &section, s->cursor);
     if (s->cursor + section.length > s->mix.length)
         s->mix.length = s->cursor + section.length;
     sound_free(&section);
@@ -330,7 +418,7 @@ static sound to_engine_rate(sound s, uint32_t file_rate)
     float *l = resample_channel(s.l, s.frames, speed, &nl);
     float *r = resample_channel(s.r, s.frames, speed, &nr);
     if (!l || !r) { free(l); free(r); return s; }
-    sound out = { l, r, nl < nr ? nl : nr, nl < nr ? nl : nr };
+    sound out = { l, r, nl < nr ? nl : nr, nl < nr ? nl : nr, NULL };
     sound_free(&s);
     return out;
 }
@@ -561,6 +649,12 @@ sound sound_load(const char *path)
     sound s = load_wav(path);
     if (!s.frames && strcasecmp(extension(path), "wav") != 0)
         s = load_ffmpeg(path);
+    if (s.frames) {                               /* for //midi: "this is a sample" */
+        sound_mark m = { .start = 0, .length = s.length ? s.length : s.frames, .kind = MARK_SAMPLE };
+        const char *base = strrchr(path, '/');
+        snprintf(m.label, sizeof m.label, "%s", base ? base + 1 : path);
+        sound_mark_add(&s, m);
+    }
     return s;
 }
 

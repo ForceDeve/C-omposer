@@ -55,9 +55,43 @@ part  one_chord(chord c, uint32_t length);
 /* chord_of(3, C4, E4, G4) */
 chord chord_of(int count, ...);
 
+/* A chord from its name, the tuning optional (12 when left out):
+ *     chord a = make_chord("Am7");
+ *     chord b = make_chord("C7", 31);      31-EDO, spelled properly
+ * Root in octave 4; chord_octave(c, -1) moves it. See chord_make() in
+ * music.h for every spelling it reads. */
+#define make_chord(...) cm7_make_chord_(__VA_ARGS__, 0, 0)
+#define cm7_make_chord_(name, edo, ...) chord_make((name), (uint8_t)(edo))
+
 static inline sound mix(sound a, sound b) { return sound_mix(a, b); }
 static inline sound then(sound a, sound b) { return sound_then(a, b); }
 static inline sound repeat(sound s, int times) { return sound_repeat(s, times); }
+
+/* ---- //show: the translator adds cm7_show_(line, "x", x) to the line --- */
+
+void cm7_show_note(int line, const char *name, unsigned char n);   /* note = uint8_t */
+void cm7_show_chord(int line, const char *name, chord c);
+void cm7_show_scale(int line, const char *name, scale s);
+void cm7_show_part(int line, const char *name, part p);
+void cm7_show_sound(int line, const char *name, sound s);
+void cm7_show_patch(int line, const char *name, synth_patch p);
+void cm7_show_int(int line, const char *name, long long v);
+void cm7_show_uint(int line, const char *name, unsigned long long v);
+void cm7_show_double(int line, const char *name, double v);
+void cm7_show_bool(int line, const char *name, bool v);
+void cm7_show_str(int line, const char *name, const char *v);
+void cm7_show_other(int line, const char *name, ...);
+
+#define cm7_show_(line, name, x) _Generic((x),                                  \
+    unsigned char: cm7_show_note,  chord: cm7_show_chord, scale: cm7_show_scale,  \
+    part: cm7_show_part, sound: cm7_show_sound, synth_patch: cm7_show_patch,      \
+    signed char: cm7_show_int, short: cm7_show_int, int: cm7_show_int,            \
+    long: cm7_show_int, long long: cm7_show_int,                                  \
+    unsigned short: cm7_show_uint, unsigned int: cm7_show_uint,                   \
+    unsigned long: cm7_show_uint, unsigned long long: cm7_show_uint,              \
+    float: cm7_show_double, double: cm7_show_double, bool: cm7_show_bool,         \
+    char *: cm7_show_str, const char *: cm7_show_str,                             \
+    default: cm7_show_other)((line), (name), (x))
 
 /* ---- used by the generated runner -------------------------------- */
 
