@@ -16,6 +16,7 @@
  */
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -218,3 +219,102 @@ chord chord_to_edo(chord c, uint8_t edo);
 
 /* Up (or down, negative) whole octaves, in the chord's own tuning. */
 chord chord_octave(chord c, int octaves);
+
+/* ------------------------------------------------------------------ */
+/*  the wheels: distance, turning, mirroring                           */
+/* ------------------------------------------------------------------ */
+
+/* The pitch classes of a tuning laid around a clock face, C at 12 o'clock.
+ * On the chromatic wheel neighbours are one step apart (C C# D ... B; 31
+ * spots in 31-EDO); on the wheel of fifths they are a fifth apart
+ * (C G D A E ...), so keys that share many notes sit side by side.
+ * A wheel has no octaves: C4 and C2 are the same spot.
+ *
+ * Everything here works the same on a note and on a chord, and in every
+ * tuning: a note's tuning is passed in (0 = 12), a chord carries its own. */
+typedef enum { WHEEL_CHROMATIC, WHEEL_FIFTHS } wheel;
+
+/* Spots on the wheel: edo for both in 12, 19, 31, 53 ... (24-EDO's wheel
+ * of fifths has 12 spots: its quarter tones aren't on it). */
+int  wheel_size(wheel w, uint8_t edo);
+
+/* Where a note sits: 0 = C, then clockwise. On the wheel of fifths G = 1,
+ * F = 11 (in 12-EDO). -1 for a note that isn't on that wheel. */
+int  wheel_pos(note n, wheel w, uint8_t edo);
+
+/* The note at a spot, in octave 4. Spots wrap: -1 is the last one. */
+note wheel_note(int pos, wheel w, uint8_t edo);
+
+/* Signed shortest way round from a to b: + is clockwise. In 12-EDO
+ * wheel_way(C, B, WHEEL_CHROMATIC) = -1, wheel_way(C, F, WHEEL_FIFTHS) = -1,
+ * wheel_way(C, F#, ...) = +6 (half way: either way, counted clockwise).
+ * Notes off the wheel of fifths are measured on the chromatic wheel. */
+int  wheel_way(note a, note b, wheel w, uint8_t edo);
+
+/* How far apart two notes are on a wheel, octaves ignored: 0 .. size/2.
+ * On the chromatic wheel this is the interval class (C to G = 5, it's
+ * shorter downwards); on the wheel of fifths it's how related they are
+ * (C to G = 1, C to F# = 6, the farthest). */
+int  note_distance(note a, note b, wheel w, uint8_t edo);
+
+/* Move a note `spots` round the wheel, keeping its register: the result is
+ * the pitch of the new class nearest to n (ties go up). turn(C4, 1,
+ * WHEEL_FIFTHS) is G3, a fourth down, not G4. For exact steps use n + k. */
+note wheel_turn(note n, int spots, wheel w, uint8_t edo);
+
+/* Mirror image: a and b swap places and everything else flips around the
+ * point half way between them (note_mirror(E4, C4, G4) = Eb4). Mirroring
+ * around C and G is negative harmony in C. */
+static inline note note_mirror(note n, note a, note b) { return (note)(a + b - n); }
+
+/* "P5", "M3", "m7", "A4", "P8", "M10", "-m3" (down). In other tunings the
+ * interval is spelled on the chain of fifths, so 31-EDO's 7 steps is "A2"
+ * and 6 steps "d3", next to its "m3" of 8; steps off the chain get a "^" for
+ * each step up ("^M3"). Returns buf. */
+char *interval_name(int steps, uint8_t edo, char *buf, size_t size);
+
+/* ---- chords: the same ideas, note by note ------------------------- */
+
+chord chord_transpose(chord c, int steps);                   /* every note + steps */
+chord chord_turn(chord c, int spots, wheel w);              /* every note turned  */
+chord chord_mirror(chord c, note a, note b);                /* every note mirrored, re-sorted */
+
+/* Inversions: 1 = first (the lowest note goes up an octave), 2 = second,
+ * ...; negative takes the top note down instead. */
+chord chord_inversion(chord c, int k);
+
+/* Is the note's pitch class in the chord (any octave)? */
+bool  chord_has(const chord *c, note n);
+
+/* Pitch classes the two chords share (C and Am share 2: C, E). */
+int   chord_common(const chord *a, const chord *b);
+
+/* Voice-leading distance: the least total movement, in spots of the
+ * wheel, that turns one chord's pitch classes into the other's (every note
+ * goes somewhere, every target is reached; octaves ignored). C -> Am is
+ * 2 (G up a whole tone), C -> G is 3, C -> F# is 6 on the chromatic wheel.
+ * A chord in another tuning is converted to a's first. -1 if one is empty. */
+int   chord_distance(const chord *a, const chord *b, wheel w);
+
+/* `to`, voiced as close as possible to `from`: every voice of `from` moves
+ * the shortest way to a note of `to` and every note of `to` is played.
+ * chord_lead(C major, F major) keeps C and moves E->F, G->A. */
+chord chord_lead(chord from, chord to);
+
+/* The neo-Riemannian moves on a major or minor triad (anything else comes
+ * back unchanged). Each moves one note, the least it can:
+ *   P (parallel)      C  <-> Cm    the third, by a chromatic semitone
+ *   L (leading tone)  C  <-> Em    C down a semitone to B
+ *   R (relative)      C  <-> Am    G up a whole tone to A
+ * Compose them: chord_L(chord_P(c)). Work in every tuning. */
+chord chord_P(chord c);
+chord chord_L(chord c);
+chord chord_R(chord c);
+
+/* ---- scales -------------------------------------------------------- */
+
+/* Is the note's pitch class in the scale (any octave)? */
+bool  scale_has(const scale *s, note n);
+
+/* The nearest note of the scale (ties go up). snap(C#4, C major) = D4. */
+note  note_snap(note n, const scale *s);

@@ -382,6 +382,117 @@ static void test_chord_make(void)
     CHECK(chord_octave(chord_make("C", 31), 1).notes[0] == c31 + 31, "31-EDO octave is 31 steps");
 }
 
+static const char *iname(int steps, uint8_t edo)
+{
+    static char buf[4][16];
+    static int i;
+    i = (i + 1) % 4;
+    return interval_name(steps, edo, buf[i], sizeof buf[i]);
+}
+
+static void test_wheels(void)
+{
+    /* where notes sit */
+    CHECK(wheel_size(WHEEL_CHROMATIC, 0) == 12 && wheel_size(WHEEL_FIFTHS, 0) == 12, "12 spots");
+    CHECK(wheel_size(WHEEL_FIFTHS, 31) == 31, "31-EDO: one wheel of 31 fifths");
+    CHECK(wheel_size(WHEEL_FIFTHS, 24) == 12, "24-EDO: quarter tones aren't on the wheel of fifths");
+    CHECK(wheel_pos(G4, WHEEL_FIFTHS, 0) == 1 && wheel_pos(F4, WHEEL_FIFTHS, 0) == 11, "G = 1, F = 11");
+    CHECK(wheel_pos(Gb4, WHEEL_FIFTHS, 0) == 6, "F# opposite C");
+    CHECK(wheel_pos(E4 - 24, WHEEL_CHROMATIC, 0) == 4, "octaves don't matter");
+    CHECK(wheel_note(-1, WHEEL_FIFTHS, 0) == F4 && wheel_note(2, WHEEL_FIFTHS, 0) == D4, "spots -> notes");
+    CHECK(wheel_pos(edo_c4(24) + 1, WHEEL_FIFTHS, 24) == -1, "a quarter tone is off the wheel");
+
+    /* ways and distances */
+    CHECK(wheel_way(C4, B4, WHEEL_CHROMATIC, 0) == -1, "C to B: one step back");
+    CHECK(wheel_way(C4, F4, WHEEL_FIFTHS, 0) == -1, "C to F: one fifth back");
+    CHECK(wheel_way(C4, Gb4, WHEEL_FIFTHS, 0) == 6, "half way counts clockwise");
+    CHECK(note_distance(C4, G4, WHEEL_CHROMATIC, 0) == 5, "C-G: 5 the short way");
+    CHECK(note_distance(C4, G4, WHEEL_FIFTHS, 0) == 1, "C-G: neighbours on the fifths");
+    CHECK(note_distance(C4, Db4, WHEEL_FIFTHS, 0) == 5, "C-Db: far on the fifths");
+    note c31 = edo_c4(31), g31 = edo_note(31, 1, 4), fs31 = edo_note(31, 6, 4), gb31 = edo_note(31, -6, 4);
+    CHECK(note_distance(c31, g31, WHEEL_FIFTHS, 31) == 1, "31-EDO: C-G one fifth");
+    CHECK(note_distance(c31, fs31, WHEEL_FIFTHS, 31) == 6 && note_distance(c31, gb31, WHEEL_FIFTHS, 31) == 6,
+          "31-EDO: F# and Gb both 6 fifths away, on different sides");
+    CHECK(fs31 != gb31, "31-EDO: F# is not Gb");
+
+    /* turning keeps the register */
+    CHECK(wheel_turn(C4, 1, WHEEL_FIFTHS, 0) == G4 - 12, "C4 turned a fifth: G3");
+    CHECK(wheel_turn(C4, 1, WHEEL_CHROMATIC, 0) == Db4, "C4 + 1 spot: C#4");
+    CHECK(wheel_turn(C4, -2, WHEEL_FIFTHS, 0) == Bb4 - 12, "two fifths down from C: Bb3");
+    CHECK(wheel_turn(c31, 1, WHEEL_FIFTHS, 31) == g31 - 31, "31-EDO turn");
+    CHECK(wheel_turn(edo_c4(24) + 1, 1, WHEEL_FIFTHS, 24) == edo_c4(24) + 14 + 1 - 24,
+          "24-EDO: a quarter tone turns with its neighbour");
+
+    /* mirrors */
+    CHECK(note_mirror(E4, C4, G4) == Eb4 && note_mirror(C4, C4, G4) == G4, "negative harmony: E <-> Eb, C <-> G");
+
+    /* interval names */
+    CHECK(!strcmp(iname(7, 0), "P5") && !strcmp(iname(4, 0), "M3") && !strcmp(iname(3, 0), "m3"), "P5 M3 m3");
+    CHECK(!strcmp(iname(6, 0), "A4") && !strcmp(iname(1, 0), "m2") && !strcmp(iname(10, 0), "m7"), "A4 m2 m7");
+    CHECK(!strcmp(iname(12, 0), "P8") && !strcmp(iname(16, 0), "M10") && !strcmp(iname(0, 0), "P1"), "P8 M10 P1");
+    CHECK(!strcmp(iname(-3, 0), "-m3"), "down: -m3 (got %s)", iname(-3, 0));
+    CHECK(!strcmp(iname(18, 31), "P5") && !strcmp(iname(10, 31), "M3") && !strcmp(iname(8, 31), "m3"), "31: P5 M3 m3");
+    CHECK(!strcmp(iname(7, 31), "A2") && !strcmp(iname(6, 31), "d3") && !strcmp(iname(2, 31), "A1"),
+          "31: A2 d3 A1 (got %s %s %s)", iname(7, 31), iname(6, 31), iname(2, 31));
+    CHECK(!strcmp(iname(25, 31), "A6"), "31: harmonic seventh is A6 (got %s)", iname(25, 31));
+    CHECK(iname(9, 24)[0] == '^', "24: 9 steps is a quarter tone above something (got %s)", iname(9, 24));
+}
+
+static void test_chord_math(void)
+{
+    chord C = chord_make("C", 0), Am = chord_make("Am", 0), F = chord_make("F", 0), G = chord_make("G", 0);
+    chord Em = chord_make("Em", 0), Cm = chord_make("Cm", 0);
+    char a[32], b[32];
+
+    CHECK(NOTES(chord_transpose(C, 2), D4, Gb4, A4), "C up a tone: D");
+    CHECK(NOTES(chord_inversion(C, 1), E4, G4, C5), "first inversion");
+    CHECK(NOTES(chord_inversion(C, 2), G4, C5, E5), "second inversion");
+    CHECK(NOTES(chord_inversion(C, -1), G4 - 12, C4, E4), "top note down");
+    CHECK(NOTES(chord_mirror(C, C4, G4), C4, Eb4, G4), "negative C is Cm (mirrored around C-G)");
+    CHECK(NOTES(chord_turn(C, 1, WHEEL_FIFTHS), G4 - 12, B4 - 12, D4), "C turned a fifth: G, kept low");
+
+    CHECK(chord_has(&C, E4 + 24) && !chord_has(&C, F4), "has: any octave");
+    CHECK(chord_common(&C, &Am) == 2 && chord_common(&C, &G) == 1 && chord_common(&C, &C) == 3, "common tones");
+
+    CHECK(chord_distance(&C, &C, WHEEL_CHROMATIC) == 0, "no move");
+    CHECK(chord_distance(&C, &Am, WHEEL_CHROMATIC) == 2, "C -> Am: G up a tone (got %d)", chord_distance(&C, &Am, WHEEL_CHROMATIC));
+    CHECK(chord_distance(&C, &Em, WHEEL_CHROMATIC) == 1, "C -> Em: C down a semitone");
+    CHECK(chord_distance(&C, &G, WHEEL_CHROMATIC) == 3, "C -> G: 3 (got %d)", chord_distance(&C, &G, WHEEL_CHROMATIC));
+    CHECK(chord_distance(&C, &Cm, WHEEL_CHROMATIC) == 1, "C -> Cm: 1");
+    chord C7 = chord_make("C7", 0), Fs = chord_make("F#", 0);
+    CHECK(chord_distance(&C, &C7, WHEEL_CHROMATIC) == 2, "C -> C7: a voice splits off to Bb (got %d)",
+          chord_distance(&C, &C7, WHEEL_CHROMATIC));
+    CHECK(chord_distance(&C7, &C, WHEEL_CHROMATIC) == 2, "and back: symmetric");
+    CHECK(chord_distance(&C, &Fs, WHEEL_CHROMATIC) == 6, "C -> F#: 6");
+    CHECK(chord_distance(&C, &G, WHEEL_FIFTHS) < chord_distance(&C, &Fs, WHEEL_FIFTHS), "on the fifths, G is near and F# far");
+    chord empty = {0};
+    CHECK(chord_distance(&C, &empty, WHEEL_CHROMATIC) == -1, "empty: -1");
+
+    CHECK(NOTES(chord_lead(C, F), C4, F4, A4), "C -> F: C stays, E->F, G->A (got %s)", chord_name(&C, a, sizeof a));
+    CHECK(NOTES(chord_lead(C, G), B4 - 12, D4, G4), "C -> G: B3 D4 G4");
+    chord led = chord_lead(C, C7);
+    CHECK(led.count == 4 && chord_has(&led, Bb4), "C -> C7 gains a voice: %s", chord_name(&led, b, sizeof b));
+
+    CHECK(NOTES(chord_P(C), C4, Eb4, G4) && NOTES(chord_P(Cm), C4, E4, G4), "P: C <-> Cm");
+    CHECK(NOTES(chord_L(C), B4 - 12, E4, G4), "L: C -> Em (B under)");
+    CHECK(NOTES(chord_L(chord_L(C)), C4, E4, G4), "L twice: back");
+    CHECK(NOTES(chord_R(C), C4, E4, A4), "R: C -> Am");
+    CHECK(NOTES(chord_R(chord_R(C)), C4, E4, G4), "R twice: back");
+    CHECK(NOTES(chord_R(C7), C4, E4, G4, Bb4), "a seventh chord comes back as is");
+    chord C31 = chord_make("C", 31), Cm31 = chord_make("Cm", 31), Am31 = chord_make("Am", 31);
+    CHECK(chord_common(&C31, &Am31) == 2, "31-EDO: C and Am share 2");
+    CHECK(!memcmp(chord_P(C31).notes, Cm31.notes, 3), "31-EDO P: C -> Cm");
+    chord r31 = chord_R(C31);
+    CHECK(chord_common(&r31, &Am31) == 3, "31-EDO R: C -> Am");
+    chord ch = chord_make("Am", 0), ch31 = chord_to_edo(ch, 31);
+    CHECK(chord_distance(&C31, &ch, WHEEL_CHROMATIC) == chord_distance(&C31, &ch31, WHEEL_CHROMATIC),
+          "a 12-EDO chord is converted to the other's tuning");
+
+    scale Cmaj = { .root = C4, .kind = SCALE_MAJOR };
+    CHECK(scale_has(&Cmaj, E4 + 12) && !scale_has(&Cmaj, Eb4), "scale_has");
+    CHECK(note_snap(Db4, &Cmaj) == D4 && note_snap(Bb4, &Cmaj) == B4 && note_snap(G4, &Cmaj) == G4, "snap: ties go up");
+}
+
 int main(void)
 {
     test_note();
@@ -391,6 +502,8 @@ int main(void)
     test_progressions();
     test_edo();
     test_chord_make();
+    test_wheels();
+    test_chord_math();
     printf("%d/%d checks passed\n", checks - failures, checks);
     return failures ? 1 : 0;
 }

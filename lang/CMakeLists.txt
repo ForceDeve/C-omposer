@@ -2,6 +2,7 @@
 # The interpreter and the compiler/CLI will link this too.
 add_library(cm7_runtime STATIC
         src/music.c
+        src/music_math.c
         src/audio_core.c
         src/synth.c
         src/sampler.c

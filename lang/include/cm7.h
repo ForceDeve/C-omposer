@@ -63,6 +63,38 @@ chord chord_of(int count, ...);
 #define make_chord(...) cm7_make_chord_(__VA_ARGS__, 0, 0)
 #define cm7_make_chord_(name, edo, ...) chord_make((name), (uint8_t)(edo))
 
+/* ---- the same math on notes and chords ---------------------------
+ *
+ *   distance(a, b)                  how far apart, octaves ignored (0 .. 6 in 12-EDO)
+ *   distance(a, b, WHEEL_FIFTHS)    ... counted in fifths: how related they are
+ *   distance(a, b, w, 31)           notes in 31-EDO (a chord knows its tuning)
+ *   transpose(x, steps)             exact steps up (negative: down)
+ *   turn(x, spots[, w[, edo]])      round the wheel, staying in the same register
+ *   mirror(x, a, b)                 flip so a and b swap: mirror(c, C4, G4) is negative harmony
+ *
+ * x, a and b are notes or chords (both the same kind). For chords,
+ * distance is the voice-leading distance: the least total movement. */
+#define distance(...)  cm7_distance_(__VA_ARGS__, 0, 0, 0)
+#define turn(...)      cm7_turn_(__VA_ARGS__, 0, 0, 0)
+#define transpose(x, steps) _Generic((x), chord: chord_transpose, default: cm7_transpose_note)((x), (steps))
+#define mirror(x, a, b)     _Generic((x), chord: chord_mirror, default: cm7_mirror_note)((x), (a), (b))
+
+#define cm7_distance_(a, b, w, edo, ...) \
+    _Generic((a), chord: cm7_distance_chord, default: cm7_distance_note)((a), (b), (w), (edo))
+#define cm7_turn_(x, spots, w, edo, ...) \
+    _Generic((x), chord: cm7_turn_chord, default: cm7_turn_note)((x), (spots), (w), (edo))
+
+static inline int   cm7_distance_note(int a, int b, int w, int edo)
+{ return note_distance((note)a, (note)b, (wheel)w, (uint8_t)edo); }
+static inline int   cm7_distance_chord(chord a, chord b, int w, int edo)
+{ (void)edo; return chord_distance(&a, &b, (wheel)w); }
+static inline note  cm7_turn_note(int n, int spots, int w, int edo)
+{ return wheel_turn((note)n, spots, (wheel)w, (uint8_t)edo); }
+static inline chord cm7_turn_chord(chord c, int spots, int w, int edo)
+{ (void)edo; return chord_turn(c, spots, (wheel)w); }
+static inline note  cm7_transpose_note(int n, int steps) { return (note)(n + steps); }
+static inline note  cm7_mirror_note(int n, int a, int b) { return note_mirror((note)n, (note)a, (note)b); }
+
 static inline sound mix(sound a, sound b) { return sound_mix(a, b); }
 static inline sound then(sound a, sound b) { return sound_then(a, b); }
 static inline sound repeat(sound s, int times) { return sound_repeat(s, times); }

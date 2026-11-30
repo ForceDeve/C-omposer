@@ -70,7 +70,8 @@ There are **two layers**, and adding something to the language usually touches b
 
 | Thing | Declared | Implemented |
 |---|---|---|
-| `note` (uint8_t), `scale`, `chord`, EDO functions, chord naming, chords from names (`chord_make`) and between tunings (`chord_to_edo`) | `lang/include/music.h` (`note` :31, `scale` :122, `chord` :152) | `lang/src/music.c` |
+| `note` (uint8_t), `scale`, `chord`, EDO functions, chord naming, chords from names (`chord_make`) and between tunings (`chord_to_edo`) | `lang/include/music.h` (`note` :32, `scale` :118, `chord` :149) | `lang/src/music.c` |
+| Wheels (chromatic / fifths), `distance`, `turn`, `mirror`, intervals, voice leading, P/L/R, `note_snap` | `lang/include/music.h` (`wheel` :235) + generic macros in `cm7.h` | `lang/src/music_math.c` |
 | `sound`, `part`, `synth_patch`, `drum_kit`, `sampler`, `song`, presets, effects | `lang/include/audio.h` (`sound` :66, `part` :107, `synth_patch` :172, `song` :275) | `audio_core.c` (sound/part/song/files), `synth.c`, `sampler.c`, `fx.c` |
 | Prelude: `play layer rest tempo beep beep_chord synth drum_machine load_sample pattern one_note one_chord chord_of make_chord mix then repeat` | `lang/include/cm7.h` | `lang/src/prelude.c` |
 | Note literals & units (`C4`, `2b`, `120bpm`) | — | `lang/src/source.c`: `note_literal()` :85, unit table :170 |

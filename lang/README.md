@@ -21,6 +21,21 @@ chord d = chord_octave(b, -1);             /* an octave down (31 steps here)  */
 
 `make_chord` reads what `chord_name` writes plus the usual spellings (`maj7 M7 Δ7`, `m min -`, `dim °`, `dim7`, `m7b5 ø`, `aug +`, `sus2 sus4`, `5 6 6/9 7 9 11 13`, `add9`, `(b9,#11)`, `no3`, `/E`). An unreadable name gives an empty chord and a message in the Output panel. Notes are spelled on the chain of fifths, so in 31-EDO a diminished seventh isn't a major sixth and C# isn't Db. `chord_to_edo` converts by spelling, not nearest pitch: a 12-EDO chord is read first (root, third, fifth…) and rebuilt interval by interval; 12-EDO can't tell C# from Db, so it picks the spelling with the fewest accidentals (Db major, C# minor). Quarter tones and other notes off the chain of fifths go to the nearest pitch. (`chord_make` is the plain-C name in `music.h`.)
 
+## Wheels, distances and chord moves (`include/music.h`, `src/music_math.c`)
+
+Pitch classes sit round a clock face, C at the top: the **chromatic wheel** (`WHEEL_CHROMATIC`, neighbours a step apart) or the **wheel of fifths** (`WHEEL_FIFTHS`, C G D A …, related keys side by side). There are no octaves on a wheel. The same functions work on notes and chords and in every tuning:
+
+```c
+distance(C4, G4)                    /* 5: the short way round the chromatic wheel */
+distance(C4, G4, WHEEL_FIFTHS)      /* 1: neighbours                               */
+distance(c, am)                     /* 2: voice leading, the least total movement  */
+transpose(c, 2)                     /* exact steps, note or chord                  */
+turn(C4, 1, WHEEL_FIFTHS)           /* G3: round the wheel, same register          */
+mirror(c, C4, G4)                   /* C -> Cm: negative harmony in C              */
+```
+
+Plus `wheel_pos`/`wheel_note`/`wheel_way`/`wheel_size`, `interval_name` ("P5", "-m3", "A2" in 31-EDO), `chord_inversion`, `chord_lead` (`to` voiced closest to `from`), `chord_has`, `chord_common`, the neo-Riemannian `chord_P`/`chord_L`/`chord_R`, `scale_has` and `note_snap`. A note's tuning is the last argument (`distance(a, b, WHEEL_FIFTHS, 31)`); a chord carries its own, and a chord in another tuning is converted first. `distance`, `transpose`, `turn` and `mirror` are prelude macros (C11 `_Generic`), so a song can't define its own functions with those names.
+
 ## Tunings (EDO)
 
 `edo` = equal steps per octave; `0` means 12, so zero-initialised structs are standard tuning. In a tuning the note byte counts its steps (`note++` = one step). Middle C is `edo_c4(edo)`: 60 in 12-EDO (MIDI-compatible), 124 in 31-EDO, about 256/edo octaves of range.
