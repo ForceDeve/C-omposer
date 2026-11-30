@@ -1,0 +1,99 @@
+#include <cm7.h>
+
+/*
+ * Make your own synth.
+ *
+ * A voice is a function that makes ONE sample of ONE note: the engine
+ * calls it for every sample of every note (2x oversampled, so it stays
+ * clean). ▶ in the margin plays a voice on a short phrase.
+ *
+ *   v->hz  v->vel  v->gate  v->t  v->knob[0..7]      what the voice knows
+ *   saw square pulse triangle sine noise lfo fm unison  oscillators
+ *   adsr glide slew                                     envelopes
+ *   lowpass highpass bandpass ladder comb               filters
+ *   drive fold pan                                      shaping
+ *   patch_voice(p)                                      a stock synth inside yours
+ *
+ * Blocks remember their state by the order they're called in, so call the
+ * same blocks every sample: no saw() hidden behind an if. Times are plain
+ * seconds here (0.25), not 250ms. One note at about 0.3 leaves room for
+ * chords.
+ */
+
+/* Subtractive: two oscillators into a ladder filter with its own envelope. */
+float organ(voice v) {
+    float s = saw(v->hz) + 0.5 * square(v->hz * 2.0 + 0.7);
+    float cutoff = 300 + 4000 * adsr(0.001, 0.25, 0.2, 0.3) * v->vel;
+    s = ladder(s, cutoff, 0.45);
+    return s * adsr(0.005, 0.2, 0.7, 0.4) * 0.3;
+}
+
+/* A plucked string: a short burst of noise rings in a tuned comb filter. */
+float string(voice v) {
+    float burst = noise() * (v->t < 0.004 ? 1.0 : 0.0);
+    float s = comb(burst, v->hz, 0.997, 0.25);
+    return lowpass(s, 6000, 0.1) * adsr(0, 0, 1, 0.3) * 0.5;
+}
+
+/* Stereo supersaw that slides between notes. */
+stereo wide(voice v) {
+    stereo s = unison(WAVE_SAW, glide(0.05), 7, 40, 1.0);
+    s = lowpass(s, 800 + 5000 * adsr(0.01, 0.6, 0.3, 0.5), 0.2);
+    return stereo_scale(s, adsr(0.01, 0.3, 0.8, 0.5) * 0.2);
+}
+
+/* FM bell: a sine pushed around by another sine 3.5x its pitch. */
+float bell(voice v) {
+    float mod = 3.0 * adsr(0.001, 1.5, 0.0, 1.0) * sine(v->hz * 3.5);
+    return fm(v->hz, mod) * adsr(0.001, 2.5, 0.0, 1.5) * 0.3;
+}
+
+/* A stock synth, changed while it plays: the acid bass with a wobbling cutoff. */
+stereo wobble_acid(voice v) {
+    synth_patch p = patch(PATCH_ACID_BASS);
+    p.resonance = 0.9;
+    p.cutoff = 300 + 250 * lfo(4);
+    return drive(patch_voice(p), 0.3);
+}
+
+/* Knobs: one voice, many sounds. knob[0] = brightness. */
+float keys(voice v) {
+    float s = triangle(v->hz) + 0.3 * saw(v->hz * 1.003);
+    s = lowpass(s, 200 + v->knob[0] * adsr(0.001, 0.4, 0.3, 0.3), 0.3);
+    return s * adsr(0.003, 0.6, 0.4, 0.3) * 0.35;
+}
+
+part riff(void) {
+    part p = part_new(4b);
+    note ns[] = { C3, C3, Eb3, C3, G3, C3, Bb2, C3 };
+    for (int i = 0; i < 8; i++)
+        part_note(&p, i * 0.5b, 0.4b, ns[i], 60 + i * 8);
+    return p;
+}
+
+/* Changing a preset without writing a voice: */
+sound dark_pluck(void) {
+    synth_patch p = patch(PATCH_PLUCK);
+    p.cutoff = 200;
+    p.amp_env.release = 0.8;
+    return synth(p, riff());
+} //viz
+
+sound knobs(void) {
+    instrument dull = instrument_of(keys);
+    dull.knob[0] = 600;
+    instrument bright = dull;
+    bright.knob[0] = 6000;
+    return then(synth(dull, riff()), synth(bright, riff()));
+} //viz
+
+void main() {
+    tempo(120bpm);
+    play(synth(organ, riff()));
+    play(synth(string, riff()));
+    play(synth(wide, one_chord(make_chord("Am9"), 4b)));
+    play(synth(bell, one_chord(make_chord("Cmaj7"), 2b)));
+    play(synth(wobble_acid, riff()));
+    play(knobs());
+    play(dark_pluck());
+}

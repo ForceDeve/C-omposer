@@ -86,6 +86,19 @@ int main(void)
               "//midi markers and has_show");
     }
 
+    /* synth voices: float/stereo f(voice v) play on a phrase; other voice uses don't */
+    {
+        src_function g[5];
+        int m = src_scan_functions("float organ(voice v) {\n}\nstereo wide(voice v) {\n}\n"
+                                   "double bad(voice v) {\n}\nfloat two(voice v, note n) {\n}\n"
+                                   "float *ptr(voice v) {\n}\n", g, 5);
+        CHECK(m == 5 && g[0].ret == RET_VOICE && g[0].playable && g[1].ret == RET_VOICE && g[1].playable
+              && !g[2].playable && !g[3].playable && !g[4].playable, "voice functions");
+        char *h = src_harness("float organ(voice v) {\n    return saw(v->hz);\n}\n", "t.cm7");
+        CHECK(h && strstr(h, "return synth(organ, cm7_audition());"), "voice runner wrapper");
+        free(h);
+    }
+
     /* //show: what it shows */
     struct { const char *line; const char *names; bool placeable; } shows[] = {
         { "chord c = make_chord(\"Am7\"); //show",   "c",     true  },

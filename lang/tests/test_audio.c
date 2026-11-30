@@ -2,6 +2,7 @@
  * test_audio.c — measurable properties of the sound engine.
  */
 #include "audio.h"
+#include "voice.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -295,12 +296,193 @@ static void test_export_formats(void)
     sound_free(&back);
 }
 
+/* ---- synths written as voice functions (voice.h) -------------------- */
+
+static synth_patch pass_patch;
+static stereo pass_voice(voice v) { (void)v; return patch_voice(pass_patch); }
+static float saw_voice(voice v) { return saw(v->hz) * adsr(0, 0, 1, 0.01f); }
+static float string_voice(voice v)
+{
+    float burst = noise() * (v->t < 0.003 ? 1.0f : 0.0f);
+    return comb(burst, v->hz, 0.998f, 0.2f) * adsr(0, 0, 1, 0.05f);
+}
+static stereo wide_voice(voice v) { return stereo_scale(unison(WAVE_SAW, v->hz, 7, 40, 1), adsr(0.01f, 0.1f, 0.8f, 0.2f) * 0.2f); }
+static float released_voice(voice v) { return sine(v->hz) * adsr(0.001f, 0.1f, 0.7f, 0.3f) * 0.3f; }
+static float wild_voice(voice v)
+{
+    /* blocks behind an if (wrong, but must not crash) and a screaming filter */
+    float s = v->gate ? saw(v->hz) : square(v->hz);
+    s = ladder(s * 20, 30 + 15000 * (0.5f + 0.5f * lfo(9)), 1.0f);
+    return lowpass(s, 100 + 9000 * (0.5f + 0.5f * lfo(17)), 1.0f) * adsr(0.001f, 0.1f, 0.5f, 0.1f);
+}
+static float echo_voice(voice v)
+{
+    delay_line d = line(0.05f);
+    float y = tap(d, 0.01f);                      /* exactly 10 ms later */
+    feed(d, v->t == 0 ? 1.0f : 0.0f);
+    return y;
+}
+static float count_voice(voice v)
+{
+    (void)v;
+    float *m = memory(2);
+    m[0] += 1;
+    return m[0] == 1000 ? 1.0f : 0.0f;            /* the 1000th sample of the note */
+}
+static float ap_in, ap_out;
+static float allpass_voice(voice v)
+{
+    float x = noise();
+    float y = allpass(allpass(x, -0.7f), 0.3f);
+    if (!v->gate) return 0;
+    ap_in += x * x; ap_out += y * y;
+    return 0;
+}
+static float onepole_voice(voice v) { return onepole(sine(1000), 1000) * (v->gate ? 1.0f : 0.0f); }
+
+static uint32_t loudest(const sound *s)
+{
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < s->frames; i++) if (fabsf(s->l[i]) > fabsf(s->l[at])) at = i;
+    return at;
+}
+
+static float knob_voice(voice v) { return sine(v->hz) * v->knob[0] * adsr(0, 0, 1, 0.01f); }
+
+static void test_voices(void)
+{
+    /* the stock synth wrapped in a voice is the stock synth. Only the very end
+     * differs: synth_render cuts a note at 1.5x its release (about -90 dB),
+     * a voice lets it fade out. */
+    for (int i = 0; i < PATCH_COUNT; i++) {
+        pass_patch = synth_preset((patch_preset)i);
+        part notes = part_new(0);
+        part_note(&notes, 0, BEATS(1), 48, 100);
+        part_note(&notes, BEATS(1), BEATS(0.5), 55, 70);
+        chord c = { .notes = { 60, 64, 67 }, .count = 3 };
+        part_chord(&notes, BEATS(2), BEATS(1), &c, 120);
+        sound a = synth_render(&pass_patch, &notes);
+        sound b = instrument_render(&(instrument){ .voice_stereo = pass_voice }, &notes);
+        float diff = 0;
+        uint32_t n = a.frames < b.frames ? a.frames : b.frames;
+        for (uint32_t k = 0; k < n; k++) {
+            float d = fmaxf(fabsf(a.l[k] - b.l[k]), fabsf(a.r[k] - b.r[k]));
+            if (d > diff) diff = d;
+        }
+        CHECK(diff < 1e-4f && b.length == a.length, "preset %d through patch_voice differs by %g", i, diff);
+        sound_free(&a); sound_free(&b); part_free(&notes);
+    }
+
+    /* a voice's saw is as clean as the stock one */
+    {
+        part notes = part_new(0);
+        part_note(&notes, 0, BEATS(1), 105, 127);
+        sound s = instrument_render(&(instrument){ .voice = saw_voice }, &notes);
+        double db = inharmonic_db(s.l + 4800, 4800, 3520.0, 25.0);
+        printf("  voice saw at 3520 Hz: aliasing %.1f dB\n", db);
+        CHECK(db < -50.0, "voice saw aliasing %.1f dB", db);
+        sound_free(&s); part_free(&notes);
+    }
+
+    /* a comb plucked string is in tune (autocorrelation, parabolic peak) */
+    const note strings[] = { 45, 57, 69, 81 };
+    for (int k = 0; k < 4; k++) {
+        part notes = part_new(0);
+        part_note(&notes, 0, BEATS(2), strings[k], 127);
+        sound s = instrument_render(&(instrument){ .voice = string_voice }, &notes);
+        double want = 440.0 * pow(2.0, (strings[k] - 69) / 12.0);
+        const float *x = s.l + 2400;
+        uint32_t n = 9600, lo = (uint32_t)(audio.rate / want * 0.8), hi = (uint32_t)(audio.rate / want * 1.2) + 2;
+        double best = -1e30; uint32_t bl = lo;
+        double ac[2048] = { 0 };
+        for (uint32_t lag = lo - 1; lag <= hi + 1; lag++) {
+            double sum = 0;
+            for (uint32_t i = 0; i < n; i++) sum += x[i] * x[i + lag];
+            ac[lag - lo + 1] = sum;
+            if (lag >= lo && lag <= hi && sum > best) { best = sum; bl = lag; }
+        }
+        double y0 = ac[bl - lo], y1 = ac[bl - lo + 1], y2 = ac[bl - lo + 2];
+        double lag = bl + 0.5 * (y0 - y2) / (y0 - 2 * y1 + y2);
+        double cents = 1200 * log2(audio.rate / lag / want);
+        printf("  comb string at %6.1f Hz: %+.1f cents\n", want, cents);
+        CHECK(fabs(cents) < 5.0, "comb string at %.1f Hz is %+.1f cents off", want, cents);
+        sound_free(&s); part_free(&notes);
+    }
+
+    /* unison is stereo; notes end soon after their release */
+    {
+        sound s = instrument_render(&(instrument){ .voice_stereo = wide_voice }, &(part){ 0 });
+        CHECK(s.length == 0, "empty part");
+        sound_free(&s);
+        part notes = part_new(0);
+        part_note(&notes, 0, BEATS(1), 57, 100);
+        s = instrument_render(&(instrument){ .voice_stereo = wide_voice }, &notes);
+        double side = 0, mid = 0;
+        for (uint32_t i = 0; i < s.length; i++) { side += fabsf(s.l[i] - s.r[i]); mid += fabsf(s.l[i] + s.r[i]); }
+        CHECK(side > 0.1 * mid, "unison should be wide (side/mid %.3f)", side / mid);
+        sound_free(&s);
+        s = instrument_render(&(instrument){ .voice = released_voice }, &notes);
+        float extra = (float)(s.frames - s.length) / audio.rate;
+        CHECK(extra > 0.2f && extra < 0.6f, "note rang %.2f s after a 0.3 s release", extra);
+        sound_free(&s);
+        part_free(&notes);
+    }
+
+    /* abuse: blocks behind an if, full resonance, huge input: finite, bounded */
+    {
+        part notes = part_new(0);
+        for (int i = 0; i < 8; i++) part_note(&notes, BEATS(i * 0.25), BEATS(0.2), (note)(24 + i * 9), 127);
+        sound s = instrument_render(&(instrument){ .voice = wild_voice }, &notes);
+        CHECK(all_finite(&s) && sound_peak(&s) < 16.0f, "wild voice peak %f", sound_peak(&s));
+        sound_free(&s); part_free(&notes);
+    }
+
+    /* knobs and gain reach the voice; blocks outside a voice are silent */
+    {
+        part notes = part_new(0);
+        part_note(&notes, 0, BEATS(1), 69, 127);
+        instrument ins = { .voice = knob_voice, .knob = { 0.5f } };
+        sound a = instrument_render(&ins, &notes);
+        ins.knob[0] = 0.25f; ins.gain = 6.0206f;
+        sound b = instrument_render(&ins, &notes);
+        CHECK(fabsf(sound_peak(&a) - sound_peak(&b)) < 1e-3f && sound_peak(&a) > 0.4f,
+              "knob/gain: %f vs %f", sound_peak(&a), sound_peak(&b));
+        sound_free(&a); sound_free(&b); part_free(&notes);
+        CHECK(saw(440) == 0 && adsr(0, 0, 1, 0) == 0, "blocks outside a voice");
+    }
+
+    /* delay lines, memory, allpass, one-pole */
+    {
+        part notes = part_new(0);
+        part_note(&notes, 0, BEATS(1), 69, 127);
+        sound s = instrument_render(&(instrument){ .voice = echo_voice }, &notes);
+        uint32_t at = loudest(&s), want = audio.rate / 100;
+        CHECK(at + 1 >= want && at <= want + 1, "tap(d, 10 ms) peaks at frame %u, want %u", at, want);
+        sound_free(&s);
+        s = instrument_render(&(instrument){ .voice = count_voice }, &notes);
+        at = loudest(&s);
+        CHECK(at >= 498 && at <= 501, "memory() counted to 1000 at frame %u, want ~500", at);
+        sound_free(&s);
+        s = instrument_render(&(instrument){ .voice = allpass_voice }, &notes);
+        CHECK(fabsf(10 * log10f(ap_out / ap_in)) < 0.2f, "allpass changes the level by %.2f dB",
+              10 * log10f(ap_out / ap_in));
+        sound_free(&s);
+        s = instrument_render(&(instrument){ .voice = onepole_voice }, &notes);
+        float peak = 0;
+        for (uint32_t i = s.length / 2; i < s.length; i++) peak = fmaxf(peak, fabsf(s.l[i]));
+        CHECK(fabsf(20 * log10f(peak) + 3.01f) < 0.2f, "onepole at its cutoff: %.2f dB, want -3", 20 * log10f(peak));
+        sound_free(&s);
+        part_free(&notes);
+    }
+}
+
 int main(void)
 {
     test_oscillators();
     test_filters_stable();
     test_presets_render();
     test_edo_synth();
+    test_voices();
     test_wav_roundtrip();
     test_sampler();
     test_fx();

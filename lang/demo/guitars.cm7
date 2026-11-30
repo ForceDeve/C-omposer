@@ -1,0 +1,563 @@
+#include <cm7.h>
+
+/*
+ * guitars.cm7 — an acoustic and an electric guitar, modelled physically,
+ * written in Cm7 with nothing but the voice blocks.
+ *
+ *   ▶ acoustic_guitar / electric_guitar   hear one voice on a phrase
+ *   ▶ fingerpicking, strumming            the acoustic
+ *   ▶ clean, riff, solo                   the electric through its amp
+ *   ▶ main                                everything, ~50 s
+ *
+ * How a string is made (string_loop):
+ *   A plucked string is a wave running up and down the string. That is a
+ *   delay line one period long whose output goes back into its input,
+ *   passing on the way through what the string does to it:
+ *     - loses a little energy each trip, more at high frequencies
+ *       (a one-pole low-pass, set from how long the string rings)
+ *     - stiffness: steel bends like a stiff bar, so high partials run
+ *       a little sharp (four allpasses)
+ *   The filters delay the wave a little too; that delay is taken off the
+ *   line, so every note is exactly in tune.
+ *   Each string vibrates in two directions at once, at very slightly
+ *   different pitch and decay: the pair beats, and the sound dies in two
+ *   stages, loud-and-quick then soft-and-long, as real strings do.
+ *
+ * The pluck: a short push whose width follows how hard (wider is softer),
+ * a little pick scrape, and a comb for where it was plucked (near the
+ * bridge = thin and bright, near the neck = round). Hard plucks go a bit
+ * sharp and settle back (the string's tension rises with the swing).
+ *
+ * Acoustic: the string drives a wooden body, eight resonances measured on
+ * dreadnought guitars (air at ~100 Hz, the top at ~200 Hz, ...), picked
+ * up by two mics.
+ * Electric: a magnetic pickup near the bridge (it hears the string as a
+ * comb, then its coil resonates around 3 kHz), into an amp written as
+ * effects: two tube stages with bias, a tone stack and a 4x12 cabinet.
+ * Distortion must happen to all strings together (that's what makes a
+ * power chord growl), so the amp works on the sound, not in the voice.
+ *
+ * Playing matters as much as the model: chords are strummed string by
+ * string, upstrokes are lighter and catch the top strings, the timing
+ * breathes, a string stops when the hand moves to the next chord, rhythm
+ * parts are double-tracked (played twice, panned left and right).
+ */
+
+#define PI 3.14159265f
+
+/* ------------------------------------------------------------------ */
+/*  Small maths                                                        */
+/* ------------------------------------------------------------------ */
+
+/* The same random number for the same note, every render: -1..1 */
+float note_rand(voice v, int k) {
+    uint32_t x = v->index * 2654435761u ^ (uint32_t)v->pitch * 40503u
+               ^ (uint32_t)k * 2246822519u ^ (uint32_t)v->knob[7] * 3266489917u;
+    x ^= x >> 15; x *= 0x2c1b3c6du; x ^= x >> 12; x *= 0x297a2d39u; x ^= x >> 15;
+    return (x >> 8) / 8388608.0f - 1.0f;
+}
+
+/* Delay in samples, at w radians/sample, of allpass(x, a) and onepole(x, ...) */
+float allpass_delay(float a, float w) {
+    float num = atan2f(-sinf(w), a + cosf(w));
+    float den = atan2f(-a * sinf(w), 1 + a * cosf(w));
+    return (den - num) / w;
+}
+float onepole_delay(float p, float w) { return atan2f(p * sinf(w), 1 - p * cosf(w)) / w; }
+float onepole_gain(float p, float w)  { return (1 - p) / sqrtf(1 - 2 * p * cosf(w) + p * p); }
+
+/* The one-pole that keeps `keep` (0..1) of the level at w each pass. */
+float pole_for(float keep, float w) {
+    if (keep > 0.99999f) return 0.0f;
+    float A = 1 - keep * keep, B = -2 + 2 * keep * keep * cosf(w);
+    float disc = B * B - 4 * A * A;
+    float p = (-B - sqrtf(disc > 0 ? disc : 0)) / (2 * A);
+    return p < 0 ? 0 : p > 0.999f ? 0.999f : p;
+}
+
+/* The allpass coefficient that makes STIFF_STAGES allpasses stretch the
+ * partials like a string of inharmonicity B (matched near 2 kHz). */
+#define STIFF_STAGES 4
+float stiffness_for(float B, float hz, float rate) {
+    int n = (int)(2000.0f / hz);
+    if (n < 3) n = 3;
+    float ratio = sqrtf(1 + B * n * n) / sqrtf(1 + B);
+    float period = rate / hz, w0 = 2 * PI * hz / rate, wn = n * w0 * ratio;
+    float want = period * (1 - 1 / ratio);                  /* samples less delay at partial n */
+    float lo = -0.97f, hi = 0.0f;
+    for (int i = 0; i < 30; i++) {
+        float a = 0.5f * (lo + hi);
+        float drop = STIFF_STAGES * (allpass_delay(a, w0) - allpass_delay(a, wn));
+        if (drop > want) lo = a; else hi = a;
+    }
+    float a = 0.5f * (lo + hi);
+    while (STIFF_STAGES * allpass_delay(a, w0) > 0.5f * period) a *= 0.9f;   /* the loop must stay longer */
+    return a;
+}
+
+/* bandpass()'s res for a resonance of quality q */
+float res_for_q(float q) { return (2.0f - 1.0f / q) / 1.98f; }
+
+/* ------------------------------------------------------------------ */
+/*  One polarisation of a string                                       */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    float hz;        /* pitch                                                 */
+    float ring;      /* seconds for the fundamental to die away (-60 dB)      */
+    float ring_hi;   /* ... for the partials around 3 kHz                     */
+    float B;         /* inharmonicity: partial n sits at n f sqrt(1 + B n^2); steel ~1e-5 .. 2e-4 */
+    float pickup;    /* 0: heard at the bridge; else where a pickup sits (0..0.5 of the string) */
+} string_spec;
+
+float string_loop(voice v, float in, string_spec s) {
+    float rate = v->rate;
+    float w0 = 2 * PI * s.hz / rate;
+    float keep_f0 = powf(10.0f, -3.0f / (s.hz * s.ring));       /* per trip */
+    float keep_hi = powf(10.0f, -3.0f / (s.hz * s.ring_hi));
+    float p = pole_for(keep_hi / keep_f0, 2 * PI * 3000.0f / rate);
+    float lp_hz = p > 0.0001f ? -logf(p) * rate / (2 * PI) : rate * 0.45f;
+    p = expf(-2 * PI * lp_hz / rate);                            /* what onepole() will use */
+
+    float g = keep_f0 / onepole_gain(p, w0);
+    if (g > 0.99995f) g = 0.99995f;
+    float *m = memory(1);
+    if (v->t == 0) m[0] = stiffness_for(s.B, s.hz, rate);      /* once per note */
+    float stiff = m[0];
+    float trip = rate / s.hz - onepole_delay(p, w0) - STIFF_STAGES * allpass_delay(stiff, w0);
+
+    delay_line d = line(0.08);                                   /* down to 12.5 Hz */
+    float back = tap(d, trip / rate);
+    for (int i = 0; i < STIFF_STAGES; i++) back = allpass(back, stiff);
+    back = onepole(back, lp_hz);
+    float y = in + g * back;
+    float heard = s.pickup > 0 ? y - tap(d, s.pickup / s.hz) : y;
+    feed(d, y);
+    return heard;
+}
+
+/* The pick: the string is pushed aside and slips off. That is a short
+ * smooth pulse `width` seconds wide (a pick: ~0.1 ms, flesh: ~1 ms),
+ * tilted so partial n comes out about 1/n as loud (the triangle a plucked
+ * string starts from), plus a little scrape, through a comb for where on
+ * the string it happens. */
+float pluck(voice v, float hz, float width, float scrape, float where, float bright_hz) {
+    float t = (float)v->t;
+    float push = t < width ? 0.5f - 0.5f * cosf(2 * PI * t / width) : 0.0f;
+    float tilt_hz = hz * 2.0f;
+    float tilted = onepole(push, tilt_hz) * (v->rate / (2 * PI * tilt_hz)) / (width * v->rate * 0.5f);
+    float scr = bandpass(noise(), 3500, 0.2f) * expf(-t / 0.003f) * scrape;
+    float e = onepole(tilted + scr, bright_hz);
+    delay_line at = line(0.04);
+    float shaped = e - tap(at, where / hz);
+    feed(at, e);
+    return shaped;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Acoustic guitar                                                    */
+/* ------------------------------------------------------------------ */
+
+/* Body resonances of a dreadnought: Hz, quality, level. */
+const float body_modes[8][3] = {
+    {   98, 16, 1.10 },   /* air through the soundhole */
+    {  196, 13, 0.85 },   /* top plate, main mode      */
+    {  228, 11, 0.40 },   /* back plate                */
+    {  385,  9, 0.45 },
+    {  540,  8, 0.30 },
+    {  810,  6, 0.26 },
+    { 1250,  4, 0.22 },
+    { 2400,  2.5, 0.45 }, /* the top's bright region   */
+};
+
+stereo acoustic_guitar(voice v) {
+    float vel = v->vel;
+    float low = 82.4f / v->hz;                     /* 1 on the low E, less up the neck */
+    float damp = slew(v->gate ? 0.0f : 1.0f, 0.015f);  /* finger lifts: the string is stopped */
+
+    /* hard plucks start a little sharp; no two notes are tuned identically */
+    float hz = v->hz * (1 + 0.0010f * vel * vel * expf(-(float)v->t / 0.15f))
+                     * (1 + 0.0005f * note_rand(v, 1));
+
+    float fingers = v->knob[3];                     /* 0 pick .. 1 fingertip */
+    float width = (0.00030f - 0.00018f * vel) * (1 - fingers) + (0.0014f - 0.0006f * vel) * fingers;
+    float e = pluck(v, hz, width, 0.10f * (1 - fingers) + 0.03f,
+                    0.17f + 0.03f * note_rand(v, 2) + 0.06f * fingers,
+                    (7000 + 12000 * vel) * (1 - 0.5f * fingers));
+    e *= 0.35f + 0.65f * vel;
+
+    float ring = 6.0f * powf(low, 0.55f), ring_hi = 1.7f * powf(low, 0.2f);
+    ring = ring * (1 - damp) + 0.08f * damp;
+    ring_hi = ring_hi * (1 - damp) + 0.03f * damp;
+    float B = 2.5e-5f * powf(1 / low, 1.2f);         /* wound low strings ~2.5e-5, plain top ones more */
+
+    /* two polarisations: vertical couples to the top (loud, shorter),
+     * horizontal hardly does (quiet, longer), a hair apart in pitch */
+    float tilt = 0.62f + 0.12f * note_rand(v, 3);
+    string_spec vert  = { hz, ring * 0.55f, ring_hi * 0.8f, B, 0 };
+    string_spec horiz = { hz * 1.00045f, ring, ring_hi, B, 0 };
+    float bridge = string_loop(v, e * tilt, vert) + 0.55f * string_loop(v, e * (1 - tilt), horiz);
+
+    /* the body */
+    float body = 0;
+    for (int m = 0; m < 8; m++)
+        body += body_modes[m][2] * bandpass(bridge, body_modes[m][0], res_for_q(body_modes[m][1]));
+    float direct = highpass(bridge, 90, 0.0f);
+
+    /* two mics: one at the lower bout (body), one at the 12th fret (string) */
+    stereo out = { 0.80f * body + 0.45f * direct, 0.50f * body + 0.75f * direct };
+
+    /* the pick's click on the string: a few ms of bright noise, which is
+     * where a recording's "air" comes from (fingers: much less) */
+    float click = highpass(noise(), 4500, 0.1f) * expf(-(float)v->t / 0.005f)
+                * (0.10f + 0.12f * vel) * (1 - 0.75f * fingers);
+    out = stereo_add(out, pan(click, 0.25f));
+    return stereo_scale(out, 0.8f);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Electric guitar (the DI signal: the amp comes after)               */
+/* ------------------------------------------------------------------ */
+/* knob[0] palm mute 0..1   knob[1] vibrato (cents)   knob[2] 1 = read bends[] */
+
+#define MAX_BENDS 256
+typedef struct { float semis, at, time; } bend;     /* up `semis`, starting `at` s, taking `time` s */
+bend bends[MAX_BENDS];
+
+float electric_guitar(voice v) {
+    float vel = v->vel;
+    float low = 82.4f / v->hz;
+    float t = (float)v->t;
+    float mute = v->knob[0];
+    float damp = slew(v->gate ? 0.0f : 1.0f, 0.01f);
+
+    /* bends and vibrato: the fretting hand pushes the string */
+    float semis = 0;
+    if (v->knob[2] > 0 && v->index < MAX_BENDS && bends[v->index].semis != 0) {
+        bend b = bends[v->index];
+        float x = (t - b.at) / b.time;
+        x = x < 0 ? 0 : x > 1 ? 1 : x;
+        semis = b.semis * x * x * (3 - 2 * x);
+    }
+    float vib_on = t < 0.35f ? 0.0f : t > 0.8f ? 1.0f : (t - 0.35f) / 0.45f;
+    float cents = v->knob[1] * vib_on * (0.5f + 0.5f * lfo(5.6f));   /* vibrato bends up, like a hand */
+    float hz = v->hz * exp2f(semis / 12.0f + cents / 1200.0f)
+                     * (1 + 0.0008f * vel * vel * expf(-t / 0.1f))
+                     * (1 + 0.0004f * note_rand(v, 1));
+
+    /* a hard pick near the bridge */
+    float e = pluck(v, hz, 0.00022f - 0.00012f * vel, 0.18f,
+                    0.11f + 0.02f * note_rand(v, 2), 4000 + 10000 * vel);
+    e *= 0.4f + 0.6f * vel;
+
+    /* a solid body keeps the energy in the string: long sustain */
+    float ring = 9.0f * powf(low, 0.5f), ring_hi = 2.2f * powf(low, 0.2f);
+    float m_ring = 0.18f + 0.1f * (1 - mute), m_hi = 0.03f;       /* palm on the strings */
+    ring = ring * (1 - mute) + m_ring * mute;
+    ring_hi = ring_hi * (1 - mute) + m_hi * mute;
+    ring = ring * (1 - damp) + 0.06f * damp;
+    ring_hi = ring_hi * (1 - damp) + 0.02f * damp;
+    float B = 3e-5f * powf(1 / low, 1.2f);
+
+    /* bridge humbucker: two coils, 4.5 and 6.5 % of the string from the bridge */
+    float tilt = 0.75f + 0.1f * note_rand(v, 3);
+    string_spec a = { hz, ring, ring_hi, B, 0.045f };
+    string_spec b = { hz * 1.0003f, ring * 1.3f, ring_hi, B, 0.065f };
+    float s = string_loop(v, e * tilt, a) + 0.4f * string_loop(v, e * (1 - tilt), b);
+
+    /* the pickup's coil and the cable: a soft resonance near 3 kHz */
+    s = lowpass(s, 3100, res_for_q(2.2f));
+    return s * 0.5f;
+}
+
+/* ------------------------------------------------------------------ */
+/*  The amp: effects on the whole guitar sound                         */
+/* ------------------------------------------------------------------ */
+
+/* add a DC bias: the tube then clips one side first (even harmonics) */
+sound bias(sound s, float amount) {
+    for (uint32_t i = 0; i < s.frames; i++) { s.l[i] += amount; s.r[i] += amount; }
+    return s;
+}
+
+sound amp(sound di, float gain_db) {
+    float g1 = gain_db * 0.6f, g2 = gain_db * 0.4f;
+    sound s = fx_eq(di, EQ_HIGHPASS, 110, 0, 0.7);                 /* tight lows into the drive */
+    s = fx_eq(s, EQ_PEAK, 720, gain_db > 15 ? 8 : 2, 0.7);         /* the mid hump that drives well */
+    s = fx_eq(s, EQ_LOWPASS, 6000, 0, 0.7);
+    s = fx_drive(bias(s, 0.25f / powf(10, g1 / 20)), g1, 0.55f, 1);  /* preamp tube 1 */
+    s = fx_eq(s, EQ_HIGHPASS, 30, 0, 0.7);                         /* coupling cap: the bias goes */
+    s = fx_drive(bias(s, 0.15f / powf(10, g2 / 20)), g2, 0.5f, 1);   /* tube 2 */
+    s = fx_eq(s, EQ_HIGHPASS, 30, 0, 0.7);
+    /* tone stack */
+    s = fx_eq(s, EQ_LOWSHELF, 150, 2, 0.7);
+    s = fx_eq(s, EQ_PEAK, 500, -3, 0.9);
+    s = fx_eq(s, EQ_HIGHSHELF, 2500, 2, 0.7);
+    /* 4x12 cabinet, close mic */
+    s = fx_eq(s, EQ_HIGHPASS, 75, 0, 0.9);
+    s = fx_eq(s, EQ_PEAK, 115, 3.5, 1.3);                          /* the cab's thump */
+    s = fx_eq(s, EQ_PEAK, 420, -3, 1.0);
+    s = fx_eq(s, EQ_PEAK, 2500, 4, 1.4);                           /* the cone's bite */
+    s = fx_eq(s, EQ_LOWPASS, 5000, 0, 0.8);
+    s = fx_eq(s, EQ_LOWPASS, 6500, 0, 0.6);                        /* speakers stop: no fizz */
+    return s;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Playing: a guitar player's hands                                   */
+/* ------------------------------------------------------------------ */
+
+const note tuning[6] = { E2, A2, D3, G3, B3, E4 };     /* string 0 = low E */
+
+typedef struct {
+    part     open, muted;          /* notes played open / palm-muted */
+    int      on_part[6], on_ev[6], on_fret[6];   /* what each string is sounding */
+    uint32_t seed;
+    float    loose_ms;             /* how much the timing breathes */
+} guitar;
+
+guitar guitar_new(uint32_t seed, float loose_ms) {
+    guitar g = { part_new(0), part_new(0) };
+    for (int s = 0; s < 6; s++) { g.on_ev[s] = -1; g.on_fret[s] = -1; }
+    g.seed = seed * 747796405u + 1;
+    g.loose_ms = loose_ms;
+    return g;
+}
+
+float hand_rand(guitar *g) {
+    g->seed = g->seed * 1664525u + 1013904223u;
+    return (g->seed >> 8) / 8388608.0f - 1.0f;
+}
+
+/* Stop a string at `at` (the hand leaves it, or the pick hits it again). */
+void stop_string(guitar *g, int s, uint32_t at) {
+    if (g->on_ev[s] < 0) return;
+    part *p = g->on_part[s] ? &g->muted : &g->open;
+    note_event *e = &p->events[g->on_ev[s]];
+    if (e->start + e->length > at) e->length = at > e->start ? at - e->start : 1;
+    g->on_ev[s] = -1;
+}
+
+/* Pick one string. It rings until something stops it. */
+void pick(guitar *g, int s, int fret, uint32_t at, int vel, bool muted) {
+    if (fret < 0) return;
+    int jitter = (int)(hand_rand(g) * MS(g->loose_ms));
+    uint32_t t = (int)at + jitter > 0 ? (uint32_t)((int)at + jitter) : 0;
+    stop_string(g, s, t);
+    vel += (int)(hand_rand(g) * 7);
+    vel = vel < 1 ? 1 : vel > 127 ? 127 : vel;
+    part *p = muted ? &g->muted : &g->open;
+    part_note(p, t, 8bars, (note)(tuning[s] + fret), (uint8_t)vel);
+    g->on_part[s] = muted;
+    g->on_ev[s] = (int)p->count - 1;
+    g->on_fret[s] = fret;
+}
+
+/* The fretting hand moves to a shape: strings that change are stopped. */
+void shape(guitar *g, const int frets[6], uint32_t at) {
+    for (int s = 0; s < 6; s++)
+        if (g->on_ev[s] >= 0 && g->on_fret[s] != frets[s]) stop_string(g, s, at);
+}
+
+/* A strum: low to high going down, high to low (top strings, lighter) going up. */
+void strum(guitar *g, const int frets[6], uint32_t at, bool down, int vel, float spread_ms, bool muted) {
+    shape(g, frets, at);
+    int k = 0;
+    for (int i = 0; i < 6; i++) {
+        int s = down ? i : 5 - i;
+        if (!down && s < 2) continue;                       /* upstrokes rarely reach the bass */
+        if (frets[s] < 0) continue;
+        float ms = k * spread_ms * (0.8f + 0.4f * (0.5f + 0.5f * hand_rand(g)));
+        int v = down ? vel - k * 2 : (int)(vel * 0.72f) - k * 3;
+        pick(g, s, frets[s], at + MS(ms), v, muted);
+        k++;
+    }
+}
+
+/* End of the section at `at`: strings still sounding ring on `ring` longer. */
+void finish(guitar *g, uint32_t at, uint32_t ring) {
+    for (int s = 0; s < 6; s++) stop_string(g, s, at + ring);
+    g->open.length = at;
+    g->muted.length = at;
+}
+
+/* Play both hands' parts on an instrument; muted notes get the palm. */
+sound perform(guitar *g, instrument ins) {
+    instrument m = ins;
+    m.knob[0] = 1;
+    sound s = mix(synth(ins, g->open), synth(m, g->muted));
+    return s;
+}
+
+/* chord shapes, low E string first; -1 = not played */
+const int C_MAJ[6]  = { -1, 3, 2, 0, 1, 0 };
+const int A_MIN[6]  = { -1, 0, 2, 2, 1, 0 };
+const int F_MAJ7[6] = { -1, -1, 3, 2, 1, 0 };
+const int G_MAJ[6]  = { 3, 2, 0, 0, 3, 3 };
+const int E_MADD9[6] = { 0, 2, 4, 0, 0, 0 };
+const int C_MAJ7[6] = { -1, 3, 2, 0, 0, 0 };
+const int G_6[6]    = { 3, 2, 0, 0, 0, 0 };
+const int D_SUS2[6] = { -1, -1, 0, 2, 3, 0 };
+const int POW_E[6]  = { 0, 2, 2, -1, -1, -1 };
+const int POW_G[6]  = { 3, 5, 5, -1, -1, -1 };
+const int POW_A[6]  = { -1, 0, 2, 2, -1, -1 };
+const int POW_C[6]  = { -1, 3, 5, 5, -1, -1 };
+const int POW_D[6]  = { -1, 5, 7, 7, -1, -1 };
+const int POW_B[6]  = { -1, 2, 4, 4, -1, -1 };
+
+/* ------------------------------------------------------------------ */
+/*  Acoustic: fingerpicking and strumming                              */
+/* ------------------------------------------------------------------ */
+
+/* fingers: 0 = a pick, 1 = bare fingertips */
+instrument acoustic(float fingers) {
+    instrument a = { .voice_stereo = acoustic_guitar };
+    a.knob[3] = fingers;
+    return a;
+}
+
+/* how an acoustic is recorded: a gentle compressor, a small room */
+sound acoustic_mix(sound s) {
+    s = fx_compress(s, -20, 2.5, 10, 150, 0);
+    s = fx_limit(sound_gain(s, 9), -2);           /* up to the electric's level; catch hard picks */
+    return fx_reverb(s, 0.35, 1.3, 0.55, 0.14);
+}
+
+/* Travis picking: the thumb alternates two bass strings on the beat,
+ * the fingers answer on the top strings in between. */
+sound fingerpicking(void) {
+    tempo(92bpm);
+    guitar g = guitar_new(1, 9);
+    const int *chords[4] = { C_MAJ, A_MIN, F_MAJ7, G_MAJ };
+    const int bass[4][2] = { { 1, 3 }, { 1, 3 }, { 2, 3 }, { 0, 3 } };  /* root and alternate string */
+    for (int bar = 0; bar < 4; bar++) {
+        const int *c = chords[bar];
+        uint32_t at = bar * 1bars;
+        shape(&g, c, at);
+        int root = bass[bar][0], alt = bass[bar][1];
+        int thumb[4] = { root, alt, root, alt };
+        int finger[8] = { 5, 3, -1, 4, 5, 3, -1, 4 };
+        for (int e = 0; e < 8; e++) {
+            uint32_t t = at + e * 0.5b + (e & 1 ? 0.03b : 0);          /* a touch of swing */
+            if (!(e & 1)) pick(&g, thumb[e / 2], c[thumb[e / 2]], t, 72 + (e == 0 ? 14 : 0), false);
+            if (finger[e] >= 0) pick(&g, finger[e], c[finger[e]], t, 66 + (e == 0 ? 12 : 0), false);
+            if (e == 6) pick(&g, 5, c[5], t, 70, false);              /* pinch */
+        }
+    }
+    finish(&g, 4bars, 2b);
+    return acoustic_mix(perform(&g, acoustic(0.8)));
+} //viz
+
+/* D  D U  U D U — the most played strum there is. */
+sound strumming(void) {
+    tempo(92bpm);
+    guitar g = guitar_new(7, 7);
+    const int *chords[5] = { C_MAJ, A_MIN, F_MAJ7, G_MAJ, C_MAJ };
+    const float when[6] = { 0, 1, 1.5, 2.5, 3, 3.5 };
+    const bool down[6]  = { true, true, false, false, true, false };
+    const int vel[6]    = { 104, 88, 66, 74, 92, 70 };
+    for (int bar = 0; bar < 4; bar++)
+        for (int k = 0; k < 6; k++)
+            strum(&g, chords[bar], bar * 1bars + when[k] * 1b, down[k], vel[k], down[k] ? 9 : 7, false);
+    strum(&g, chords[4], 4bars, true, 110, 22, false);                 /* the last chord, slow and full */
+    finish(&g, 5bars, 0);
+    return acoustic_mix(perform(&g, acoustic(0)));
+} //viz
+
+/* ------------------------------------------------------------------ */
+/*  Electric: clean arpeggios, a double-tracked riff, a solo           */
+/* ------------------------------------------------------------------ */
+
+instrument electric(float vibrato_cents, uint32_t take) {
+    instrument e = { .voice = electric_guitar };
+    e.knob[1] = vibrato_cents;
+    e.knob[7] = take;                    /* a different take: other small mistakes */
+    return e;
+}
+
+sound clean(void) {
+    tempo(108bpm);
+    guitar g = guitar_new(3, 6);
+    const int *chords[4] = { E_MADD9, C_MAJ7, G_6, D_SUS2 };
+    const int order[8] = { 0, 2, 3, 4, 5, 4, 3, 2 };
+    for (int bar = 0; bar < 4; bar++) {
+        const int *c = chords[bar];
+        shape(&g, c, bar * 1bars);
+        for (int e = 0; e < 8; e++) {
+            int s = order[e];
+            if (s == 0 && c[0] < 0) s = c[1] >= 0 ? 1 : 2;              /* lowest string the chord has */
+            pick(&g, s, c[s], bar * 1bars + e * 0.5b, e == 0 ? 96 : 70 + (e % 3) * 6, false);
+        }
+    }
+    finish(&g, 4bars, 2b);
+    sound s = perform(&g, electric(0, 1));
+    s = amp(s, 4);
+    s = fx_chorus(s, 0.8, 3.0, 0.35);
+    s = fx_delay(s, 0.75b, 0.3, 0.4, 0.18, true);
+    s = fx_reverb(s, 0.5, 1.8, 0.5, 0.2);
+    return sound_gain(s, 6);
+} //viz
+
+/* One take of the riff: chugs palm-muted, accents ring out. */
+sound riff_take(uint32_t take) {
+    guitar g = guitar_new(take * 11 + 5, 5);
+    const char *bars[2] = { "M.M.MM.MG...A...", "M.M.MM.MC...D.B." };
+    for (int rep = 0; rep < 2; rep++)
+        for (int bar = 0; bar < 2; bar++)
+            for (int step = 0; step < 16; step++) {
+                char c = bars[bar][step];
+                uint32_t at = (rep * 2 + bar) * 1bars + step * 0.25b;
+                const int *ch = c == 'M' ? POW_E : c == 'G' ? POW_G : c == 'A' ? POW_A
+                              : c == 'C' ? POW_C : c == 'D' ? POW_D : c == 'B' ? POW_B : NULL;
+                if (!ch) continue;
+                strum(&g, ch, at, true, c == 'M' ? 92 : 118, c == 'M' ? 3 : 6, c == 'M');
+            }
+    finish(&g, 4bars, 0);
+    return amp(perform(&g, electric(0, take)), 34);
+}
+
+sound riff(void) {
+    tempo(120bpm);
+    sound left = sound_pan(riff_take(1), -0.85);
+    sound right = sound_pan(riff_take(2), 0.85);
+    return sound_gain(mix(left, right), -2);
+} //viz
+
+/* The solo: E minor pentatonic at the 12th fret, with bends. */
+sound solo(void) {
+    tempo(120bpm);
+    struct { int s, fret; float at, len, bend; } phrase[] = {
+        { 4, 15, 0.0, 1.5, 2, }, { 5, 12, 1.5, 0.5, 0 }, { 4, 15, 2.0, 0.5, 0 }, { 4, 12, 2.5, 0.5, 0 },
+        { 3, 14, 3.0, 1.0, 0 },  { 3, 12, 4.0, 0.75, 0 }, { 3, 14, 4.75, 0.25, 0 }, { 3, 14, 5.0, 2.0, 2 },
+        { 4, 12, 7.0, 1.0, 0 },  { 5, 15, 8.0, 0.5, 0 }, { 5, 12, 8.5, 0.5, 0 }, { 4, 15, 9.0, 0.5, 0 },
+        { 4, 12, 9.5, 0.5, 0 },  { 3, 14, 10.0, 1.0, 1 }, { 3, 12, 11.0, 0.5, 0 }, { 2, 14, 11.5, 0.5, 0 },
+        { 4, 17, 12.0, 4.0, 0 },
+    };
+    int n = sizeof phrase / sizeof phrase[0];
+    guitar g = guitar_new(9, 4);
+    g.loose_ms = 0;                              /* bends are looked up by note order: keep it */
+    for (int i = 0; i < n; i++) {
+        pick(&g, phrase[i].s, phrase[i].fret, phrase[i].at * 1b, phrase[i].bend ? 112 : 100, false);
+        bends[i] = (bend){ phrase[i].bend, 0.06, 0.16 };
+        stop_string(&g, phrase[i].s, (phrase[i].at + phrase[i].len) * 1b);
+    }
+    finish(&g, 4bars, 0);
+    instrument lead = electric(22, 3);
+    lead.knob[2] = 1;
+    sound s = amp(synth(lead, g.open), 38);
+    part_free(&g.muted);
+    s = fx_delay(s, 0.75b, 0.28, 0.35, 0.16, true);
+    return fx_reverb(s, 0.55, 2.0, 0.5, 0.18);
+} //viz
+
+sound riff_and_solo(void) {
+    return mix(riff(), sound_gain(solo(), -1));
+}
+
+void main() {
+    play(fingerpicking());
+    play(strumming());
+    play(clean());
+    play(riff());
+    play(riff_and_solo());
+}

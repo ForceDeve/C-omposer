@@ -11,153 +11,15 @@
  *   - envelopes are exponential with an analog-style attack overshoot
  *   - unison voices start at random phases and slowly drift
  */
-#include "audio_internal.h"
+#include "synth_dsp.h"
 
 #include <stdlib.h>
 #include <string.h>
 
-/* ------------------------------------------------------------------ */
-/*  Envelope                                                           */
-/* ------------------------------------------------------------------ */
-
-enum { ENV_ATTACK, ENV_DECAY, ENV_RELEASE, ENV_DONE };
-
-typedef struct {
-    int   stage;
-    float level, ca, cd, cr, sustain;
-} env_state;
-
-static void env_init(env_state *e, const envelope *p, float rate)
-{
-    e->stage = ENV_ATTACK;
-    e->level = 0;
-    /* attack aims at 1.3 and stops at 1.0, like an analog envelope:
-     * reaching 1.0 takes ln(1.3/0.3) = 1.466 time constants */
-    float a = p->attack < 0.0005f ? 0.0005f : p->attack;
-    e->ca = expf(-1.4663371f / (a * rate));
-    e->cd = env_coef(p->decay, rate);
-    e->cr = env_coef(p->release, rate);
-    e->sustain = clampf(p->sustain, 0, 1);
-}
-
-static inline float env_tick(env_state *e)
-{
-    switch (e->stage) {
-    case ENV_ATTACK:
-        e->level = 1.3f + (e->level - 1.3f) * e->ca;
-        if (e->level >= 1.0f) { e->level = 1.0f; e->stage = ENV_DECAY; }
-        break;
-    case ENV_DECAY:
-        e->level = e->sustain + (e->level - e->sustain) * e->cd;
-        break;
-    case ENV_RELEASE:
-        e->level *= e->cr;
-        if (e->level < 1e-5f) { e->level = 0; e->stage = ENV_DONE; }
-        break;
-    default:
-        e->level = 0;
-    }
-    return e->level;
-}
-
-/* ------------------------------------------------------------------ */
-/*  Oscillators                                                        */
-/* ------------------------------------------------------------------ */
-
-/* PolyBLEP: removes the aliasing of a step discontinuity. */
-static inline float blep(double t, double dt)
-{
-    if (t < dt)       { double x = t / dt;          return (float)(x + x - x * x - 1.0); }
-    if (t > 1.0 - dt) { double x = (t - 1.0) / dt;  return (float)(x * x + x + x + 1.0); }
-    return 0.0f;
-}
-
-/* PolyBLAMP: the same for a corner (slope discontinuity), for triangles. */
-static inline float blamp(double t, double dt)
-{
-    if (t < dt)       { double x = t / dt - 1.0;       return (float)(-x * x * x / 3.0); }
-    if (t > 1.0 - dt) { double x = (t - 1.0) / dt + 1.0; return (float)(x * x * x / 3.0); }
-    return 0.0f;
-}
-
-static inline double frac(double x) { return x - floor(x); }
-
-static inline float osc_wave(int wave, double t, double dt, float pw, rng *r)
-{
-    switch (wave) {
-    case WAVE_SAW:
-        return (float)(2.0 * t - 1.0) - blep(t, dt);
-    case WAVE_SQUARE:
-        return (t < pw ? 1.0f : -1.0f) + blep(t, dt) - blep(frac(t + 1.0 - pw), dt);
-    case WAVE_TRIANGLE: {
-        float y = (float)(4.0 * fabs(t - 0.5) - 1.0);
-        /* corners at the peak (t=0) and trough (t=.5): the slope flips by
-         * 8*dt per sample; blep() is scaled for a step of 2, so blamp()
-         * is for a slope change of 2 per sample, hence 4*dt */
-        return y + 4.0f * (float)dt * (blamp(frac(t + 0.5), dt) - blamp(t, dt));
-    }
-    case WAVE_SINE:
-        return sinf((float)(2.0 * M_PI * t));
-    case WAVE_NOISE:
-        return rng_bipolar(r);
-    }
-    return 0.0f;
-}
-
-/* ------------------------------------------------------------------ */
-/*  Filters (zero-delay feedback)                                      */
-/* ------------------------------------------------------------------ */
-
-typedef struct { float s[4]; } ladder_state;
-typedef struct { float ic1, ic2; } svf_state;
-
-/* 4-pole ladder (24 dB/oct). g = tan(pi fc / fs), k = 0..4. */
-static inline float ladder_tick(ladder_state *f, float x, float g, float k)
-{
-    float G = g / (1.0f + g);
-    float b = 1.0f - G;
-    float S = b * (G * G * G * f->s[0] + G * G * f->s[1] + G * f->s[2] + f->s[3]);
-    float u = (x * (1.0f + 0.45f * k) - k * S) / (1.0f + k * G * G * G * G);
-    u = tanhf(u);                                  /* saturating feedback */
-    for (int i = 0; i < 4; i++) {
-        float v = (u - f->s[i]) * G;
-        float y = v + f->s[i];
-        f->s[i] = y + v;
-        u = y;
-    }
-    return u;
-}
-
-/* State-variable filter (12 dB/oct). Returns the chosen output. */
-static inline float svf_tick(svf_state *f, float x, float g, float k, int kind)
-{
-    float a1 = 1.0f / (1.0f + g * (g + k));
-    float a2 = g * a1, a3 = g * a2;
-    float v3 = x - f->ic2;
-    float v1 = a1 * f->ic1 + a2 * v3;
-    float v2 = f->ic2 + a2 * f->ic1 + a3 * v3;
-    f->ic1 = 2.0f * v1 - f->ic1;
-    f->ic2 = 2.0f * v2 - f->ic2;
-    switch (kind) {
-    case FILTER_BANDPASS: return v1 * k;           /* unity gain at the peak */
-    case FILTER_HIGHPASS: return x - k * v1 - v2;
-    default:              return v2;
-    }
-}
-
-/* ------------------------------------------------------------------ */
-/*  2x oversampling: voices run at twice the sample rate and come back */
-/*  down through a half-band low-pass, so oscillator and saturation    */
-/*  harmonics above the audible band don't fold back into it.          */
-/* ------------------------------------------------------------------ */
-
-#define HB_TAPS  63
-#define HB_DELAY 15                 /* output frames of latency to compensate */
-
-static float hb_coef[HB_TAPS];
+float hb_coef[HB_TAPS];
 static int   hb_ready;
 
-static void hb_init(void)
+void hb_init(void)
 {
     if (hb_ready) return;
     const double beta = 8.0;
@@ -179,44 +41,11 @@ static void hb_init(void)
     hb_ready = 1;
 }
 
-/* Each sample is stored twice so the last HB_TAPS samples are always one
- * contiguous run (no wrap-around in the inner loop). */
-typedef struct { float x[2][2 * HB_TAPS]; int pos; } halfband;
-
-static inline void hb_push(halfband *h, float l, float r)
-{
-    h->x[0][h->pos] = h->x[0][h->pos + HB_TAPS] = l;
-    h->x[1][h->pos] = h->x[1][h->pos + HB_TAPS] = r;
-    h->pos = (h->pos + 1) % HB_TAPS;
-}
-
-static inline void hb_out(const halfband *h, float *l, float *r)
-{
-    const float *a = h->x[0] + h->pos, *b = h->x[1] + h->pos;    /* oldest first */
-    const int c = HB_TAPS / 2;
-    float sl = hb_coef[c] * a[c], sr = hb_coef[c] * b[c];
-    /* half-band: every other tap is zero, and the rest are symmetric */
-    for (int k = 1; k <= c; k += 2) {
-        sl += hb_coef[c + k] * (a[c + k] + a[c - k]);
-        sr += hb_coef[c + k] * (b[c + k] + b[c - k]);
-    }
-    *l = sl; *r = sr;
-}
-
 /* ------------------------------------------------------------------ */
 /*  One synth voice                                                    */
 /* ------------------------------------------------------------------ */
 
-#define MAX_UNISON 7
-
-typedef struct {
-    double ratio[MAX_UNISON];   /* frequency multiplier of each unison voice */
-    double phase[MAX_UNISON];
-    float  gl[MAX_UNISON], gr[MAX_UNISON];
-    int    n;
-} osc_voice;
-
-static void osc_voice_init(osc_voice *v, const osc_params *p, rng *r)
+void osc_voice_init(osc_voice *v, const osc_params *p, rng *r)
 {
     v->n = p->unison < 1 ? 1 : p->unison > MAX_UNISON ? MAX_UNISON : p->unison;
     float norm = 1.0f / sqrtf((float)v->n);
@@ -234,48 +63,124 @@ static void osc_voice_init(osc_voice *v, const osc_params *p, rng *r)
 
 static float note_hz(note n, uint8_t edo) { return (float)note_freq_edo(n, edo); }
 
+void patch_voice_init(patch_voice_state *v, const synth_patch *p, note pitch, uint8_t edo,
+                      uint8_t velocity, float from_hz, uint32_t at, uint32_t seed)
+{
+    hb_init();
+    const float rate = 2.0f * (float)audio.rate;   /* internal, oversampled */
+    memset(v, 0, sizeof *v);
+    v->r = (rng){ seed * 2654435761u + 1 };
+
+    v->hz = note_hz(pitch, edo);
+    v->vel = velocity / 127.0f;
+    float amp_vel = 1.0f - p->velocity_to_amp + p->velocity_to_amp * v->vel * v->vel;
+    v->base_gain = db_to_gain(p->gain) * amp_vel * 0.5f;
+    float pan = clampf(p->pan, -1, 1);
+    v->pan_l = cosf((pan + 1) * (float)M_PI / 4) * (float)M_SQRT2;
+    v->pan_r = sinf((pan + 1) * (float)M_PI / 4) * (float)M_SQRT2;
+
+    for (int o = 0; o < 2; o++) osc_voice_init(&v->ov[o], &p->osc[o], &v->r);
+
+    env_init(&v->amp, &p->amp_env, rate);
+    env_init(&v->fenv, &p->filter_env, rate);
+
+    v->key_oct = p->key_track * log2f(v->hz / 261.6256f);
+    v->vel_oct = p->velocity_to_filter * v->vel;
+
+    /* glide: start at the previous note's pitch and slide in */
+    v->glide_oct = (p->glide > 0 && from_hz > 0) ? log2f(from_hz / v->hz) : 0.0f;
+    v->glide_coef = p->glide > 0 ? env_coef(p->glide, rate) : 0.0f;
+
+    /* analog drift: a static offset plus a slow wander */
+    v->drift_static = rng_bipolar(&v->r) * p->drift * 0.5f;
+
+    v->lfo_phase = frac((double)at / audio.rate * p->lfo_rate);
+    v->lfo_inc = p->lfo_rate / rate;
+}
+
+void patch_voice_tick(patch_voice_state *v, const synth_patch *p, bool gate, float *out_l, float *out_r)
+{
+    const float rate = 2.0f * (float)audio.rate;
+    rng *r = &v->r;
+    if (!gate && !v->released) { v->amp.stage = ENV_RELEASE; v->fenv.stage = ENV_RELEASE; v->released = true; }
+    float a = env_tick(&v->amp);
+    float fe = env_tick(&v->fenv);
+
+    float lfo = sinf((float)(2.0 * M_PI * v->lfo_phase));
+    v->lfo_phase = frac(v->lfo_phase + v->lfo_inc);
+
+    if ((v->i & 4095) == 0) v->drift_target = rng_bipolar(r);
+    v->i++;
+    v->drift += (v->drift_target - v->drift) * 0.0002f;
+    v->glide_oct *= v->glide_coef;
+
+    float cents = v->drift_static + v->drift * p->drift + lfo * p->lfo_pitch;
+    double f = v->hz * exp2((double)v->glide_oct + cents / 1200.0);
+
+    float pw = clampf(p->osc[0].pulse_width + lfo * p->lfo_pulse_width, 0.05f, 0.95f);
+    float pw2 = clampf(p->osc[1].pulse_width + lfo * p->lfo_pulse_width, 0.05f, 0.95f);
+
+    /* osc 2 first: it can modulate osc 1 */
+    osc_voice *ov = v->ov;
+    float l = 0, rr = 0, mod = 0;
+    for (int u = 0; u < ov[1].n; u++) {
+        double dt = f * ov[1].ratio[u] / rate;
+        float s = osc_wave(p->osc[1].wave, ov[1].phase[u], dt, pw2, r);
+        if (u == 0) mod = s;
+        l += s * ov[1].gl[u] * p->osc[1].level;
+        rr += s * ov[1].gr[u] * p->osc[1].level;
+        ov[1].phase[u] = frac(ov[1].phase[u] + dt);
+    }
+    float fm = p->fm * (1.0f - p->fm_env + p->fm_env * fe);
+    for (int u = 0; u < ov[0].n; u++) {
+        double dt = f * ov[0].ratio[u] / rate;
+        double t = fm != 0 ? frac(ov[0].phase[u] + fm * mod / (2.0 * M_PI)) : ov[0].phase[u];
+        float s = osc_wave(p->osc[0].wave, t, dt, pw, r);
+        l += s * ov[0].gl[u] * p->osc[0].level;
+        rr += s * ov[0].gr[u] * p->osc[0].level;
+        ov[0].phase[u] = frac(ov[0].phase[u] + dt);
+    }
+    if (p->sub > 0) {
+        float s = sinf((float)(2.0 * M_PI * v->sub_phase)) * p->sub;
+        v->sub_phase = frac(v->sub_phase + f * ov[0].ratio[0] * 0.5 / rate);
+        l += s; rr += s;
+    }
+    if (p->noise > 0) {
+        float s = rng_bipolar(r) * p->noise;
+        l += s; rr += s;
+    }
+
+    float drive = 1.0f + 4.0f * clampf(p->drive, 0, 1);
+    if (p->filter != FILTER_OFF) {
+        float oct = v->key_oct + v->vel_oct + fe * p->filter_env_amount + lfo * p->lfo_filter;
+        float fc = clampf(p->cutoff * exp2f(oct), 16.0f, rate * 0.47f);
+        float g = tanf((float)M_PI * fc / rate);
+        if (p->filter == FILTER_LADDER) {
+            float k_ladder = 4.0f * clampf(p->resonance, 0, 1);
+            l = ladder_tick(&v->lad[0], l * drive * 0.5f, g, k_ladder) * 2.0f / sqrtf(drive);
+            rr = ladder_tick(&v->lad[1], rr * drive * 0.5f, g, k_ladder) * 2.0f / sqrtf(drive);
+        } else {
+            float k_svf = 2.0f - 1.98f * clampf(p->resonance, 0, 1);
+            if (p->drive > 0) { l = tanhf(l * drive) / drive * 1.5f; rr = tanhf(rr * drive) / drive * 1.5f; }
+            l = svf_tick(&v->svf[0], l, g, k_svf, p->filter);
+            rr = svf_tick(&v->svf[1], rr, g, k_svf, p->filter);
+        }
+    } else if (p->drive > 0) {
+        l = tanhf(l * drive) / sqrtf(drive);
+        rr = tanhf(rr * drive) / sqrtf(drive);
+    }
+
+    float g = a * v->base_gain;
+    *out_l = l * g * v->pan_l;
+    *out_r = rr * g * v->pan_r;
+}
+
 /* Render one note into out at frame `at`. Returns the frames written. */
 static uint32_t render_voice(const synth_patch *p, const note_event *e, float from_hz,
                              sound *out, uint32_t at, uint32_t seed)
 {
-    hb_init();
-    const float rate = 2.0f * (float)audio.rate;   /* internal, oversampled */
-    rng r = { seed * 2654435761u + 1 };
-
-    float hz = note_hz(e->pitch, e->edo);
-    float vel = e->velocity / 127.0f;
-    float amp_vel = 1.0f - p->velocity_to_amp + p->velocity_to_amp * vel * vel;
-    float base_gain = db_to_gain(p->gain) * amp_vel * 0.5f;
-    float pan = clampf(p->pan, -1, 1);
-    float pan_l = cosf((pan + 1) * (float)M_PI / 4) * (float)M_SQRT2;
-    float pan_r = sinf((pan + 1) * (float)M_PI / 4) * (float)M_SQRT2;
-
-    osc_voice ov[2];
-    for (int o = 0; o < 2; o++) osc_voice_init(&ov[o], &p->osc[o], &r);
-    double sub_phase = 0;
-
-    env_state amp, fenv;
-    env_init(&amp, &p->amp_env, rate);
-    env_init(&fenv, &p->filter_env, rate);
-
-    ladder_state lad[2] = { 0 };
-    svf_state svf[2] = { 0 };
-    float k_ladder = 4.0f * clampf(p->resonance, 0, 1);
-    float k_svf = 2.0f - 1.98f * clampf(p->resonance, 0, 1);
-    float drive = 1.0f + 4.0f * clampf(p->drive, 0, 1);
-    float key_oct = p->key_track * log2f(hz / 261.6256f);
-    float vel_oct = p->velocity_to_filter * vel;
-
-    /* glide: start at the previous note's pitch and slide in */
-    float glide_oct = (p->glide > 0 && from_hz > 0) ? log2f(from_hz / hz) : 0.0f;
-    float glide_coef = p->glide > 0 ? env_coef(p->glide, rate) : 0.0f;
-
-    /* analog drift: a static offset plus a slow wander */
-    float drift_static = rng_bipolar(&r) * p->drift * 0.5f;
-    float drift = 0, drift_target = 0;
-
-    double lfo_phase = frac((double)at / audio.rate * p->lfo_rate);
-    double lfo_inc = p->lfo_rate / rate;
+    patch_voice_state v;
+    patch_voice_init(&v, p, e->pitch, e->edo, e->velocity, from_hz, at, seed);
 
     uint32_t gate = 2 * ticks_to_frames(e->length);              /* internal samples */
     if (gate < 2) gate = 2;
@@ -285,72 +190,10 @@ static uint32_t render_voice(const synth_patch *p, const note_event *e, float fr
     halfband hb = { 0 };
     uint32_t i, flush = 0;
     for (i = 0; i < 2 * max_frames; i++) {
-        if (i == gate) { amp.stage = ENV_RELEASE; fenv.stage = ENV_RELEASE; }
-        float a = env_tick(&amp);
-        float fe = env_tick(&fenv);
-        if (amp.stage == ENV_DONE && ++flush > HB_TAPS + 2) break;
-
-        float lfo = sinf((float)(2.0 * M_PI * lfo_phase));
-        lfo_phase = frac(lfo_phase + lfo_inc);
-
-        if ((i & 4095) == 0) drift_target = rng_bipolar(&r);
-        drift += (drift_target - drift) * 0.0002f;
-        glide_oct *= glide_coef;
-
-        float cents = drift_static + drift * p->drift + lfo * p->lfo_pitch;
-        double f = hz * exp2((double)glide_oct + cents / 1200.0);
-
-        float pw = clampf(p->osc[0].pulse_width + lfo * p->lfo_pulse_width, 0.05f, 0.95f);
-        float pw2 = clampf(p->osc[1].pulse_width + lfo * p->lfo_pulse_width, 0.05f, 0.95f);
-
-        /* osc 2 first: it can modulate osc 1 */
-        float l = 0, rr = 0, mod = 0;
-        for (int u = 0; u < ov[1].n; u++) {
-            double dt = f * ov[1].ratio[u] / rate;
-            float s = osc_wave(p->osc[1].wave, ov[1].phase[u], dt, pw2, &r);
-            if (u == 0) mod = s;
-            l += s * ov[1].gl[u] * p->osc[1].level;
-            rr += s * ov[1].gr[u] * p->osc[1].level;
-            ov[1].phase[u] = frac(ov[1].phase[u] + dt);
-        }
-        float fm = p->fm * (1.0f - p->fm_env + p->fm_env * fe);
-        for (int u = 0; u < ov[0].n; u++) {
-            double dt = f * ov[0].ratio[u] / rate;
-            double t = fm != 0 ? frac(ov[0].phase[u] + fm * mod / (2.0 * M_PI)) : ov[0].phase[u];
-            float s = osc_wave(p->osc[0].wave, t, dt, pw, &r);
-            l += s * ov[0].gl[u] * p->osc[0].level;
-            rr += s * ov[0].gr[u] * p->osc[0].level;
-            ov[0].phase[u] = frac(ov[0].phase[u] + dt);
-        }
-        if (p->sub > 0) {
-            float s = sinf((float)(2.0 * M_PI * sub_phase)) * p->sub;
-            sub_phase = frac(sub_phase + f * ov[0].ratio[0] * 0.5 / rate);
-            l += s; rr += s;
-        }
-        if (p->noise > 0) {
-            float s = rng_bipolar(&r) * p->noise;
-            l += s; rr += s;
-        }
-
-        if (p->filter != FILTER_OFF) {
-            float oct = key_oct + vel_oct + fe * p->filter_env_amount + lfo * p->lfo_filter;
-            float fc = clampf(p->cutoff * exp2f(oct), 16.0f, rate * 0.47f);
-            float g = tanf((float)M_PI * fc / rate);
-            if (p->filter == FILTER_LADDER) {
-                l = ladder_tick(&lad[0], l * drive * 0.5f, g, k_ladder) * 2.0f / sqrtf(drive);
-                rr = ladder_tick(&lad[1], rr * drive * 0.5f, g, k_ladder) * 2.0f / sqrtf(drive);
-            } else {
-                if (p->drive > 0) { l = tanhf(l * drive) / drive * 1.5f; rr = tanhf(rr * drive) / drive * 1.5f; }
-                l = svf_tick(&svf[0], l, g, k_svf, p->filter);
-                rr = svf_tick(&svf[1], rr, g, k_svf, p->filter);
-            }
-        } else if (p->drive > 0) {
-            l = tanhf(l * drive) / sqrtf(drive);
-            rr = tanhf(rr * drive) / sqrtf(drive);
-        }
-
-        float g = a * base_gain;
-        hb_push(&hb, l * g * pan_l, rr * g * pan_r);
+        float l, r;
+        patch_voice_tick(&v, p, i < gate, &l, &r);
+        if (v.amp.stage == ENV_DONE && ++flush > HB_TAPS + 2) break;
+        hb_push(&hb, l, r);
         if (i & 1) {                                /* every 2nd: one output frame */
             long o = (long)at + (long)(i >> 1) - HB_DELAY;
             if (o >= 0 && (uint32_t)o < out->frames) {

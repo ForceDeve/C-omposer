@@ -18,9 +18,10 @@ typedef enum {
     RET_CHORD,   /* a beep chord                         */
     RET_VOID,    /* whatever it play()ed                 */
     RET_OTHER,   /* int, float, ...: whatever it play()ed */
+    RET_VOICE,   /* a synth voice, float/stereo f(voice v): played on a short phrase */
 } src_ret;
 
-typedef enum { PARAM_NOTE, PARAM_CHORD, PARAM_OTHER } src_param;
+typedef enum { PARAM_NOTE, PARAM_CHORD, PARAM_VOICE, PARAM_OTHER } src_param;
 
 #define SRC_MAX_PARAMS 8
 
@@ -31,7 +32,7 @@ typedef struct {
     int       n_params;
     src_param params[SRC_MAX_PARAMS];
     char      param_text[256]; /* the parameter list as written: "note n, chord c" */
-    bool      playable;      /* no params, or only notes/chords (played with C4 / C major) */
+    bool      playable;      /* no params, or only notes/chords (played with C4 / C major), or a voice */
     bool      viz;           /* "//viz" after its closing brace: waveform panel */
     bool      midi;          /* "//midi" after its closing brace: piano roll    */
     bool      has_show;      /* a "//show" line inside it                       */

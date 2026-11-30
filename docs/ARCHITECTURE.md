@@ -14,6 +14,8 @@ editor/    C-omposer: the GTK editor (links cm7_runtime for scanning/building)
 |---|---|
 | Music types (`note`, `scale`, `chord`, EDO tunings) | Done, tested (`test_music`). |
 | Sound engine (synth, drums, sampler/chopper, effects, export) | Done, tested (`test_audio`). |
+| Your own synths (voice functions, `synth(organ, notes)`) | Done, tested (`test_audio`, `test_source`); template "Make a synth". |
+| Guitar tech demo | `lang/demo/guitars.cm7`: modelled acoustic + electric guitars in Cm7 (`cm7 lang/demo/guitars.cm7 -o guitars.mp3`). |
 | Prelude (`play`, `beep`, `synth`, `pattern`, …) | Done: `lang/include/cm7.h` + `lang/src/prelude.c`. |
 | "Compiler" | **Not a real compiler yet.** Cm7 source is translated to C line-for-line (note literals and units only) and built with gcc against `cm7_runtime`. Anything that is valid C (plus those extras) works; anything else is a gcc error. |
 | Interpreter | **Not started.** Editor "interpreter mode" is the same gcc build, re-run on every edit (cached by text hash). |
@@ -73,7 +75,8 @@ There are **two layers**, and adding something to the language usually touches b
 | `note` (uint8_t), `scale`, `chord`, EDO functions, chord naming, chords from names (`chord_make`) and between tunings (`chord_to_edo`) | `lang/include/music.h` (`note` :32, `scale` :118, `chord` :149) | `lang/src/music.c` |
 | Wheels (chromatic / fifths), `distance`, `turn`, `mirror`, intervals, voice leading, P/L/R, `note_snap` | `lang/include/music.h` (`wheel` :235) + generic macros in `cm7.h` | `lang/src/music_math.c` |
 | `sound`, `part`, `synth_patch`, `drum_kit`, `sampler`, `song`, presets, effects | `lang/include/audio.h` (`sound` :66, `part` :107, `synth_patch` :172, `song` :275) | `audio_core.c` (sound/part/song/files), `synth.c`, `sampler.c`, `fx.c` |
-| Prelude: `play layer rest tempo beep beep_chord synth drum_machine load_sample pattern one_note one_chord chord_of make_chord mix then repeat` | `lang/include/cm7.h` | `lang/src/prelude.c` |
+| Synths written in a song: `voice`, `instrument`, `stereo`, blocks (`saw adsr ladder comb unison patch_voice …`) | `lang/include/voice.h` | `lang/src/voice.c` (engine + blocks); DSP shared with the stock synth in `lang/src/synth_dsp.h` |
+| Prelude: `play layer rest tempo beep beep_chord synth patch instrument_of drum_machine load_sample pattern one_note one_chord chord_of make_chord mix then repeat` | `lang/include/cm7.h` | `lang/src/prelude.c` |
 | Note literals & units (`C4`, `2b`, `120bpm`) | — | `lang/src/source.c`: `note_literal()` :85, unit table :170 |
 | Playability rules, `//viz` | `lang/include/source.h` | `lang/src/source.c` |
 

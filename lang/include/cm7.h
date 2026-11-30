@@ -15,6 +15,7 @@
 
 #include "audio.h"
 #include "music.h"
+#include "voice.h"
 
 #include <math.h>
 #include <stdbool.h>
@@ -42,7 +43,34 @@ void rest(uint32_t ticks);
 sound beep(note n, uint32_t length);              /* a plain C-style beep */
 sound beep_chord(chord c, uint32_t length);
 sound beep_part(part p);                          /* consumes p */
-sound synth(patch_preset preset, part p);         /* consumes p */
+/* synth(what, notes): play notes on a synth. `what` is any of
+ *     PATCH_PLUCK           a preset
+ *     my_patch              a synth_patch (patch(PATCH_...) with changes)
+ *     organ                 your own voice function: float organ(voice v)
+ *     my_instrument         an instrument (a voice + knobs, gain, tail)
+ * Consumes the part. */
+#define synth(what, p) _Generic((what),                                    \
+    synth_patch: cm7_synth_patch, instrument: cm7_synth_instrument,         \
+    voice_fn: cm7_synth_voice, voice_fn_stereo: cm7_synth_voice_stereo,     \
+    default: cm7_synth_preset)((what), (p))
+sound cm7_synth_preset(patch_preset preset, part p);
+sound cm7_synth_patch(synth_patch patch, part p);
+sound cm7_synth_instrument(instrument ins, part p);
+sound cm7_synth_voice(voice_fn fn, part p);
+sound cm7_synth_voice_stereo(voice_fn_stereo fn, part p);
+
+/* A preset's settings, to change before playing: */
+/*     synth_patch p = patch(PATCH_ACID_BASS);  p.cutoff = 500;  synth(p, notes) */
+synth_patch patch(patch_preset preset);
+
+/* An instrument from a voice function, so it can get knobs, gain, tail:
+ *     instrument dark = instrument_of(organ);  dark.knob[0] = 300; */
+#define instrument_of(fn) _Generic((fn),                                    \
+    voice_fn: cm7_instrument_mono, voice_fn_stereo: cm7_instrument_stereo)(fn)
+static inline instrument cm7_instrument_mono(voice_fn fn)          { return (instrument){ .voice = fn }; }
+static inline instrument cm7_instrument_stereo(voice_fn_stereo fn) { return (instrument){ .voice_stereo = fn }; }
+/* What a voice function plays when it is run on its own (the editor's ▶). */
+part  cm7_audition(void);
 sound drum_machine(kit_preset kit, part p);       /* consumes p */
 sound load_sample(const char *path);              /* wav, mp3, flac, ... */
 
@@ -107,6 +135,8 @@ void cm7_show_scale(int line, const char *name, scale s);
 void cm7_show_part(int line, const char *name, part p);
 void cm7_show_sound(int line, const char *name, sound s);
 void cm7_show_patch(int line, const char *name, synth_patch p);
+void cm7_show_stereo(int line, const char *name, stereo s);
+void cm7_show_instrument(int line, const char *name, instrument ins);
 void cm7_show_int(int line, const char *name, long long v);
 void cm7_show_uint(int line, const char *name, unsigned long long v);
 void cm7_show_double(int line, const char *name, double v);
@@ -117,6 +147,7 @@ void cm7_show_other(int line, const char *name, ...);
 #define cm7_show_(line, name, x) _Generic((x),                                  \
     unsigned char: cm7_show_note,  chord: cm7_show_chord, scale: cm7_show_scale,  \
     part: cm7_show_part, sound: cm7_show_sound, synth_patch: cm7_show_patch,      \
+    stereo: cm7_show_stereo, instrument: cm7_show_instrument,                     \
     signed char: cm7_show_int, short: cm7_show_int, int: cm7_show_int,            \
     long: cm7_show_int, long long: cm7_show_int,                                  \
     unsigned short: cm7_show_uint, unsigned int: cm7_show_uint,                   \

@@ -60,12 +60,38 @@ sound beep_part(part p)
 sound beep(note n, uint32_t length) { return beep_part(one_note(n, length)); }
 sound beep_chord(chord c, uint32_t length) { return beep_part(one_chord(c, length)); }
 
-sound synth(patch_preset preset, part p)
+synth_patch patch(patch_preset preset) { return synth_preset(preset); }
+
+sound cm7_synth_patch(synth_patch patch, part p)
 {
-    synth_patch patch = synth_preset(preset);
     sound s = synth_render(&patch, &p);
     part_free(&p);
     return s;
+}
+
+sound cm7_synth_preset(patch_preset preset, part p) { return cm7_synth_patch(synth_preset(preset), p); }
+
+sound cm7_synth_instrument(instrument ins, part p)
+{
+    sound s = instrument_render(&ins, &p);
+    part_free(&p);
+    return s;
+}
+
+sound cm7_synth_voice(voice_fn fn, part p)               { return cm7_synth_instrument(cm7_instrument_mono(fn), p); }
+sound cm7_synth_voice_stereo(voice_fn_stereo fn, part p) { return cm7_synth_instrument(cm7_instrument_stereo(fn), p); }
+
+/* A bass note, a quick run up, a held chord: lows, highs, attack and release. */
+part cm7_audition(void)
+{
+    part p = part_new(BEATS(4));
+    part_note(&p, 0, BEATS(1), 48, 110);                 /* C3 */
+    part_note(&p, BEATS(1), BEATS(0.25), 55, 90);        /* G3 */
+    part_note(&p, BEATS(1.25), BEATS(0.25), 60, 100);    /* C4 */
+    part_note(&p, BEATS(1.5), BEATS(0.5), 67, 100);      /* G4 */
+    chord c = chord_of(4, 60, 64, 67, 71);               /* Cmaj7 */
+    part_chord(&p, BEATS(2), BEATS(1.5), &c, 90);
+    return p;
 }
 
 sound drum_machine(kit_preset kit, part p)
@@ -214,6 +240,18 @@ void cm7_show_patch(int line, const char *name, synth_patch p)
     show_add(line, name, "cutoff %.0f Hz · res %.2f · drive %.2f · env %.3f/%.3f/%.2f/%.3f · gain %.1f dB",
              p.cutoff, p.resonance, p.drive, p.amp_env.attack, p.amp_env.decay, p.amp_env.sustain,
              p.amp_env.release, p.gain);
+}
+
+void cm7_show_stereo(int line, const char *name, stereo s)
+{
+    show_add(line, name, "L %.4f · R %.4f", (double)s.l, (double)s.r);
+}
+
+void cm7_show_instrument(int line, const char *name, instrument ins)
+{
+    show_add(line, name, "%s voice · knobs %g %g %g %g · gain %.1f dB",
+             ins.voice_stereo ? "stereo" : ins.voice ? "mono" : "no", ins.knob[0], ins.knob[1],
+             ins.knob[2], ins.knob[3], ins.gain);
 }
 
 void cm7_show_int(int line, const char *name, long long v)      { show_add(line, name, "%lld", v); }

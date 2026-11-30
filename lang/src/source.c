@@ -450,6 +450,7 @@ static src_param param_kind(const tok *t, int a, int b)
     if (ptr || !type) return PARAM_OTHER;
     if (tok_is(type, "note")) return PARAM_NOTE;
     if (tok_is(type, "chord")) return PARAM_CHORD;
+    if (tok_is(type, "voice")) return PARAM_VOICE;
     return PARAM_OTHER;
 }
 
@@ -549,7 +550,16 @@ int src_scan_functions(const char *text, src_function *out, int max)
                 if (ch == ')') pd--;
             }
         }
-        f.playable = all_known && f.n_params <= SRC_MAX_PARAMS;
+        /* a synth voice: played on a short phrase through synth() */
+        if (f.n_params == 1 && f.params[0] == PARAM_VOICE
+            && (!strcmp(f.ret_type, "float") || !strcmp(f.ret_type, "stereo")) && !ptr) {
+            f.ret = RET_VOICE;
+            f.playable = true;
+        } else {
+            for (int k = 0; k < f.n_params && k < SRC_MAX_PARAMS; k++)
+                if (f.params[k] == PARAM_VOICE) all_known = false;
+            f.playable = all_known && f.n_params <= SRC_MAX_PARAMS;
+        }
 
         /* body: find the closing brace */
         d = 0;
@@ -609,6 +619,7 @@ char *src_harness(const char *text, const char *label)
         case RET_PART:  str_printf(&h, "return beep_part(%s(%s));\n", callee, args); break;
         case RET_NOTE:  str_printf(&h, "return beep(%s(%s), BEATS(1));\n", callee, args); break;
         case RET_CHORD: str_printf(&h, "return beep_chord(%s(%s), BEATS(2));\n", callee, args); break;
+        case RET_VOICE: str_printf(&h, "return synth(%s, cm7_audition());\n", callee); break;
         default:        str_printf(&h, "%s(%s);\n    return cm7_take_song();\n", callee, args); break;
         }
         free(args);

@@ -13,7 +13,8 @@
  * Want `fn` instead of `void`, `#` comments, or `loop` instead of `repeat`?
  * Change the tables below and rebuild; nothing else needs to change.
  *
- * NOTE: note/scale/chord and their fields mirror lang/include/music.h.
+ * NOTE: note/scale/chord and their fields mirror lang/include/music.h;
+ * voice/instrument/stereo mirror lang/include/voice.h.
  * The other music types and most built-ins are placeholders until the
  * interpreter exists.
  */
@@ -111,9 +112,34 @@ static const LangMember time_sig_members[] = {
     { NULL }
 };
 
+/* Your own synths (lang/include/voice.h). */
 static const LangMember instrument_members[] = {
-    { "program", "char", "General MIDI program number (0-127)" },
-    { "channel", "char", "MIDI channel (0-15)" },
+    { "voice",        "voice_fn",  "The voice function: float organ(voice v)" },
+    { "voice_stereo", "voice_fn_stereo", "Or a stereo one: stereo wide(voice v)" },
+    { "knob",         "float[8]",  "Handed to every note as v->knob[0..7]: one voice, many sounds" },
+    { "gain",         "float",     "dB" },
+    { "tail",         "float",     "Longest a note may ring after its key is let go, seconds (0 = 10)" },
+    { NULL }
+};
+
+static const LangMember voice_members[] = {
+    { "hz",      "float",    "The note's pitch in Hz (any tuning)" },
+    { "vel",     "float",    "Velocity 0..1" },
+    { "pitch",   "note",     "The note itself" },
+    { "edo",     "uint8_t",  "Its tuning (0 = 12)" },
+    { "gate",    "bool",     "true while the key is held" },
+    { "t",       "double",   "Seconds since the note started" },
+    { "held",    "float",    "Seconds the key is held for" },
+    { "from_hz", "float",    "The previous note's pitch (0 for the first): for glide" },
+    { "index",   "uint32_t", "Which note of the part: 0, 1, 2, ..." },
+    { "rate",    "float",    "Samples per second the voice runs at (2x the song's)" },
+    { "knob",    "float[8]", "The instrument's knobs: v->knob[0]" },
+    { "done",    "bool",     "Set it to end the note now" },
+    { NULL }
+};
+
+static const LangMember stereo_members[] = {
+    { "l", "float", "Left" }, { "r", "float", "Right" },
     { NULL }
 };
 
@@ -229,8 +255,16 @@ static const LangWord words[] = {
       NULL, NULL, tempo_members },
     { "time_sig",   TOK_MUSIC_TYPE, "music type", "Time signature, e.g. 4/4 or 6/8.",
       NULL, NULL, time_sig_members },
-    { "instrument", TOK_MUSIC_TYPE, "music type", "A MIDI instrument on a channel.",
+    { "instrument", TOK_MUSIC_TYPE, "music type", "A synth you wrote: a voice function plus knobs, gain and tail. "
+      "instrument_of(organ) makes one; synth(ins, notes) plays it.",
       NULL, NULL, instrument_members },
+    { "voice",      TOK_MUSIC_TYPE, "music type", "The note a voice function is playing: v->hz, v->vel, v->gate, v->t, v->knob[0]. "
+      "float organ(voice v) { return saw(v->hz) * adsr(0.01, 0.2, 0.7, 0.3) * 0.3; }",
+      NULL, NULL, voice_members },
+    { "delay_line", TOK_MUSIC_TYPE, "music type", "A note's delay line, from line(): tap() reads it, feed() writes it.",
+      NULL, NULL, NULL },
+    { "stereo",     TOK_MUSIC_TYPE, "music type", "One stereo sample: s.l, s.r. A voice may return one.",
+      NULL, NULL, stereo_members },
     { "track",      TOK_MUSIC_TYPE, "music type", "One part / voice of the piece.",
       NULL, NULL, track_members },
     { "melody",     TOK_MUSIC_TYPE, "music type", "An ordered sequence of notes.",
@@ -260,8 +294,62 @@ static const LangWord words[] = {
       "A plain C-style beep: beep(C4, 1b).", "beep($0)", "sound", NULL },
     { "beep_chord",     TOK_BUILTIN, "sound beep_chord(chord c, uint32_t length)", NULL, "beep_chord($0)", "sound", NULL },
     { "beep_part",      TOK_BUILTIN, "sound beep_part(part p)", "Play notes with a plain beep.", "beep_part($0)", "sound", NULL },
-    { "synth",          TOK_BUILTIN, "sound synth(patch_preset preset, part p)",
-      "Play notes on a preset synth: synth(PATCH_PLUCK, p).", "synth($0)", "sound", NULL },
+    { "synth",          TOK_BUILTIN, "sound synth(what, part p)",
+      "Play notes on a synth: a preset (PATCH_PLUCK), a synth_patch (patch(PATCH_PLUCK) with changes), "
+      "your own voice function (organ) or an instrument.", "synth($0)", "sound", NULL },
+    { "patch",          TOK_BUILTIN, "synth_patch patch(patch_preset preset)",
+      "A preset's settings to change: synth_patch p = patch(PATCH_ACID_BASS); p.cutoff = 500;", "patch($0)", "synth_patch", NULL },
+    { "instrument_of",  TOK_BUILTIN, "instrument instrument_of(voice function)",
+      "Wrap a voice function to give it knobs, gain and a tail: instrument i = instrument_of(organ); i.knob[0] = 300;",
+      "instrument_of($0)", "instrument", NULL },
+
+    /* --- synth blocks: only inside a voice function (lang/include/voice.h) --- */
+    { "osc",       TOK_BUILTIN, "float osc(waveform w, float hz)", "Band-limited oscillator: osc(WAVE_SAW, v->hz).", "osc($0)", "float", NULL },
+    { "saw",       TOK_BUILTIN, "float saw(float hz)", "Band-limited saw, -1..1.", "saw($0)", "float", NULL },
+    { "square",    TOK_BUILTIN, "float square(float hz)", "Band-limited square.", "square($0)", "float", NULL },
+    { "pulse",     TOK_BUILTIN, "float pulse(float hz, float width)", "Square with a pulse width 0.05..0.95.", "pulse($0)", "float", NULL },
+    { "triangle",  TOK_BUILTIN, "float triangle(float hz)", NULL, "triangle($0)", "float", NULL },
+    { "sine",      TOK_BUILTIN, "float sine(float hz)", NULL, "sine($0)", "float", NULL },
+    { "noise",     TOK_BUILTIN, "float noise(void)", "White noise, -1..1.", "noise()", "float", NULL },
+    { "lfo",       TOK_BUILTIN, "float lfo(float hz)", "Slow sine, -1..1: p.cutoff = 300 + 250 * lfo(4).", "lfo($0)", "float", NULL },
+    { "fm",        TOK_BUILTIN, "float fm(float hz, float mod)",
+      "Sine whose phase is pushed by mod (radians): fm(v->hz, 2 * sine(v->hz * 3.5)) is a bell.", "fm($0)", "float", NULL },
+    { "unison",    TOK_BUILTIN, "stereo unison(waveform w, float hz, int voices, float detune_cents, float width)",
+      "Up to 7 detuned copies spread in stereo: unison(WAVE_SAW, v->hz, 7, 40, 1) is a supersaw.", "unison($0)", "stereo", NULL },
+    { "adsr",      TOK_BUILTIN, "float adsr(float attack, float decay, float sustain, float release)",
+      "Envelope 0..1 that follows the key. Times in seconds.", "adsr($0)", "float", NULL },
+    { "glide",     TOK_BUILTIN, "float glide(float seconds)", "Pitch in Hz sliding from the previous note to this one.", "glide($0)", "float", NULL },
+    { "slew",      TOK_BUILTIN, "float slew(float x, float seconds)", "x, smoothed.", "slew($0)", "float", NULL },
+    { "lowpass",   TOK_BUILTIN, "lowpass(float or stereo x, float hz, float res)", "12 dB filter; res 0..1.", "lowpass($0)", "float", NULL },
+    { "highpass",  TOK_BUILTIN, "highpass(float or stereo x, float hz, float res)", NULL, "highpass($0)", "float", NULL },
+    { "bandpass",  TOK_BUILTIN, "bandpass(float or stereo x, float hz, float res)", NULL, "bandpass($0)", "float", NULL },
+    { "ladder",    TOK_BUILTIN, "ladder(float or stereo x, float hz, float res)",
+      "24 dB Moog-style ladder; rings on its own at res 1.", "ladder($0)", "float", NULL },
+    { "comb",      TOK_BUILTIN, "float comb(float x, float hz, float feedback, float damping)",
+      "Tuned feedback comb: a noise burst in it is a plucked string.", "comb($0)", "float", NULL },
+    { "drive",     TOK_BUILTIN, "drive(float or stereo x, float amount)", "tanh saturation, amount 0..1.", "drive($0)", "float", NULL },
+    { "fold",      TOK_BUILTIN, "fold(float or stereo x, float amount)", "Wavefolder, amount 0..1.", "fold($0)", "float", NULL },
+    { "line",      TOK_BUILTIN, "delay_line line(float max_seconds)",
+      "A delay line for this note: read it with tap(), write it once a sample with feed(). Strings, tubes, flangers.",
+      "line($0)", "delay_line", NULL },
+    { "tap",       TOK_BUILTIN, "float tap(delay_line d, float seconds)",
+      "Read a delay line, any (fractional) number of seconds back. Call before feed().", "tap($0)", "float", NULL },
+    { "feed",      TOK_BUILTIN, "void feed(delay_line d, float x)",
+      "Write this sample into a delay line (once per sample).", "feed($0)", "void", NULL },
+    { "allpass",   TOK_BUILTIN, "float allpass(float x, float a)",
+      "First-order allpass: changes timing, not level. a < 0 in a string loop = stiffness.", "allpass($0)", "float", NULL },
+    { "onepole",   TOK_BUILTIN, "float onepole(float x, float hz)", "Gentle 6 dB/oct low-pass.", "onepole($0)", "float", NULL },
+    { "memory",    TOK_BUILTIN, "float *memory(int count)",
+      "Per-note floats, zero at the note's start, kept between samples: work things out once (if (v->t == 0) m[0] = ...).",
+      "memory($0)", "float*", NULL },
+    { "pan",       TOK_BUILTIN, "stereo pan(float x, float where)", "-1 left .. +1 right, equal power.", "pan($0)", "stereo", NULL },
+    { "patch_voice", TOK_BUILTIN, "stereo patch_voice(synth_patch p)",
+      "A stock synth inside your voice. p may change while the note plays (cutoff, drive, levels...).", "patch_voice($0)", "stereo", NULL },
+    { "stereo_of", TOK_BUILTIN, "stereo stereo_of(float l, float r)", NULL, "stereo_of($0)", "stereo", NULL },
+    { "stereo_add", TOK_BUILTIN, "stereo stereo_add(stereo a, stereo b)", NULL, "stereo_add($0)", "stereo", NULL },
+    { "stereo_scale", TOK_BUILTIN, "stereo stereo_scale(stereo s, float gain)", NULL, "stereo_scale($0)", "stereo", NULL },
+    { "instrument_render", TOK_BUILTIN, "sound instrument_render(instrument *ins, part *notes)",
+      "Play a part on an instrument (synth() does this for you).", "instrument_render($0)", "sound", NULL },
     { "drum_machine",   TOK_BUILTIN, "sound drum_machine(kit_preset kit, part hits)",
       "Play a drum part: drum_machine(KIT_808, p).", "drum_machine($0)", "sound", NULL },
     { "load_sample",    TOK_BUILTIN, "sound load_sample(char *path)",

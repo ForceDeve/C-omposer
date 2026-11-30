@@ -54,7 +54,7 @@ Tests: `ctest` from the build dir, or `./build/lang/test_music`.
 
 ## The prelude (`include/cm7.h`)
 
-Every song gets: `play(sound)`, `layer`, `rest(ticks)`, `tempo(bpm)`, `beep(note, len)`, `beep_chord`, `synth(PATCH_…, part)`, `drum_machine(KIT_…, part)`, `load_sample(path)`, `pattern("x...", KICK)`, `one_note`, `one_chord`, `chord_of(n, …)`, `make_chord(name[, edo])`, `mix`, `then`, `repeat`, plus all of `audio.h` and `music.h`.
+Every song gets: `play(sound)`, `layer`, `rest(ticks)`, `tempo(bpm)`, `beep(note, len)`, `beep_chord`, `synth(preset | patch | voice | instrument, part)`, `patch(PATCH_…)`, `instrument_of(voice)`, `drum_machine(KIT_…, part)`, `load_sample(path)`, `pattern("x...", KICK)`, `one_note`, `one_chord`, `chord_of(n, …)`, `make_chord(name[, edo])`, `mix`, `then`, `repeat`, plus all of `audio.h` and `music.h`.
 
 Language extras are translated to C on the same lines (`src/source.c`): note literals `C4 F#3 Bb2` → MIDI numbers, `1b` → `BEATS(1)`, `2bars` → `BARS(2)`, `250ms` → `MS(250)`, `2s` → `SECONDS(2)`, `120bpm` → `120`.
 
@@ -98,6 +98,51 @@ Until the interpreter exists, `demo/demo_song.c` is a full song written in exact
 | Export | `.wav` 24-bit dithered natively; `.mp3` (320k) `.flac` `.ogg` `.opus` `.m4a` via ffmpeg. Songs are mastered to −1 dBTP. |
 
 Measured (tests): saw/square aliasing −56 dB at A7 and −61 dB at A5 (total inharmonic energy below 18 kHz), triangle −84/−101 dB; all filters stable at full resonance and drive.
+
+## Your own synths (`include/voice.h`, `src/voice.c`)
+
+`synth(what, notes)` plays notes on any of: a preset (`PATCH_PLUCK`), a `synth_patch` (`patch(PATCH_PLUCK)` with changes), a **voice function** you wrote, or an `instrument`.
+
+A voice makes one sample of one note; the engine calls it for every sample of every note, 2× oversampled through the same half-band filter as the stock synth, and ends a note when it has been silent for 50 ms after release (or `tail` seconds, 10 by default).
+
+```c
+float organ(voice v) {
+    float s = saw(v->hz) + 0.5 * square(v->hz * 2);
+    s = ladder(s, 300 + 4000 * adsr(0.001, 0.25, 0.2, 0.3) * v->vel, 0.45);
+    return s * adsr(0.005, 0.2, 0.7, 0.4) * 0.3;
+}
+
+float string(voice v) {                              /* Karplus-Strong */
+    float burst = noise() * (v->t < 0.004 ? 1.0 : 0.0);
+    return comb(burst, v->hz, 0.997, 0.25) * adsr(0, 0, 1, 0.3) * 0.5;
+}
+
+stereo wobble_acid(voice v) {                        /* a preset, changed while it plays */
+    synth_patch p = patch(PATCH_ACID_BASS);
+    p.cutoff = 300 + 250 * lfo(4);
+    return drive(patch_voice(p), 0.3);
+}
+
+play(synth(organ, riff()));
+instrument dull = instrument_of(keys);  dull.knob[0] = 600;    /* v->knob[0] in the voice */
+```
+
+| | |
+|---|---|
+| The note | `v->hz vel pitch edo gate t held from_hz index rate knob[8] done` |
+| Oscillators (band-limited) | `osc(w, hz) saw square pulse(hz, width) triangle sine noise lfo fm(hz, mod) unison(w, hz, n, cents, width)` |
+| Envelopes | `adsr(a, d, s, r)` (follows the key), `glide(seconds)`, `slew(x, seconds)` |
+| Filters (float or stereo) | `lowpass highpass bandpass ladder (x, hz, res)`, `comb(x, hz, feedback, damping)` |
+| Shaping | `drive(x, amount) fold(x, amount) pan(x, where)`, `stereo_of stereo_add stereo_scale` |
+| Stock synth inside | `patch_voice(p)`: plays a `synth_patch`; its filter, drive, levels, LFO amounts can change every sample |
+| Delay lines | `delay_line d = line(max_s)`, `tap(d, seconds)` (fractional, any number of taps), `feed(d, x)` once per sample: waveguides, flangers, feedback loops |
+| Low-level | `allpass(x, a)`, `onepole(x, hz)`, `memory(n)`: per-note floats kept between samples, for work done once per note |
+
+Rules: return a `float` (mono) or a `stereo`. ±1 is full scale, and chords add up, so one note at about 0.3 leaves room. Blocks keep their state by the order they're called in, so call the same blocks every sample: compute both and pick (`s = held ? a : b`) instead of hiding a `saw()` behind an `if`. If the order changes, the engine restarts the affected blocks and warns once. Times passed to blocks are plain seconds (`0.25`): the `250ms` unit means ticks.
+
+`demo/guitars.cm7` builds a physically modelled acoustic and electric guitar from these blocks alone (waveguide strings with stiffness and two polarisations, a dreadnought body, a humbucker, an amp and cab written as effects, strumming and picking hands, bends). In measurements its notes are in tune within 0.5 cent, and the partials stretch like steel strings (low E +6.5 cents at the 16th partial).
+
+The editor's ▶ plays a voice function (`float f(voice v)` / `stereo f(voice v)`) on a short phrase (`cm7_audition()`). Measured: a voice's saw aliases −56 dB at A7, the same as the stock synth's; comb strings are in tune within 0.2 cents from A2 to A5; `patch_voice(p)` matches `synth_render(p)` to −100 dB.
 
 ## Planned
 - interpreter: parses the language into these calls; runs code live in C-omposer
