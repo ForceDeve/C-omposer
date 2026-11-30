@@ -66,10 +66,10 @@ float allpass_delay(float a, float w) {
 float onepole_delay(float p, float w) { return atan2f(p * sinf(w), 1 - p * cosf(w)) / w; }
 float onepole_gain(float p, float w)  { return (1 - p) / sqrtf(1 - 2 * p * cosf(w) + p * p); }
 
-/* The one-pole that keeps `keep` (0..1) of the level at w each pass. */
-float pole_for(float keep, float w) {
-    if (keep > 0.99999f) return 0.0f;
-    float A = 1 - keep * keep, B = -2 + 2 * keep * keep * cosf(w);
+/* The one-pole that keeps `kept` (0..1) of the level at w each pass. */
+float pole_for(float kept, float w) {
+    if (kept > 0.99999f) return 0.0f;
+    float A = 1 - kept * kept, B = -2 + 2 * kept * kept * cosf(w);
     float disc = B * B - 4 * A * A;
     float p = (-B - sqrtf(disc > 0 ? disc : 0)) / (2 * A);
     return p < 0 ? 0 : p > 0.999f ? 0.999f : p;
@@ -121,9 +121,7 @@ float string_loop(voice v, float in, string_spec s) {
 
     float g = keep_f0 / onepole_gain(p, w0);
     if (g > 0.99995f) g = 0.99995f;
-    float *m = memory(1);
-    if (v->t == 0) m[0] = stiffness_for(s.B, s.hz, rate);      /* once per note */
-    float stiff = m[0];
+    keep float stiff = stiffness_for(s.B, s.hz, rate);           /* worked out once per note */
     float trip = rate / s.hz - onepole_delay(p, w0) - STIFF_STAGES * allpass_delay(stiff, w0);
 
     delay_line d = line(0.08);                                   /* down to 12.5 Hz */
@@ -545,7 +543,6 @@ sound solo(void) {
     instrument lead = electric(22, 3);
     lead.knob[2] = 1;
     sound s = amp(synth(lead, g.open), 38);
-    part_free(&g.muted);
     s = fx_delay(s, 0.75b, 0.28, 0.35, 0.16, true);
     return fx_reverb(s, 0.55, 2.0, 0.5, 0.18);
 } //viz

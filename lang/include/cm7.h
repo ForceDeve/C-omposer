@@ -37,6 +37,8 @@ uint32_t cm7_seconds(double s);
 void play(sound s);                       /* at the cursor, then move on */
 void layer(sound s);                      /* at the cursor, stay put     */
 void rest(uint32_t ticks);
+void loop_count(int n);                   /* passes of loop() when compiled */
+extern int cm7_loop_count;
 
 /* ---- making sound ------------------------------------------------ */
 
@@ -166,4 +168,6 @@ typedef struct {
 note  cm7_default_note(void);        /* C4, for functions taking a note   */
 chord cm7_default_chord(void);       /* C major, for functions taking one */
 sound cm7_take_song(void);           /* what play() collected            */
+void  cm7_show_text(int line, const char *name, const char *text);   /* a //show value */
+void  cm7_write_info(const char *prefix, const sound *s);           /* <prefix>.notes/.show */
 int   cm7_run(int argc, char **argv, const cm7_entry *entries, int n);

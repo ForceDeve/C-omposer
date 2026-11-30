@@ -33,7 +33,7 @@ add_library(composer_core STATIC
         src/runinfo.c
         ${TEMPLATES_C}
 )
-target_link_libraries(composer_core PUBLIC PkgConfig::GTK4 cm7_runtime)
+target_link_libraries(composer_core PUBLIC PkgConfig::GTK4 cm7_lang)
 target_include_directories(composer_core PUBLIC src)
 target_compile_options(composer_core PRIVATE -Wall -Wextra)
 target_compile_definitions(composer_core PUBLIC

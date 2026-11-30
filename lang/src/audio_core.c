@@ -106,6 +106,22 @@ void marks_from_part(sound *out, const part *p, mark_kind kind)
     }
 }
 
+sound sound_copy(const sound *s)
+{
+    sound c = { 0 };
+    if (s->frames) {
+        c.l = malloc(s->frames * sizeof(float));
+        c.r = malloc(s->frames * sizeof(float));
+        if (!c.l || !c.r) { free(c.l); free(c.r); return (sound){ 0 }; }
+        memcpy(c.l, s->l, s->frames * sizeof(float));
+        memcpy(c.r, s->r, s->frames * sizeof(float));
+        c.frames = s->frames;
+    }
+    c.length = s->length;
+    if (s->marks) marks_copy(&c, s->marks, 0);
+    return c;
+}
+
 void sound_free(sound *s)
 {
     free(s->l); free(s->r);

@@ -1,0 +1,58 @@
+/*
+ * syntax.def — ★ Cm7's words ★
+ *
+ * Every keyword and every unit the language knows, in one table. The
+ * compiler reads it (lex.c); C-omposer's highlighter is meant to read it
+ * too. To respell a keyword, change the string: `KW(WHILE, "while")` ->
+ * `KW(WHILE, "until")` and every Cm7 program now says `until`.
+ *
+ *   KW(id, "spelling")           a keyword
+ *   UNIT(id, "suffix", kind)     a number suffix: 2b, 250ms, 120bpm ...
+ *                                kind: U_BEATS U_BARS U_MS U_SECONDS U_BPM U_HZ
+ */
+
+#ifdef KW
+/* statements */
+KW(IF,       "if")
+KW(ELSE,     "else")
+KW(FOR,      "for")
+KW(WHILE,    "while")
+KW(DO,       "do")
+KW(SWITCH,   "switch")
+KW(CASE,     "case")
+KW(DEFAULT,  "default")
+KW(BREAK,    "break")
+KW(CONTINUE, "continue")
+KW(RETURN,   "return")
+KW(REPEAT,   "repeat")
+/* declarations */
+KW(STRUCT,   "struct")
+KW(ENUM,     "enum")
+KW(TYPEDEF,  "typedef")
+KW(CONST,    "const")
+KW(STATIC,   "static")
+KW(KEEP,     "keep")
+KW(EXTERN,   "extern")
+KW(IMPORT,   "import")
+KW(SIZEOF,   "sizeof")
+KW(INLINE,   "inline")
+KW(UNSIGNED, "unsigned")
+KW(SIGNED,   "signed")
+/* values */
+KW(TRUE,     "true")
+KW(FALSE,    "false")
+KW(NULL_,    "NULL")
+#endif
+
+#ifdef UNIT
+UNIT(BEATS,   "b",    U_BEATS)
+UNIT(BEAT,    "beat", U_BEATS)
+UNIT(BEATS2,  "beats", U_BEATS)
+UNIT(BAR,     "bar",  U_BARS)
+UNIT(BARS,    "bars", U_BARS)
+UNIT(MS,      "ms",   U_MS)
+UNIT(SEC,     "s",    U_SECONDS)
+UNIT(BPM,     "bpm",  U_BPM)
+UNIT(HZ,      "hz",   U_HZ)
+UNIT(HZ2,     "Hz",   U_HZ)
+#endif

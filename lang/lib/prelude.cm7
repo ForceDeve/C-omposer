@@ -1,0 +1,312 @@
+/*
+ * prelude.cm7 — Cm7's standard library. Every program has all of this.
+ *
+ * `extern` functions are the engine's, written in C; their parameter types
+ * here are C's exact ones (int32_t, float32 ...) and Cm7 converts at the
+ * call. The structs mirror the engine's byte for byte (test_cm7 checks).
+ * Everything else is written in Cm7.
+ */
+
+/* ---- constants -------------------------------------------------- */
+
+#define TICKS_PER_BEAT 960
+#define CHORD_MAX 8
+#define VOICE_KNOBS 8
+#define M_PI 3.14159265358979323846
+#define M_SQRT2 1.41421356237309504880
+#define M_E 2.71828182845904523536
+
+/* ---- music ------------------------------------------------------ */
+
+enum scale_kind {
+    SCALE_MAJOR, SCALE_HARMONIC_MINOR, SCALE_MELODIC_MINOR, SCALE_PENTATONIC,
+    SCALE_BLUES, SCALE_WHOLE_TONE, SCALE_CHROMATIC, SCALE_EDO_ALL
+};
+enum mode { IONIAN, DORIAN, PHRYGIAN, LYDIAN, MIXOLYDIAN, AEOLIAN, LOCRIAN, MAJOR = 0, MINOR = 5 };
+enum wheel { WHEEL_CHROMATIC, WHEEL_FIFTHS };
+
+struct scale { note root; uint8_t mode; uint8_t kind; uint8_t edo; };
+struct chord { note notes[8]; uint8_t count; uint8_t edo; };
+
+extern float note_freq(note n);
+extern float note_freq_edo(note n, uint8_t edo);
+extern note  edo_c4(uint8_t edo);
+extern int32_t edo_fifth(uint8_t edo);
+extern note  edo_note(uint8_t edo, int32_t fifths, int32_t octave);
+extern float edo_cents(int32_t steps, uint8_t edo);
+extern "cm7l_note_name" string note_name(note n, uint8_t edo = 0);
+
+extern void mode_next(scale *s);
+extern void mode_prev(scale *s);
+extern note scale_degree(const scale *s, int32_t degree);
+extern uint8_t scale_size(const scale *s);
+extern bool scale_has(const scale *s, note n);
+extern note note_snap(note n, const scale *s);
+extern "cm7l_scale_name" string scale_name(const scale *s);
+
+extern void  chord_add(chord *c, note n);
+extern uint8_t chord_root(const chord *c);
+extern chord chord_from_scale(const scale *s, int32_t degree, int32_t size);
+extern "chord_make" chord make_chord(string name, uint8_t edo = 0);
+extern chord chord_make(string name, uint8_t edo = 0);
+extern chord chord_to_edo(chord c, uint8_t edo);
+extern chord chord_octave(chord c, int32_t octaves);
+extern chord chord_transpose(chord c, int32_t steps);
+extern chord chord_turn(chord c, int32_t spots, wheel w);
+extern chord chord_mirror(chord c, note a, note b);
+extern chord chord_inversion(chord c, int32_t k);
+extern bool  chord_has(const chord *c, note n);
+extern int32_t chord_common(const chord *a, const chord *b);
+extern int32_t chord_distance(const chord *a, const chord *b, wheel w);
+extern chord chord_lead(chord from, chord to);
+extern chord chord_P(chord c);
+extern chord chord_L(chord c);
+extern chord chord_R(chord c);
+extern "cm7l_chord_name" string chord_name(const chord *c);
+
+extern int32_t wheel_size(wheel w, uint8_t edo);
+extern int32_t wheel_pos(note n, wheel w, uint8_t edo);
+extern note    wheel_note(int32_t pos, wheel w, uint8_t edo);
+extern int32_t wheel_way(note a, note b, wheel w, uint8_t edo);
+extern "cm7l_interval_name" string interval_name(int32_t steps, uint8_t edo = 0);
+
+uint8_t edo_of(uint8_t edo) { return edo ? edo : 12; }
+uint8_t note_pitch_class(note n) { return n % 12; }
+int note_octave(note n) { return n / 12 - 1; }
+
+chord chord_of(note a, note b) { chord c; chord_add(&c, a); chord_add(&c, b); return c; }
+chord chord_of(note a, note b, note d) { chord c = chord_of(a, b); chord_add(&c, d); return c; }
+chord chord_of(note a, note b, note d, note e) { chord c = chord_of(a, b, d); chord_add(&c, e); return c; }
+chord chord_of(note a, note b, note d, note e, note f) { chord c = chord_of(a, b, d, e); chord_add(&c, f); return c; }
+chord chord_of(note a, note b, note d, note e, note f, note g) { chord c = chord_of(a, b, d, e, f); chord_add(&c, g); return c; }
+string chord_name(chord c) { return chord_name(&c); }
+
+/* the same maths on notes and chords */
+extern "note_distance" int32_t distance(note a, note b, wheel w = WHEEL_CHROMATIC, uint8_t edo = 0);
+int distance(chord a, chord b, wheel w = WHEEL_CHROMATIC) { return chord_distance(&a, &b, w); }
+note  transpose(note n, int steps) { return n + steps; }
+chord transpose(chord c, int steps) { return chord_transpose(c, steps); }
+extern "wheel_turn" note turn(note n, int32_t spots, wheel w = WHEEL_CHROMATIC, uint8_t edo = 0);
+extern "chord_turn" chord turn(chord c, int32_t spots, wheel w = WHEEL_CHROMATIC);
+note  mirror(note n, note a, note b) { return a + b - n; }
+chord mirror(chord c, note a, note b) { return chord_mirror(c, a, b); }
+
+/* operators on music types */
+chord operator+(chord c, int steps) { return chord_transpose(c, steps); }
+chord operator-(chord c, int steps) { return chord_transpose(c, -steps); }
+
+/* ---- time -------------------------------------------------------- */
+
+duration MS(float ms) { return ms * 1ms; }
+duration SECONDS(float s) { return s * 1s; }
+duration BEATS(float b) { return b * 1b; }
+duration BARS(float b) { return b * 1bar; }
+
+/* ---- parts and sounds -------------------------------------------- */
+
+struct note_event { uint32_t start; uint32_t length; note pitch; uint8_t velocity; uint8_t edo; };
+
+extern part part_new(uint32_t length = 0);
+extern void part_note(part *p, uint32_t start, uint32_t len, note n, uint8_t velocity = 100);
+extern void part_note_edo(part *p, uint32_t start, uint32_t len, note n, uint8_t edo, uint8_t velocity = 100);
+extern void part_chord(part *p, uint32_t start, uint32_t len, const chord *c, uint8_t velocity = 90);
+extern void part_pattern(part *p, string steps, note n, uint32_t step, uint8_t velocity = 100);
+extern part part_then(part a, part b);
+extern part part_repeat(part p, int32_t times);
+extern part part_transpose(part p, int32_t steps);
+extern part part_copy(const part *p);
+
+extern sound sound_new(uint32_t frames);
+extern sound sound_silence(uint32_t ticks);
+extern float32 sound_peak(const sound *s);
+extern sound sound_mix(sound a, sound b);
+extern sound sound_then(sound a, sound b);
+extern sound sound_repeat(sound s, int32_t times);
+extern sound sound_gain(sound s, float32 db);
+extern sound sound_pan(sound s, float32 pan);
+extern sound sound_reverse(sound s);
+extern sound sound_pitch(sound s, float32 semitones);
+extern sound sound_trim(sound s, uint32_t start_frame, uint32_t frames);
+extern sound sound_load(string path);
+extern int32_t sound_save(const sound *s, string path);
+
+sound mix(sound a, sound b) { return sound_mix(a, b); }
+sound then(sound a, sound b) { return sound_then(a, b); }
+sound repeat(sound s, int times) { return sound_repeat(s, times); }
+
+/* ---- the synth --------------------------------------------------- */
+
+enum waveform { WAVE_SAW, WAVE_SQUARE, WAVE_TRIANGLE, WAVE_SINE, WAVE_NOISE };
+enum filter_kind { FILTER_OFF, FILTER_LADDER, FILTER_LOWPASS, FILTER_BANDPASS, FILTER_HIGHPASS };
+enum patch_preset {
+    PATCH_SUPERSAW, PATCH_WARM_PAD, PATCH_ACID_BASS, PATCH_SUB_BASS, PATCH_REESE,
+    PATCH_PLUCK, PATCH_LEAD, PATCH_FM_KEYS, PATCH_BRASS, PATCH_COUNT
+};
+
+struct envelope { float32 attack, decay, sustain, release; };
+struct osc_params {
+    uint8_t wave; float32 level; float32 semitones; float32 cents; float32 pulse_width;
+    uint8_t unison; float32 unison_detune; float32 unison_width;
+};
+struct synth_patch {
+    osc_params osc[2];
+    float32 sub; float32 noise; float32 fm; float32 fm_env;
+    uint8_t filter; float32 cutoff; float32 resonance; float32 drive; float32 key_track;
+    float32 filter_env_amount; float32 velocity_to_filter;
+    envelope amp_env, filter_env;
+    float32 lfo_rate; float32 lfo_pitch; float32 lfo_filter; float32 lfo_pulse_width;
+    float32 glide; float32 drift; float32 velocity_to_amp; float32 gain; float32 pan;
+};
+
+extern synth_patch synth_preset(patch_preset preset);
+extern "synth_preset" synth_patch patch(patch_preset preset);
+extern sound synth_render(const synth_patch *patch, const part *notes);
+
+/* ---- drums ------------------------------------------------------- */
+
+enum drum { KICK = 36, RIM = 37, SNARE = 38, CLAP = 39, HAT = 42, TOM_LOW = 45, OPEN_HAT = 46, TOM_HIGH = 50, CRASH = 49 };
+enum kit_preset { KIT_808, KIT_PUNCHY, KIT_LOFI, KIT_COUNT };
+struct drum_kit {
+    float32 kick_tune; float32 kick_punch; float32 kick_decay; float32 kick_drive;
+    float32 snare_tune; float32 snare_snap; float32 snare_decay; float32 hat_decay;
+    float32 tone; float32 gain;
+};
+extern drum_kit drums_preset(kit_preset preset);
+extern sound drums_render(const drum_kit *kit, const part *hits);
+
+/* ---- effects ----------------------------------------------------- */
+
+enum eq_kind { EQ_LOWPASS, EQ_HIGHPASS, EQ_BANDPASS, EQ_NOTCH, EQ_PEAK, EQ_LOWSHELF, EQ_HIGHSHELF };
+extern sound fx_reverb(sound s, float32 size, float32 decay, float32 damping, float32 mix);
+extern sound fx_delay(sound s, uint32_t time, float32 feedback, float32 tone, float32 mix, bool ping_pong = false);
+extern sound fx_chorus(sound s, float32 rate_hz, float32 depth_ms, float32 mix);
+extern sound fx_drive(sound s, float32 drive_db, float32 tone, float32 mix);
+extern sound fx_eq(sound s, eq_kind kind, float32 freq, float32 gain_db, float32 q);
+extern sound fx_compress(sound s, float32 threshold_db, float32 ratio, float32 attack_ms, float32 release_ms, float32 makeup_db);
+extern sound fx_pump(sound s, uint32_t every, float32 depth, float32 release);
+extern sound fx_limit(sound s, float32 ceiling_db);
+
+/* ---- your own synths: voices ------------------------------------- */
+
+struct voice_state {
+    float32 hz; float32 vel; note pitch; uint8_t edo; bool gate; float t;
+    float32 held; float32 from_hz; uint32_t index; float32 rate; float32 knob[8]; bool done;
+};
+struct stereo { float32 l, r; };
+typedef float32 (*voice_fn)(voice v);
+typedef stereo (*voice_fn_stereo)(voice v);
+struct instrument {
+    voice_fn voice; voice_fn_stereo voice_stereo;
+    float32 knob[8]; float32 gain; float32 tail;
+};
+typedef handle delay_line;
+
+extern sound instrument_render(const instrument *ins, const part *notes);
+
+extern float32 osc(waveform w, float32 hz);
+extern float32 saw(float32 hz);
+extern float32 square(float32 hz);
+extern float32 pulse(float32 hz, float32 width);
+extern float32 triangle(float32 hz);
+extern float32 sine(float32 hz);
+extern float32 noise();
+extern float32 lfo(float32 hz);
+extern float32 fm(float32 hz, float32 mod);
+extern stereo unison(waveform w, float32 hz, int32_t voices, float32 detune_cents, float32 width);
+extern float32 adsr(float32 attack, float32 decay, float32 sustain, float32 release);
+extern float32 glide(float32 seconds);
+extern float32 slew(float32 x, float32 seconds);
+extern "voice_svf_f" float32 lowpass(float32 x, float32 hz, float32 res, int32_t kind = FILTER_LOWPASS);
+extern "voice_svf_s" stereo lowpass(stereo x, float32 hz, float32 res, int32_t kind = FILTER_LOWPASS);
+extern "voice_svf_f" float32 highpass(float32 x, float32 hz, float32 res, int32_t kind = FILTER_HIGHPASS);
+extern "voice_svf_s" stereo highpass(stereo x, float32 hz, float32 res, int32_t kind = FILTER_HIGHPASS);
+extern "voice_svf_f" float32 bandpass(float32 x, float32 hz, float32 res, int32_t kind = FILTER_BANDPASS);
+extern "voice_svf_s" stereo bandpass(stereo x, float32 hz, float32 res, int32_t kind = FILTER_BANDPASS);
+extern "voice_ladder_f" float32 ladder(float32 x, float32 hz, float32 res);
+extern "voice_ladder_s" stereo ladder(stereo x, float32 hz, float32 res);
+extern "voice_drive_f" float32 drive(float32 x, float32 amount);
+extern "voice_drive_s" stereo drive(stereo x, float32 amount);
+extern "voice_fold_f" float32 fold(float32 x, float32 amount);
+extern "voice_fold_s" stereo fold(stereo x, float32 amount);
+extern float32 comb(float32 x, float32 hz, float32 feedback, float32 damping);
+extern delay_line line(float32 max_seconds);
+extern float32 tap(delay_line d, float32 seconds);
+extern void feed(delay_line d, float32 x);
+extern float32 allpass(float32 x, float32 a);
+extern float32 onepole(float32 x, float32 hz);
+extern stereo patch_voice(synth_patch p);
+extern stereo pan(float32 x, float32 where);
+
+stereo stereo_of(float l, float r) { stereo s = { l, r }; return s; }
+stereo stereo_add(stereo a, stereo b) { stereo s = { a.l + b.l, a.r + b.r }; return s; }
+stereo stereo_scale(stereo s, float g) { stereo o = { s.l * g, s.r * g }; return o; }
+
+instrument instrument_of(voice_fn fn) { instrument i = { .voice = fn }; return i; }
+instrument instrument_of(voice_fn_stereo fn) { instrument i = { .voice_stereo = fn }; return i; }
+
+/* ---- the song ---------------------------------------------------- */
+
+extern void tempo(float bpm);
+extern void play(sound s);
+extern void layer(sound s);
+extern void rest(uint32_t ticks);
+extern void loop_count(int32_t n);
+
+extern sound beep(note n, uint32_t length);
+extern sound beep_chord(chord c, uint32_t length);
+extern sound beep_part(part p);
+extern "cm7_synth_preset" sound synth(patch_preset preset, part p);
+extern "cm7_synth_patch" sound synth(synth_patch patch, part p);
+extern "cm7_synth_instrument" sound synth(instrument ins, part p);
+extern "cm7_synth_voice" sound synth(voice_fn fn, part p);
+extern "cm7_synth_voice_stereo" sound synth(voice_fn_stereo fn, part p);
+extern sound drum_machine(kit_preset kit, part p);
+extern sound load_sample(string path);
+extern part pattern(string steps, note n);
+extern part one_note(note n, uint32_t length);
+extern part one_chord(chord c, uint32_t length);
+extern part cm7_audition();
+
+/* ---- maths ------------------------------------------------------- */
+
+extern float sin(float x);    extern "sin" float sinf(float x);
+extern float cos(float x);    extern "cos" float cosf(float x);
+extern float tan(float x);    extern "tan" float tanf(float x);
+extern float asin(float x);   extern "asin" float asinf(float x);
+extern float acos(float x);   extern "acos" float acosf(float x);
+extern float atan(float x);   extern "atan" float atanf(float x);
+extern float atan2(float y, float x); extern "atan2" float atan2f(float y, float x);
+extern float sinh(float x);   extern float cosh(float x);
+extern float tanh(float x);   extern "tanh" float tanhf(float x);
+extern float exp(float x);    extern "exp" float expf(float x);
+extern float exp2(float x);   extern "exp2" float exp2f(float x);
+extern float log(float x);    extern "log" float logf(float x);
+extern float log2(float x);   extern "log2" float log2f(float x);
+extern float log10(float x);  extern "log10" float log10f(float x);
+extern float pow(float x, float y); extern "pow" float powf(float x, float y);
+extern float sqrt(float x);   extern "sqrt" float sqrtf(float x);
+extern float cbrt(float x);
+extern float hypot(float x, float y);
+extern float floor(float x);  extern "floor" float floorf(float x);
+extern float ceil(float x);   extern "ceil" float ceilf(float x);
+extern float round(float x);  extern "round" float roundf(float x);
+extern float trunc(float x);
+extern float fmod(float x, float y); extern "fmod" float fmodf(float x, float y);
+extern float fabs(float x);   extern "fabs" float fabsf(float x);
+extern "fabs" float abs(float x);
+extern float fmin(float a, float b); extern float fmax(float a, float b);
+extern "fmin" float fminf(float a, float b); extern "fmax" float fmaxf(float a, float b);
+int abs(int x) { return x < 0 ? -x : x; }
+int min(int a, int b) { return a < b ? a : b; }
+int max(int a, int b) { return a > b ? a : b; }
+float min(float a, float b) { return a < b ? a : b; }
+float max(float a, float b) { return a > b ? a : b; }
+int clamp(int x, int lo, int hi) { return x < lo ? lo : x > hi ? hi : x; }
+float clamp(float x, float lo, float hi) { return x < lo ? lo : x > hi ? hi : x; }
+bool isnan(float x) { return x != x; }
+bool isfinite(float x) { return x == x && x - x == 0; }
+extern int32_t rand();
+extern void srand(uint32_t seed);
+
+extern "cm7i_printf" int printf(string format, ...);
+extern "cm7i_printf" int print(string format, ...);

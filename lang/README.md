@@ -1,5 +1,13 @@
 # Cm7 — the language
 
+Cm7 has its own compiler: `cm7 song.cm7 -o song.mp3` checks the song with
+Cm7's front end and runs it with Cm7's interpreter, no C compiler needed.
+The language is specified in `docs/LANGUAGE.md`; the compiler lives in
+`src/cm7/` (lex.c → parse.c → check.c → run.c, native.c calls the engine)
+and the standard library is `lib/prelude.cm7`, written in Cm7.
+
+The sections below describe the engine (the C runtime the library calls).
+
 ## Runtime music types (`include/music.h`, `src/music.c`)
 
 | Type | Size | Notes |

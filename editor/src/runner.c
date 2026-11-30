@@ -1,17 +1,40 @@
 /*
- * runner.c — background builds, function renders and playback.
+ * runner.c — compiling the song, rendering its functions, playback.
+ *
+ * Cm7 runs in-process: the language's own compiler and interpreter, in a
+ * worker thread (no C compiler, no build step). Cm7 code can't crash the
+ * editor: its errors stop the run with a message.
  */
 #include "runner.h"
 
 #include <gio/gio.h>
 #include <glib/gstdio.h>
+#include <unistd.h>
 
-#include "source.h"
+#include "cm7.h"
+#include "cm7lang.h"
+
+/* The compiler and the song play() collects into are shared by the whole
+ * process, so compiles and renders (from any tab) take turns. */
+static GMutex cm7_lock;
+
+/* a compiled program, shared by the runner and the renders using it */
+typedef struct { cm7_program *p; } Prog;
+
+static Prog *prog_ref(Prog *p) { return p ? g_atomic_rc_box_acquire(p) : NULL; }
+static void prog_clear(gpointer data)
+{
+    Prog *p = data;
+    g_mutex_lock(&cm7_lock);
+    cm7_free(p->p);
+    g_mutex_unlock(&cm7_lock);
+}
+static void prog_unref(Prog *p) { if (p) g_atomic_rc_box_release_full(p, prog_clear); }
 
 struct Runner {
     char         *dir;
-    char         *exe;
-    char         *built_hash;    /* hash of the text the exe was built from */
+    Prog         *prog;          /* the last successful build */
+    char         *built_hash;    /* hash of the text it was built from */
     char         *built_log;
     GCancellable *cancel;        /* cancelled when the editor goes away */
 
@@ -44,7 +67,6 @@ Runner *runner_new(void)
     Runner *r = g_atomic_rc_box_new0(Runner);
     r->dir = g_dir_make_tmp("c-omposer-XXXXXX", NULL);
     if (!r->dir) r->dir = g_strdup(g_get_tmp_dir());
-    r->exe = g_build_filename(r->dir, "song", NULL);
     r->cancel = g_cancellable_new();
     r->pending_waiters = g_array_new(FALSE, FALSE, sizeof(Waiter));
     return r;
@@ -65,7 +87,8 @@ static void runner_clear(gpointer data)
         g_dir_close(d);
         g_rmdir(r->dir);
     }
-    g_free(r->dir); g_free(r->exe); g_free(r->cwd);
+    prog_unref(r->prog);
+    g_free(r->dir); g_free(r->cwd);
     g_free(r->built_hash); g_free(r->built_log);
     g_free(r->pending_text); g_free(r->pending_label);
     drop_waiters(r->pending_waiters);
@@ -101,13 +124,14 @@ void runner_set_cwd(Runner *r, const char *dir)
 }
 
 /* ------------------------------------------------------------------ */
-/*  Build (in a worker thread)                                         */
+/*  Compile (in a worker thread)                                       */
 /* ------------------------------------------------------------------ */
 
 typedef struct {
     Runner   *r;
     char     *text, *label, *hash, *log;
     gboolean  ok;
+    Prog     *prog;
     GArray   *waiters;     /* Waiter */
 } BuildJob;
 
@@ -115,10 +139,17 @@ static void build_thread(GTask *task, gpointer src, gpointer task_data, GCancell
 {
     (void)src; (void)c;
     BuildJob *j = task_data;
-    char *tmp = g_strconcat(j->r->exe, ".new", NULL);
-    j->ok = src_build(j->text, j->label, tmp, &j->log) == 0;
-    if (j->ok && g_rename(tmp, j->r->exe) != 0) j->ok = FALSE;   /* atomic swap */
-    g_free(tmp);
+    g_mutex_lock(&cm7_lock);
+    cm7_program *p = cm7_compile(j->text, j->label);
+    j->ok = cm7_ok(p);
+    j->log = g_strdup(cm7_errors(p));
+    if (j->ok) {
+        j->prog = g_atomic_rc_box_new0(Prog);
+        j->prog->p = p;
+    } else {
+        cm7_free(p);
+    }
+    g_mutex_unlock(&cm7_lock);
     g_task_return_boolean(task, j->ok);
 }
 
@@ -131,6 +162,9 @@ static void build_finished(GObject *src, GAsyncResult *res, gpointer user)
     Runner *r = j->r;
     r->building = FALSE;
     if (j->ok) {
+        prog_unref(r->prog);
+        r->prog = j->prog;
+        j->prog = NULL;
         g_free(r->built_hash); r->built_hash = g_strdup(j->hash);
         g_free(r->built_log);  r->built_log = g_strdup(j->log ? j->log : "");
     }
@@ -157,8 +191,9 @@ static void build_finished(GObject *src, GAsyncResult *res, gpointer user)
 static void build_job_free(gpointer p)
 {
     BuildJob *j = p;
+    prog_unref(j->prog);
     runner_unref(j->r);
-    g_free(j->text); g_free(j->label); g_free(j->hash); free(j->log);
+    g_free(j->text); g_free(j->label); g_free(j->hash); g_free(j->log);
     g_array_unref(j->waiters);
     g_free(j);
 }
@@ -182,8 +217,7 @@ static void start_build(Runner *r, const char *text, const char *label, GArray *
     char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA1, key, -1);
     g_free(key);
 
-    if (!r->building && r->built_hash && !strcmp(hash, r->built_hash)
-        && g_file_test(r->exe, G_FILE_TEST_IS_EXECUTABLE)) {
+    if (!r->building && r->built_hash && !strcmp(hash, r->built_hash) && r->prog) {
         for (guint i = 0; i < waiters->len; i++) {
             Waiter *w = &g_array_index(waiters, Waiter, i);
             Cached *c = g_new0(Cached, 1);
@@ -193,7 +227,7 @@ static void start_build(Runner *r, const char *text, const char *label, GArray *
         g_free(hash);
         return;
     }
-    if (r->building) {                      /* build only the newest text next */
+    if (r->building) {                      /* compile only the newest text next */
         g_free(r->pending_text); g_free(r->pending_label);
         r->pending_text = g_strdup(text);
         r->pending_label = g_strdup(label);
@@ -225,56 +259,111 @@ void runner_build(Runner *r, const char *text, const char *label,
 }
 
 /* ------------------------------------------------------------------ */
-/*  Render one function (separate process)                             */
+/*  Render one function (interpreter, worker thread)                   */
 /* ------------------------------------------------------------------ */
 
 typedef struct {
-    Runner *r;
-    char   *path;
+    Runner  *r;
+    Prog    *prog;
+    char    *function, *path, *info, *cwd;
+    GString *out;            /* printf output and errors, for the Output panel */
+    gboolean ok;
     RunnerRenderDone done;
     gpointer data;
     GDestroyNotify free_data;
 } RenderJob;
 
+static void on_print(void *ctx, const char *text) { g_string_append((GString *)ctx, text); }
+
+static void on_show(void *ctx, int line, const char *name, const char *text)
+{
+    (void)ctx;
+    cm7_show_text(line, name, text);
+}
+
+static void render_thread(GTask *task, gpointer src, gpointer task_data, GCancellable *c)
+{
+    (void)src; (void)c;
+    RenderJob *j = task_data;
+    cm7_program *p = j->prog->p;
+    g_mutex_lock(&cm7_lock);
+    /* songs run in the project folder, so load_sample("samples/x.wav") works */
+    char *old_cwd = g_get_current_dir();
+    if (j->cwd && chdir(j->cwd) != 0) { /* stay put */ }
+    cm7_on_print(p, on_print, j->out);
+    cm7_on_show(p, on_show, NULL);
+    sound s = { 0 };
+    gint64 t0 = g_get_monotonic_time();
+    bool ok = cm7_render(p, j->function, &s);
+    cm7_write_info(j->info, &s);               /* //show values even when it failed */
+    if (!ok) {
+        g_string_append_printf(j->out, "%s\n", cm7_last_error(p));
+    } else if (!s.frames) {
+        g_string_append_printf(j->out, "%s() made no sound\n", j->function);
+        ok = false;
+    } else {
+        s = fx_limit(s, -1.0f);
+        if (sound_save(&s, j->path) != 0) {
+            g_string_append_printf(j->out, "could not write %s\n", j->path);
+            ok = false;
+        } else {
+            g_string_append_printf(j->out, "%s(): %.2f s rendered in %.2f s\n", j->function,
+                                   (double)s.frames / audio.rate, (g_get_monotonic_time() - t0) / 1e6);
+        }
+    }
+    sound_free(&s);
+    cm7_on_print(p, NULL, NULL);
+    cm7_on_show(p, NULL, NULL);
+    if (old_cwd && chdir(old_cwd) != 0) { /* nothing to do */ }
+    g_free(old_cwd);
+    g_mutex_unlock(&cm7_lock);
+    j->ok = ok;
+    g_task_return_boolean(task, ok);
+}
+
 static void render_finished(GObject *src, GAsyncResult *res, gpointer user)
 {
-    RenderJob *j = user;
-    char *out = NULL;
-    GError *err = NULL;
-    gboolean ok = g_subprocess_communicate_utf8_finish(G_SUBPROCESS(src), res, &out, NULL, &err);
-    if (ok) ok = g_subprocess_get_if_exited(G_SUBPROCESS(src)) && g_subprocess_get_exit_status(G_SUBPROCESS(src)) == 0;
+    (void)src; (void)user;
+    RenderJob *j = g_task_get_task_data(G_TASK(res));
     if (!g_cancellable_is_cancelled(j->r->cancel)) {
-        if (err && !out) out = g_strdup(err->message);
-        j->done(ok, out ? out : "", j->path, j->data);
-    } else if (j->free_data) {
-        j->free_data(j->data);
+        j->done(j->ok, j->out->str, j->path, j->data);
+        j->data = NULL;
     }
-    g_clear_error(&err);
-    g_free(out);
+}
+
+static void render_job_free(gpointer p)
+{
+    RenderJob *j = p;
+    if (j->data && j->free_data) j->free_data(j->data);
+    prog_unref(j->prog);
     runner_unref(j->r);
-    g_free(j->path);
+    g_free(j->function); g_free(j->path); g_free(j->info); g_free(j->cwd);
+    g_string_free(j->out, TRUE);
     g_free(j);
 }
 
 void runner_render(Runner *r, const char *function, const char *path,
                    RunnerRenderDone done, gpointer data, GDestroyNotify free_data)
 {
-    GError *err = NULL;
-    GSubprocessLauncher *l = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
-    if (r->cwd) g_subprocess_launcher_set_cwd(l, r->cwd);
-    char *info = runner_info_prefix(r, path);
-    GSubprocess *p = g_subprocess_launcher_spawn(l, &err, r->exe, "call", function, path, "--info", info, NULL);
-    g_free(info);
-    g_object_unref(l);
-    if (!p) {
-        done(FALSE, err->message, path, data);
-        g_error_free(err);
+    if (!r->prog) {
+        done(FALSE, "nothing compiled yet\n", path, data);
         return;
     }
     RenderJob *j = g_new0(RenderJob, 1);
-    *j = (RenderJob){ runner_ref(r), g_strdup(path), done, data, free_data };
-    g_subprocess_communicate_utf8_async(p, NULL, r->cancel, render_finished, j);
-    g_object_unref(p);
+    j->r = runner_ref(r);
+    j->prog = prog_ref(r->prog);
+    j->function = g_strdup(function);
+    j->path = g_strdup(path);
+    j->info = runner_info_prefix(r, path);
+    j->cwd = g_strdup(r->cwd);
+    j->out = g_string_new(NULL);
+    j->done = done;
+    j->data = data;
+    j->free_data = free_data;
+    GTask *task = g_task_new(NULL, NULL, render_finished, NULL);
+    g_task_set_task_data(task, j, render_job_free);
+    g_task_run_in_thread(task, render_thread);
+    g_object_unref(task);
 }
 
 /* ------------------------------------------------------------------ */

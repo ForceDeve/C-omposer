@@ -88,6 +88,7 @@ void sound_marks_take(sound *dst, sound *src, int64_t offset);
 
 sound sound_new(uint32_t frames);              /* silent, length = frames */
 sound sound_silence(uint32_t ticks);
+sound sound_copy(const sound *s);             /* a new sound with the same audio */
 void  sound_free(sound *s);
 bool  sound_resize(sound *s, uint32_t frames); /* grows with silence      */
 float sound_peak(const sound *s);              /* linear, max of |l|,|r|  */

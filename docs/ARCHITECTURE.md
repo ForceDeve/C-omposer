@@ -15,6 +15,7 @@ editor/    C-omposer: the GTK editor (links cm7_runtime for scanning/building)
 | Music types (`note`, `scale`, `chord`, EDO tunings) | Done, tested (`test_music`). |
 | Sound engine (synth, drums, sampler/chopper, effects, export) | Done, tested (`test_audio`). |
 | Your own synths (voice functions, `synth(organ, notes)`) | Done, tested (`test_audio`, `test_source`); template "Make a synth". |
+| Cm7 compiler + interpreter (own front end, no gcc) | `lang/src/cm7/` + `lang/lib/prelude.cm7`; tested (`test_cm7`); templates render bit-identical to the old gcc route. Spec: `docs/LANGUAGE.md`. |
 | Guitar tech demo | `lang/demo/guitars.cm7`: modelled acoustic + electric guitars in Cm7 (`cm7 lang/demo/guitars.cm7 -o guitars.mp3`). |
 | Prelude (`play`, `beep`, `synth`, `pattern`, …) | Done: `lang/include/cm7.h` + `lang/src/prelude.c`. |
 | "Compiler" | **Not a real compiler yet.** Cm7 source is translated to C line-for-line (note literals and units only) and built with gcc against `cm7_runtime`. Anything that is valid C (plus those extras) works; anything else is a gcc error. |

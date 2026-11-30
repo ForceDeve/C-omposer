@@ -932,7 +932,7 @@ static void play_built(gboolean ok, const char *log, gpointer data)
     output_append(d->w, log);
     if (!ok) {
         composer_editor_set_busy(d->editor, NULL);
-        set_status(d->w, "Build failed — see Output");
+        set_status(d->w, "The song has errors — see Output");
         job_free(j);
         return;
     }
@@ -948,7 +948,7 @@ static void play_function(Doc *d, const char *name)
     stop_all(d->w);
     composer_editor_set_busy(d->editor, name);
     output_heading(d->w, "Running %s()", name);
-    set_status(d->w, "Building…");
+    set_status(d->w, "Starting…");
     char *text = composer_editor_get_text(d->editor);
     char *label = doc_name(d);
     runner_build(d->runner, text, label, play_built, job_new(d, name, NULL), job_free);
@@ -1190,11 +1190,11 @@ static void live_built(gboolean ok, const char *log, gpointer data)
         if (ok) {
             render_next_viz(d, j->gen);
         } else {
-            output_heading(d->w, "Build failed (%s)", "live");
+            output_heading(d->w, "Errors (%s)", "live");
             output_append(d->w, log);
             for (guint i = 0; i < d->viz_queue->len; i++)
                 composer_editor_set_viz_state(d->editor, g_ptr_array_index(d->viz_queue, i),
-                                              "build failed — see Output");
+                                              "errors — see Output");
             g_ptr_array_set_size(d->viz_queue, 0);
         }
     }
@@ -1220,7 +1220,7 @@ static gboolean live_update(gpointer data)
             continue;
         }
         g_ptr_array_add(d->viz_queue, g_strdup(fn[i].name));
-        if (panel) composer_editor_set_viz_state(d->editor, fn[i].name, "building…");
+        if (panel) composer_editor_set_viz_state(d->editor, fn[i].name, "starting…");
     }
     if (need_main) {
         const src_function *m = find_function(d, "main");

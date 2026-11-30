@@ -7,6 +7,9 @@
 
 static song the_song;
 
+int cm7_loop_count;                 /* loop_count(n): passes of loop() when compiled */
+void loop_count(int n) { if (n > 0) cm7_loop_count = n; }
+
 void tempo(double bpm)
 {
     if (bpm > 1 && bpm < 2000) audio.bpm = bpm;
@@ -288,6 +291,11 @@ static void write_info(const char *prefix, const sound *s)
     free(shows);
     shows = NULL; n_shows = cap_shows = 0;
 }
+
+/* For hosts running Cm7 in-process (the editor): //show values from the
+ * interpreter, and the side files for //midi and //show. */
+void cm7_show_text(int line, const char *name, const char *text) { show_add(line, name, "%s", text); }
+void cm7_write_info(const char *prefix, const sound *s) { write_info(prefix, s); }
 
 /* ---- the runner -------------------------------------------------- */
 
