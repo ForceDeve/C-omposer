@@ -1095,6 +1095,13 @@ static int gen_i(J *j, Code *c)
     cop = op_of(e, ev_lt_i, ev_gt_i, ev_le_i, ev_ge_i, ev_eq_i, ev_ne_i);
     if (!cop) cop = op_of(e, ev_lt_ik, ev_gt_ik, ev_le_ik, ev_ge_ik, ev_eq_ik, ev_ne_ik);
     if (cop) return cmp_int(j, c, cop);
+    if (e == ev_cmp && c->a && c->b) {
+        /* the general comparison: floats (NaN: only != is true) and signed ints here */
+        TypeKind k = (TypeKind)c->off2;
+        if (k == T_FLOAT && is_floaty(c->a) && is_floaty(c->b)) return cmp_float(j, c, c->op);
+        if (k != T_FLOAT && k != T_U64 && k != T_STRING && k != T_FUNC && k != T_VOICE && k != T_HANDLE
+            && !is_floaty(c->a) && !is_floaty(c->b)) return cmp_int(j, c, c->op);
+    }
     if (e == ev_and || e == ev_or) {
         int r = gen_i(j, c->a);
         int done = new_label(j);
@@ -1450,6 +1457,55 @@ static void gen_stmt(J *j, Code *c)
         jmp(j, j->epilogue);
         return;
     }
+    if (e == ex_keep_enter) {
+        /* the note's keep memory: base pointer and first-sample flag in two frame slots */
+        op_rr(j, 0x89, RDI, CX);
+        mov_ri(j, RSI, (uint64_t)((c->off + 3) / 4 + 1));
+        lea(j, RDX, FP, LOFF(c->off2));
+        call_abs(j, (void *)jit_keep_enter);
+        return;
+    }
+    if (e == ex_keep_decl) {
+        Type *t = type_unconst(c->t);
+        bool fl = type_is_float(t), in = !fl && type_is_int(t) && !t->has_refs, ag = plain_agg(t);
+        if (!c->a || fl || in || ag) {
+            set_line(j, c->line);
+            int ok = new_label(j), skip = new_label(j);
+            load_rm(j, RAX, FP, LOFF(c->off2));
+            test_rr(j, RAX);
+            jcc(j, CC_NE, ok);
+            fail_stub(j, c->line, 3, ok);
+            bind(j, ok);
+            if (c->a) {
+                load_rm(j, RAX, FP, LOFF(c->off2) + 8);        /* the note's first sample? */
+                test_rr(j, RAX);
+                jcc(j, CC_E, skip);
+                if (fl) {
+                    int x = gen_f(j, c->a);
+                    int b = alloc_g(j);
+                    load_rm(j, b, FP, LOFF(c->off2));
+                    if (t->k == T_F32) { sse_rr(j, 0xF2, 0x5A, 0, x, 0); sse_rm(j, 0xF3, 0x11, 0, b, (int32_t)c->off, 0); }
+                    else sse_rm(j, 0xF2, 0x11, x, b, (int32_t)c->off, 0);
+                    free_g(j, b);
+                    free_x(j, x);
+                } else if (in) {
+                    int r = gen_i(j, c->a);
+                    int b = alloc_g(j);
+                    load_rm(j, b, FP, LOFF(c->off2));
+                    store_int(j, t, b, (int32_t)c->off, r);
+                    free_g(j, b);
+                    free_g(j, r);
+                } else {
+                    int v = gen_agg(j, c->a);
+                    load_rm(j, RDI, FP, LOFF(c->off2));
+                    copy_mem(j, RDI, (int32_t)c->off, v, 0, t->size);
+                    free_g(j, v);
+                }
+                bind(j, skip);
+            }
+            return;
+        }
+    }
     if (e == ex_return && !c->a) {
         set_line(j, c->line);
         mov_ri(j, RAX, EX_RETURN);
@@ -1580,6 +1636,18 @@ int64_t jit_f2i(double f)
 }
 
 Val jit_discard(Code *c, Ctx *x) { discard(x, c); Val v; v.i = 0; return v; }
+
+/* ex_keep_enter: slot[0] = the note's keep memory (NULL outside a voice),
+ * slot[1] = 1 on the note's first sample */
+void jit_keep_enter(Ctx *x, int64_t words, unsigned char **slot)
+{
+    int64_t *fresh = (int64_t *)(slot + 1);
+    if (!x->voice) { *slot = NULL; *fresh = 0; return; }
+    float *mem = voice_memory_for(x, (int)words);
+    *slot = (unsigned char *)(mem + 1);
+    *fresh = mem[0] == 0;
+    mem[0] = 1;
+}
 
 /* the same, for a function that gives back a struct at retp */
 void jit_enter_ret(Ctx *x, Func *f, unsigned char *nf, unsigned char *retp)

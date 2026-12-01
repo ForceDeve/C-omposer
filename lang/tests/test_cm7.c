@@ -58,6 +58,17 @@ static void test_basics(void)
     num("float add3(float a, float b, float c) { return a * 100 + b * 10 + c; } float one() { float t = 1; return t; }\n"
         "float two() { float u = 2, w = 0; return u + w; } float f() { return add3(one(), two(), one() + two()); }",
         "f", 123, "calls as arguments of a call");
+    /* shapes the JIT compiles its own way (struct values, inlining, maths memo) */
+    num("struct p2 { float a, b; }; p2 mk(float a, float b) { p2 s = { a, b }; return s; }\n"
+        "p2 add(p2 x, p2 y) { p2 s = { x.a + y.a, x.b + y.b }; return s; }\n"
+        "float f() { p2 r = add(mk(1, 2), mk(10, 20)); r = add(r, r); return r.a * 100 + r.b; }",
+        "f", 2244, "structs given back and passed on");
+    num("int g(int n) { for (int i = 0; i < 10; i++) if (i * i >= n) return i; return -1; }\n"
+        "int f() { return g(50) * 100 - g(1000); }", "f", 801, "return from inside a loop of a called function");
+    num("float sq(float x) { return x * x; } float h(float a, float b) { float t = sq(a) + sq(b); return t; }\n"
+        "float f() { return h(sq(2), h(1, 2)); }", "f", 41, "calls inside the arguments of calls");
+    num("float f() { float s = 0; for (int i = 0; i < 4; i++) s += pow(2, 3) + pow(2, i) + cos(i * 0); return s; }",
+        "f", 51, "the same maths again, and changing");
     num("#define N 4\nint f() { int a[N] = { 1, 2, 3 }; return a[0] + a[2] + a[3] + len(a); }", "f", 8, "#define, arrays, zero fill, len");
     num("int f() { int m[2][3] = { { 1, 2, 3 }, { 4, 5, 6 } }; return m[1][2] * 10 + m[0][1]; }", "f", 62, "2-D arrays");
     num("struct pt { int x, y; }; int f() { pt a = { .y = 2, .x = 1 }; pt b = a; b.x = 9; return a.x * 10 + b.x; }", "f", 19, "structs are values");
