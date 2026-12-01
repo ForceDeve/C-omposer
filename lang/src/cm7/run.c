@@ -136,9 +136,14 @@ void ctx_init(Ctx *x, Program *p)
     x->stack = malloc(x->size);
     if (!x->stack) abort();
     x->fp = x->stack;
+    x->serial = p ? p->serial : 0;
+    if (p && p->nmemo > 0) {
+        x->memo = calloc((size_t)p->nmemo, 4 * sizeof *x->memo);
+        if (x->memo) x->nmemo = p->nmemo;
+    }
 }
 
-void ctx_free(Ctx *x) { free(x->stack); x->stack = NULL; }
+void ctx_free(Ctx *x) { free(x->stack); x->stack = NULL; free(x->memo); x->memo = NULL; x->nmemo = 0; }
 
 /* one context per thread per program (voices are called on render threads) */
 static __thread Ctx *tls_ctx;
@@ -146,7 +151,7 @@ static __thread Program *tls_prog;
 
 Ctx *ctx_current(Program *p)
 {
-    if (tls_ctx && tls_prog == p) return tls_ctx;
+    if (tls_ctx && tls_prog == p && tls_ctx->serial == p->serial) return tls_ctx;
     if (tls_ctx) { ctx_free(tls_ctx); free(tls_ctx); }
     tls_ctx = malloc(sizeof *tls_ctx);
     if (!tls_ctx) abort();

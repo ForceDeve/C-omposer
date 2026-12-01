@@ -2275,6 +2275,12 @@ static void compile_func(C *c, Func *f)
         f->pkind[i] = (pt->k == T_INT || pt->k == T_U64 || ptrlike) ? 0 : pt->k == T_FLOAT ? 1 : plain_agg ? 3 : 2;
     }
     f->simple = simple;
+    {   /* the same, giving back a plain struct */
+        Type *rt = type_unconst(f->sig->ret);
+        bool ok = f->n_ref == 0 && !nprologue && (rt->k == T_STRUCT || rt->k == T_DURATION) && !rt->has_refs && !rt->has_fns;
+        for (int i = 0; i < f->sig->n; i++) if (f->pkind[i] == 2) ok = false;
+        f->agg_simple = ok;
+    }
     free(c->boxed);
     free(c->keeps);
     Diags *d = c->d;
@@ -2487,6 +2493,8 @@ static void add_unit(Program *p, Unit **units, int *n, const char *text, const c
 Program *program_build(const char *text, const char *file)
 {
     Program *p = calloc(1, sizeof *p);
+    static _Atomic uint64_t next_serial = 1;
+    if (p) p->serial = next_serial++;
     if (!p) abort();
     building = p;
     p->file = strdup(file ? file : "song.cm7");

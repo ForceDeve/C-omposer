@@ -349,6 +349,7 @@ struct Func {
     Func    *next_overload;
     bool     is_voice;      /* float/stereo f(voice) */
     bool     simple;        /* numbers in and out, no references: fast calls */
+    bool     agg_simple;    /* like simple, but gives back a plain struct (via x->retp) */
     Program *prog;          /* the program it belongs to */
     uint8_t *pkind;         /* per parameter: 0 int64, 1 double, 2 other */
     void    *jit_code;      /* machine code for the body (jit.c), or NULL */
@@ -370,6 +371,9 @@ struct Ctx {
     bool     failed;
     void    *voice;         /* inside a voice callback: the voice_state */
     int      depth;         /* calls inside each other */
+    uint64_t *memo;         /* the JIT's per-call-site memo of pure maths, 4 words a site */
+    int      nmemo;         /* sites it has room for */
+    uint64_t serial;        /* the program it was made for */
 };
 
 typedef struct Global { const char *name; Type *t; int off; Pos pos; bool is_const; } Global;
@@ -382,6 +386,8 @@ struct Program {
     int      nginit, capginit;
     Func   **funcs;          /* all functions (user + library) */
     int      nfuncs, capfuncs;
+    int      nmemo;         /* JIT memo sites (see Ctx.memo) */
+    uint64_t serial;        /* unique per build: a Ctx can tell a new program at an old address */
     void    *scope;          /* top-level names (check.c) */
     void    *arena;          /* compile-time allocations */
     Tokens  *toks;           /* kept for show/viz markers */
@@ -418,6 +424,11 @@ Val   call_func(Ctx *x, Func *f, Val *args, unsigned char *ret_mem);
 /* Call with no args / one arg and get a Val (refs owned). */
 bool  run_globals(Program *p, Ctx *x);
 
+/* native.c: how a fast native's arguments and result travel (registers) */
+enum { FA_INT, FA_F64, FA_F32, FA_PAIR, FA_STR, FA_FUNC, FA_PTR };
+enum { SH_NONE, SH_F0, SH_F1, SH_F2, SH_F3, SH_F4, SH_FFFI, SH_D1, SH_D2, SH_F_PF, SH_V_PF, SH_P_F };
+enum { FR_VOID, FR_INT, FR_U8, FR_I32, FR_U32, FR_F64, FR_F32, FR_PAIR, FR_PTR };
+
 /* native.c */
 struct Native {
     void  *fn;               /* C address */
@@ -432,6 +443,7 @@ struct Native {
     uint8_t rclass;          /* FR_* */
     uint8_t shape;           /* an exact common signature (SH_*), 0 = none */
     bool   may_callback;     /* takes functions: Cm7 may run inside it */
+    bool   pure;             /* libm maths: same bits in, same bits out (the JIT memoises it) */
 };
 bool  native_bind(Program *p, Func *f, const char *cname, Diags *d);
 void  native_call(Ctx *x, Func *f, Code **args, int n, Val *out, unsigned char *ret_mem);

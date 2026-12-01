@@ -97,9 +97,7 @@ static ffi_type *ffi_of(Type *t)
 #define HAVE_FAST 1
 #endif
 
-enum { FA_INT, FA_F64, FA_F32, FA_PAIR, FA_STR, FA_FUNC, FA_PTR };
-enum { SH_NONE, SH_F0, SH_F1, SH_F2, SH_F3, SH_F4, SH_FFFI, SH_D1, SH_D2, SH_F_PF, SH_V_PF, SH_P_F };
-enum { FR_VOID, FR_INT, FR_U8, FR_I32, FR_U32, FR_F64, FR_F32, FR_PAIR, FR_PTR };
+/* (FA_*, SH_*, FR_*: cm7i.h, the JIT reads them too) */
 
 static bool is_float_pair(Type *t)
 {
@@ -300,6 +298,11 @@ bool native_bind(Program *p, Func *f, const char *cname, Diags *d)
         return false;
     }
     f->native->fn = fn;
+    {   /* pure maths: no state, results depend only on the argument bits */
+        static const char *const pure[] = { "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh",
+            "tanh", "exp", "exp2", "log", "log2", "log10", "pow", "cbrt", "hypot", NULL };
+        for (int i = 0; pure[i]; i++) if (!strcmp(cname, pure[i])) f->native->pure = true;
+    }
     FuncSig *s = f->sig;
     for (int i = 0; i < s->n; i++) {
         Type *t = type_unconst(s->params[i]);

@@ -33,6 +33,11 @@ struct voice_line { float *buf; uint32_t size, pos; };   /* on the heap: handles
 struct voice_slot {
     int   kind;
     void *heap;                  /* comb buffer, patch voice: freed with the slot */
+    /* a coefficient (tan, exp ...) of two inputs, kept while their bits stay
+     * the same: the usual case (a filter at a fixed frequency) costs a compare */
+    uint32_t ck_a, ck_b;
+    float    ck;
+    bool     ck_ok;
     union {
         struct { double phase; } osc;
         osc_voice    uni;
@@ -97,6 +102,19 @@ static struct voice_slot *take(int kind, bool *fresh)
 }
 
 static rng *voice_rng(void) { return (rng *)&cur->rng_; }
+
+/* the slot's kept coefficient for inputs (a, b), if it has one */
+static inline bool coef_hit(struct voice_slot *s, float a, float b, float *out)
+{
+    uint32_t ua, ub;
+    memcpy(&ua, &a, sizeof ua);
+    memcpy(&ub, &b, sizeof ub);
+    if (s->ck_ok && s->ck_a == ua && s->ck_b == ub) { *out = s->ck; return true; }
+    s->ck_a = ua;
+    s->ck_b = ub;
+    return false;
+}
+static inline float coef_keep(struct voice_slot *s, float v) { s->ck = v; s->ck_ok = true; return v; }
 
 /* ------------------------------------------------------------------ */
 /*  Oscillators                                                        */
@@ -183,7 +201,8 @@ float slew(float x, float seconds)
     struct voice_slot *s = take(SLOT_SLEW, &fresh);
     if (!s) return x;
     if (fresh) s->u.slew.y = x;
-    float c = seconds > 0 ? env_coef(seconds, cur->rate) : 0.0f;
+    float c;
+    if (!coef_hit(s, seconds, cur->rate, &c)) c = coef_keep(s, seconds > 0 ? env_coef(seconds, cur->rate) : 0.0f);
     s->u.slew.y = x + (s->u.slew.y - x) * c;
     return s->u.slew.y;
 }
@@ -203,7 +222,9 @@ float voice_svf_f(float x, float hz, float res, int kind)
     bool fresh;
     struct voice_slot *s = take(SLOT_SVF, &fresh);
     if (!s) return 0;
-    float y = svf_tick(&s->u.svf, x, filter_g(hz), 2.0f - 1.98f * clampf(res, 0, 1), kind);
+    float g;
+    if (!coef_hit(s, hz, cur->rate, &g)) g = coef_keep(s, filter_g(hz));
+    float y = svf_tick(&s->u.svf, x, g, 2.0f - 1.98f * clampf(res, 0, 1), kind);
     return isfinite(y) ? y : (s->u.svf = (svf_state){ 0 }, 0.0f);
 }
 
@@ -358,7 +379,8 @@ float onepole(float x, float hz)
     bool fresh;
     struct voice_slot *s = take(SLOT_ONEPOLE, &fresh);
     if (!s) return 0;
-    float p = expf(-2.0f * (float)M_PI * clampf(hz, 1.0f, cur->rate * 0.49f) / cur->rate);
+    float p;
+    if (!coef_hit(s, hz, cur->rate, &p)) p = coef_keep(s, expf(-2.0f * (float)M_PI * clampf(hz, 1.0f, cur->rate * 0.49f) / cur->rate));
     s->u.op.y = x + p * (s->u.op.y - x);
     return s->u.op.y;
 }

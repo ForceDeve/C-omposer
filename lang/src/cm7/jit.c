@@ -70,7 +70,19 @@ typedef struct {
     int calldepth;
     bool ok;
     Func *f;
+    /* inlining: a callee's body is generated in place, its frame a region
+     * of ours starting at `bias` (every Code offset is relative to it) */
+    int bias;
+    int inline_top;               /* first free byte for inlined frames */
+    int frame_need;               /* the frame size this function needs */
+    int inline_depth;
+    Func *inline_stack[4];
+    bool inline_bad;              /* something in the inlined body needs x->fp to be its frame */
 } J;
+
+/* a Code offset in the current (maybe inlined) function's frame */
+#define LOFF(o) ((int32_t)(o) + j->bias)
+#define fp_off(c) LOFF((c)->off)
 
 /* ---- bytes --------------------------------------------------------- */
 
@@ -311,11 +323,45 @@ static void wrap(J *j, int r, TypeKind k)
 
 static int gen_f(J *j, Code *c);
 static int gen_i(J *j, Code *c);
+static int gen_agg(J *j, Code *c);
 static void fail_stub(J *j, int line, int code, int skip_label);
 
 static void lea(J *j, int r, int base, int32_t disp) { rex(j, 1, r, 0, base, false); put(j, 0x8D); mem(j, r, base, disp); }
 static void add_imm(J *j, int r, int32_t v) { rex(j, 1, 0, 0, r, false); put(j, 0x81); modrr(j, 0, r); put32(j, (uint32_t)v); }
 static void test_rr(J *j, int r) { rex(j, 1, r, 0, r, false); put(j, 0x85); modrr(j, r, r); }
+
+/* copy `size` bytes from [src+soff] to [dst+doff] through rax */
+static void copy_mem(J *j, int dst, int32_t doff, int src, int32_t soff, int size)
+{
+    int b = 0;
+    for (; b + 8 <= size; b += 8) { load_rm(j, RAX, src, soff + b); store_mr(j, dst, doff + b, RAX); }
+    if (b + 4 <= size) {
+        rex(j, 0, RAX, 0, src, false); put(j, 0x8B); mem(j, RAX, src, soff + b);    /* mov eax, [src] */
+        rex(j, 0, RAX, 0, dst, false); put(j, 0x89); mem(j, RAX, dst, doff + b);    /* mov [dst], eax */
+        b += 4;
+    }
+    for (; b < size; b++) {
+        rex(j, 0, RAX, 0, src, false); put(j, 0x0F); put(j, 0xB6); mem(j, RAX, src, soff + b);   /* movzx eax, byte */
+        rex(j, 0, RAX, 0, dst, true); put(j, 0x88); mem(j, RAX, dst, doff + b);
+    }
+}
+
+/* zero `size` bytes at [base+off] */
+static void zero_mem(J *j, int base, int32_t off, int size)
+{
+    op_rr(j, 0x31, RAX, RAX);                              /* xor rax, rax */
+    int b = 0;
+    for (; b + 8 <= size; b += 8) store_mr(j, base, off + b, RAX);
+    for (; b < size; b++) { rex(j, 0, RAX, 0, base, true); put(j, 0x88); mem(j, RAX, base, off + b); }
+}
+
+/* a struct of numbers only: copied as bytes, nothing to retain or release */
+static bool plain_agg(Type *t)
+{
+    if (!t) return false;
+    t = type_unconst(t);
+    return (t->k == T_STRUCT || t->k == T_DURATION) && !t->has_refs && !t->has_fns;
+}
 
 /* can the JIT compute this place's address? */
 static bool addr_ok(Code *c)
@@ -347,11 +393,11 @@ static int gen_addr(J *j, Code *c)
 {
     AddrFn a = c->ad;
     int r;
-    if (a == ad_local) { r = alloc_g(j); lea(j, r, FP, (int32_t)c->off); return r; }
+    if (a == ad_local) { r = alloc_g(j); lea(j, r, FP, LOFF(c->off)); return r; }
     if (a == ad_global) { r = alloc_g(j); mov_ri(j, r, (uint64_t)(uintptr_t)c->p); return r; }
     if (a == ad_keep || a == ad_vmember) {
         r = alloc_g(j);
-        load_rm(j, r, FP, a == ad_keep ? (int32_t)c->off2 : (int32_t)c->a->off);
+        load_rm(j, r, FP, a == ad_keep ? LOFF(c->off2) : LOFF(c->a->off));
         int ok = new_label(j);
         test_rr(j, r);
         jcc(j, CC_NE, ok);
@@ -370,7 +416,7 @@ static int gen_addr(J *j, Code *c)
         int base = a == ad_index ? gen_addr(j, c->a) : -1;
         int i = gen_i(j, c->b);
         bounds(j, i, len, c->line);
-        if (a == ad_lindex) { r = alloc_g(j); lea(j, r, FP, (int32_t)c->off2); }
+        if (a == ad_lindex) { r = alloc_g(j); lea(j, r, FP, LOFF(c->off2)); }
         else if (a == ad_gindex) { r = alloc_g(j); mov_ri(j, r, (uint64_t)(uintptr_t)c->p); }
         else r = base;
         rex(j, 1, i, 0, i, false); put(j, 0x69); modrr(j, i, i); put32(j, (uint32_t)c->off);   /* imul i, i, size */
@@ -388,6 +434,7 @@ static bool is_floaty(Code *c) { return c->t && type_is_float(c->t); }
 static int gen_fallback(J *j, Code *c, bool want_float)
 {
     note_fallback(j->f, (void *)c->ev, "expr");
+    j->inline_bad = true;
     spill(j, 0, 0, true);
     mov_ri(j, RDI, (uint64_t)(uintptr_t)c);
     op_rr(j, 0x89, RSI, CX);                               /* mov rsi, r14 */
@@ -403,7 +450,7 @@ static int gen_fallback(J *j, Code *c, bool want_float)
     return r;
 }
 
-static int32_t fp_off(Code *c) { return (int32_t)c->off; }
+
 
 /* float operand forms: a local double, a constant, or a register */
 typedef struct { int kind; int r; int32_t disp; int idx; } FOp;   /* kind 0 reg, 1 local, 2 const */
@@ -495,9 +542,63 @@ static int op_of(EvalFn f, EvalFn lt, EvalFn gt, EvalFn le, EvalFn ge, EvalFn eq
     return f == lt ? '<' : f == gt ? '>' : f == le ? P_LE : f == ge ? P_GE : f == eq ? P_EQ : f == ne ? P_NE : 0;
 }
 
+/* pure maths (sin, pow, atan2 ...): a per-thread, per-call-site memo.
+ * Same argument bits as last time here: last time's result, which is
+ * exactly what the call would give. Entry: a, b, result, valid. */
+static int gen_memo(J *j, Code *c, bool two)
+{
+    int site = j->f->prog->nmemo++;
+    int32_t at = site * 32;
+    int a = gen_f(j, c->list[0]);
+    int b = two ? gen_f(j, c->list[1]) : -1;
+    int nocache = new_label(j), miss = new_label(j), done = new_label(j);
+    /* the Ctx has no room for this site (made before the JIT ran): just call */
+    rex(j, 0, 0, 0, CX, false); put(j, 0x81); mem(j, 7, CX, (int32_t)offsetof(Ctx, nmemo)); put32(j, (uint32_t)site);
+    jcc(j, CC_BE, nocache);                                /* nmemo <= site */
+    load_rm(j, RAX, CX, (int32_t)offsetof(Ctx, memo));
+    sse_rr(j, 0x66, 0x7E, a, RDX, 1);                      /* movq rdx, a */
+    rex(j, 1, RDX, 0, RAX, false); put(j, 0x3B); mem(j, RDX, RAX, at);          /* cmp rdx, [entry] */
+    jcc(j, CC_NE, miss);
+    if (two) {
+        sse_rr(j, 0x66, 0x7E, b, RDX, 1);
+        rex(j, 1, RDX, 0, RAX, false); put(j, 0x3B); mem(j, RDX, RAX, at + 8);
+        jcc(j, CC_NE, miss);
+    }
+    rex(j, 0, 0, 0, RAX, false); put(j, 0x80); mem(j, 7, RAX, at + 24); put(j, 0);   /* cmp byte valid, 0 */
+    jcc(j, CC_E, miss);
+    sse_rm(j, 0xF2, 0x10, 0, RAX, at + 16, 0);             /* movsd xmm0, result */
+    jmp(j, done);
+    bind(j, miss);
+    sse_rm(j, 0xF2, 0x11, a, RAX, at, 0);                  /* remember the arguments */
+    if (two) sse_rm(j, 0xF2, 0x11, b, RAX, at + 8, 0);
+    rex(j, 0, 0, 0, RAX, false); put(j, 0xC6); mem(j, 0, RAX, at + 24); put(j, 0);   /* valid = 0 until the result */
+    bind(j, nocache);
+    unsigned xk = 1u << (a - 8);
+    if (two) xk |= 1u << (b - 8);
+    spill(j, 0, xk, true);
+    sse_rr(j, 0xF2, 0x10, 0, a, 0); free_x(j, a);
+    if (two) { sse_rr(j, 0xF2, 0x10, 1, b, 0); free_x(j, b); }
+    call_abs(j, ((Func *)c->p)->native->fn);
+    spill(j, 0, 0, false);
+    /* store the result if there is a memo for it */
+    rex(j, 0, 0, 0, CX, false); put(j, 0x81); mem(j, 7, CX, (int32_t)offsetof(Ctx, nmemo)); put32(j, (uint32_t)site);
+    jcc(j, CC_BE, done);
+    load_rm(j, RAX, CX, (int32_t)offsetof(Ctx, memo));
+    sse_rm(j, 0xF2, 0x11, 0, RAX, at + 16, 0);
+    rex(j, 0, 0, 0, RAX, false); put(j, 0xC6); mem(j, 0, RAX, at + 24); put(j, 1);   /* valid */
+    bind(j, done);
+    int x = alloc_x(j);
+    sse_rr(j, 0xF2, 0x10, x, 0, 0);                        /* movsd x, xmm0 */
+    return x;
+}
+
 /* a native engine function with a float/handle shape */
 static int gen_shape(J *j, Code *c, int shape_kind)
 {
+    {
+        Native *nt = ((Func *)c->p)->native;
+        if (nt && nt->pure && (c->ev == ev_sh_d1 || c->ev == ev_sh_d2) && j->f->prog) return gen_memo(j, c, c->ev == ev_sh_d2);
+    }
     /* evaluate arguments into temporaries first */
     int n = c->n;
     int regs[4];
@@ -535,16 +636,102 @@ static int gen_shape(J *j, Code *c, int shape_kind)
     return r;
 }
 
+static void gen_stmt(J *j, Code *c);
+
+static bool inline_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *s = getenv("CM7_JIT_INLINE"); on = !(s && s[0] == '0'); }
+    return on;
+}
+
+/* f's body generated right here, its frame a region of ours. Undone (and
+ * -1) if the body needs the interpreter, runs out of temporaries or grows
+ * too big: then it's an ordinary call. The result goes through x->ret, as
+ * for a call. */
+static int try_inline(J *j, Code *c, bool want_float)
+{
+    Func *f = c->p;
+    if (!inline_enabled() || j->inline_depth >= 4 || f == j->f || f->frame > 8192) return -1;
+    for (int k = 0; k < j->inline_depth; k++) if (j->inline_stack[k] == f) return -1;
+    J s = *j;                                              /* to undo */
+    int base = (j->inline_top + 15) & ~15;                 /* [line save 16][f's frame] */
+    int fbias = base + 16;
+    j->inline_top = fbias + ((f->frame + 15) & ~15);
+    if (j->inline_top > j->frame_need) j->frame_need = j->inline_top;
+    /* arguments, in our frame's terms, into f's region */
+    for (int i = 0; i < c->n; i++) {
+        Code *a = c->list[i];
+        int32_t at = fbias + f->poff[i];
+        if (f->pkind[i] == 3) {
+            int r = gen_agg(j, a);
+            copy_mem(j, FP, at, r, 0, type_unconst(f->sig->params[i])->size);
+            free_g(j, r);
+        } else if (f->pkind[i] == 1) {
+            int x = gen_f(j, a);
+            sse_rm(j, 0xF2, 0x11, x, FP, at, 0);
+            free_x(j, x);
+        } else {
+            int r = gen_i(j, a);
+            store_mr(j, FP, at, r);
+            free_g(j, r);
+        }
+    }
+    /* x->line comes back after the call, as in jit_enter */
+    rex(j, 0, RAX, 0, CX, false); put(j, 0x8B); mem(j, RAX, CX, (int32_t)offsetof(Ctx, line));
+    rex(j, 0, RAX, 0, FP, false); put(j, 0x89); mem(j, RAX, FP, base);
+    int saved_bias = j->bias, saved_epi = j->epilogue, saved_loops = j->nloop;
+    bool saved_bad = j->inline_bad;
+    j->inline_bad = false;
+    j->bias = fbias;
+    j->epilogue = new_label(j);                            /* its returns come here */
+    j->inline_stack[j->inline_depth++] = f;
+    ExecFn top = f->body->ex;
+    if (f->jit_code) f->body->ex = f->body_interp;         /* its tree, not its machine code */
+    gen_stmt(j, f->body);
+    f->body->ex = top;
+    bind(j, j->epilogue);
+    j->inline_depth--;
+    j->bias = saved_bias;
+    j->epilogue = saved_epi;
+    bool bad = j->inline_bad || !j->ok || j->nloop != saved_loops || j->n - s.n > 6000;
+    j->inline_bad = saved_bad;
+    rex(j, 0, RAX, 0, FP, false); put(j, 0x8B); mem(j, RAX, FP, base);
+    rex(j, 0, RAX, 0, CX, false); put(j, 0x89); mem(j, RAX, CX, (int32_t)offsetof(Ctx, line));
+    if (bad) {
+        /* undo: code, labels and fixups made since; keep the bigger arrays */
+        int frame_need = j->frame_need, nscratch = j->nscratch;
+        s.b = j->b; s.cap = j->cap; s.labels = j->labels; s.caplabels = j->caplabels;
+        s.fix = j->fix; s.capfix = j->capfix; s.pool = j->pool; s.npool = j->npool; s.cappool = j->cappool;
+        s.pfix = j->pfix; s.cappfix = j->cappfix;
+        *j = s;
+        j->frame_need = frame_need;
+        j->nscratch = nscratch;
+        return -1;
+    }
+    j->inline_top = s.inline_top;
+    if (want_float) {
+        int x = alloc_x(j);
+        sse_rm(j, 0xF2, 0x10, x, CX, (int32_t)offsetof(Ctx, ret), 0);
+        return x;
+    }
+    int r = alloc_g(j);
+    load_rm(j, r, CX, (int32_t)offsetof(Ctx, ret));
+    return r;
+}
+
 /* a call to a Cm7 function that takes numbers: arguments computed here,
  * straight into the callee's frame; -1 if this call doesn't qualify */
 static int gen_call(J *j, Code *c, bool want_float)
 {
     Func *f = c->p;
-    if (!f->simple || !f->body) return -1;
-    for (int i = 0; i < c->n; i++) {
-        if (f->pkind[i] == 2) return -1;
-        if (f->pkind[i] == 3 && !(c->list[i]->ev == ev_lagg || c->list[i]->ev == ev_gagg)) return -1;
-    }
+    /* ev_call_simple: numbers back in x->ret; ev_call of an agg_simple
+     * function: a plain struct written to this call's temp (x->retp) */
+    bool agg = c->ev == ev_call;
+    if (!f || !f->body || c->n != f->sig->n) return -1;
+    if (agg ? !f->agg_simple : !f->simple) return -1;
+    for (int i = 0; i < c->n; i++) if (f->pkind[i] == 2) return -1;
+    if (!agg) { int r = try_inline(j, c, want_float); if (r >= 0) return r; }
     if (j->calldepth >= 16) return -1;
     int slot = j->callslots + 16 * j->calldepth++;
     /* reserve the frame: nf = stack + align16(sp); sp = nf_off + frame */
@@ -570,16 +757,11 @@ static int gen_call(J *j, Code *c, bool want_float)
     for (int i = 0; i < c->n; i++) {
         Code *a = c->list[i];
         if (f->pkind[i] == 3) {
-            /* a plain struct from a variable: copy its bytes, 8 at a time */
-            int size = f->sig->params[i]->size;
-            if (a->ev == ev_lagg) lea(j, RSI, FP, (int32_t)a->off);
-            else mov_ri(j, RSI, (uint64_t)(uintptr_t)a->p);
+            /* a plain struct: copy its bytes into the callee's frame */
+            int r = gen_agg(j, a);
             load_rm(j, RDI, FP, slot);
-            for (int b = 0; b + 8 <= size; b += 8) { load_rm(j, RAX, RSI, b); store_mr(j, RDI, f->poff[i] + b, RAX); }
-            for (int b = size & ~7; b < size; b++) {
-                rex(j, 0, RAX, 0, RSI, false); put(j, 0x0F); put(j, 0xB6); mem(j, RAX, RSI, b);   /* movzx eax, byte */
-                rex(j, 0, RAX, 0, RDI, true); put(j, 0x88); mem(j, RAX, RDI, f->poff[i] + b);
-            }
+            copy_mem(j, RDI, f->poff[i], r, 0, type_unconst(f->sig->params[i])->size);
+            free_g(j, r);
             continue;
         }
         if (f->pkind[i] == 1) {
@@ -598,11 +780,13 @@ static int gen_call(J *j, Code *c, bool want_float)
     op_rr(j, 0x89, RDI, CX);
     mov_ri(j, RSI, (uint64_t)(uintptr_t)f);
     load_rm(j, RDX, FP, slot);
-    call_abs(j, (void *)jit_enter);
+    if (agg) { lea(j, RCX, FP, LOFF(c->off)); call_abs(j, (void *)jit_enter_ret); }
+    else call_abs(j, (void *)jit_enter);
     spill(j, 0, 0, false);
     load_rm(j, RAX, FP, slot + 8);
     store_mr(j, CX, (int32_t)offsetof(Ctx, sp), RAX);     /* sp back */
     j->calldepth--;
+    if (agg) { int r = alloc_g(j); lea(j, r, FP, LOFF(c->off)); return r; }
     if (want_float) {
         int x = alloc_x(j);
         sse_rm(j, 0xF2, 0x10, x, CX, (int32_t)offsetof(Ctx, ret), 0);
@@ -611,6 +795,117 @@ static int gen_call(J *j, Code *c, bool want_float)
     int r = alloc_g(j);
     load_rm(j, r, CX, (int32_t)offsetof(Ctx, ret));
     return r;
+}
+
+/* a call into C through the native's register plan (FA_* / FR_*), the
+ * same plan fast_call() follows. want: 0 int, 1 float, 2 struct, 3 any
+ * (for effect). -1: this call doesn't qualify. Struct results go to the
+ * call's temp, like the interpreter's ret_mem. */
+static int gen_native(J *j, Code *c, int want)
+{
+    Func *f = c->p;
+    Native *nt = f ? f->native : NULL;
+    if (!nt || !nt->fast || nt->intrinsic || nt->may_callback || c->n != f->sig->n || c->n > 8) return -1;
+    int rc = nt->rclass;
+    bool rfloat = rc == FR_F64 || rc == FR_F32;
+    if (want == 0 && (rfloat || rc == FR_PAIR)) return -1;
+    if (want == 1 && !rfloat) return -1;
+    if (want == 2 && rc != FR_PAIR) return -1;
+    int ng = __builtin_popcount(j->gp_used), nx = __builtin_popcount(j->xmm_used);
+    for (int i = 0; i < c->n; i++) {
+        int cl = nt->aclass[i];
+        if (cl == FA_STR || cl == FA_FUNC) return -1;
+        if (cl == FA_PTR && type_unconst(f->sig->params[i])->k == T_PTR) return -1;
+        if (cl == FA_INT || cl == FA_PTR) { if (nt->aslot[i] >= 4) return -1; ng++; }
+        else if (cl == FA_PAIR) ng++;
+        else nx++;
+    }
+    if (ng > 3 || nx > 7) return -1;                       /* leave room for the arguments' own maths */
+
+    int regs[8];
+    unsigned gk = 0, xk = 0;
+    for (int i = 0; i < c->n; i++) {
+        int cl = nt->aclass[i];
+        if (cl == FA_F64 || cl == FA_F32) regs[i] = gen_f(j, c->list[i]);
+        else if (cl == FA_PAIR) regs[i] = gen_agg(j, c->list[i]);
+        else regs[i] = gen_i(j, c->list[i]);
+        if (cl == FA_F64 || cl == FA_F32) xk |= 1u << (regs[i] - 8); else gk |= 1u << (regs[i] - R8);
+    }
+    spill(j, gk, xk, true);
+    static const int iregs[4] = { RDI, RSI, RDX, RCX };
+    for (int i = 0; i < c->n; i++) {
+        int cl = nt->aclass[i], sl = nt->aslot[i];
+        switch (cl) {
+        case FA_F64: sse_rr(j, 0xF2, 0x10, sl, regs[i], 0); free_x(j, regs[i]); break;           /* movsd */
+        case FA_F32: sse_rr(j, 0xF2, 0x5A, sl, regs[i], 0); free_x(j, regs[i]); break;           /* cvtsd2ss */
+        case FA_PAIR: sse_rm(j, 0xF2, 0x10, sl, regs[i], 0, 0); free_g(j, regs[i]); break;       /* movsd xmm, [r]: both floats */
+        default: op_rr(j, 0x89, iregs[sl], regs[i]); free_g(j, regs[i]); break;
+        }
+    }
+    call_abs(j, nt->fn);
+    spill(j, 0, 0, false);
+    int r;
+    switch (rc) {
+    case FR_F64: r = alloc_x(j); sse_rr(j, 0xF2, 0x10, r, 0, 0); break;
+    case FR_F32: r = alloc_x(j); sse_rr(j, 0xF3, 0x5A, r, 0, 0); break;                          /* cvtss2sd */
+    case FR_PAIR:
+        sse_rm(j, 0xF2, 0x11, 0, FP, LOFF(c->off), 0);                                           /* movsd [temp], xmm0 */
+        r = alloc_g(j); lea(j, r, FP, LOFF(c->off)); break;
+    case FR_VOID: r = alloc_g(j); mov_ri(j, r, 0); break;
+    case FR_U8: r = alloc_g(j); rex(j, 0, r, 0, RAX, false); put(j, 0x0F); put(j, 0xB6); modrr(j, r, RAX); break;
+    case FR_I32: r = alloc_g(j); rex(j, 1, r, 0, RAX, false); put(j, 0x63); modrr(j, r, RAX); break;
+    case FR_U32: r = alloc_g(j); rex(j, 0, RAX, 0, r, false); put(j, 0x89); modrr(j, RAX, r); break;
+    default: r = alloc_g(j); op_rr(j, 0x89, r, RAX); break;
+    }
+    return r;
+}
+
+/* struct s = { a, b, ... } of numbers, built at [rbx + off] */
+static bool build_ok(Code *c)
+{
+    if (c->ev != ev_build || !plain_agg(c->t)) return false;
+    for (int i = 0; i < c->n; i++) if (!type_is_num(c->list[i]->t)) return false;
+    return true;
+}
+static void build_into(J *j, Code *c, int32_t off)
+{
+    zero_mem(j, FP, off, type_unconst(c->t)->size);
+    for (int i = 0; i < c->n; i++) {
+        Code *it = c->list[i];
+        int32_t at = off + (int32_t)it->off2;
+        if (type_is_float(it->t)) {
+            int x = gen_f(j, it);
+            if (type_unconst(it->t)->k == T_F32) { sse_rr(j, 0xF2, 0x5A, 0, x, 0); sse_rm(j, 0xF3, 0x11, 0, FP, at, 0); }
+            else sse_rm(j, 0xF2, 0x11, x, FP, at, 0);
+            free_x(j, x);
+        } else {
+            int r = gen_i(j, it);
+            store_int(j, it->t, FP, at, r);
+            free_g(j, r);
+        }
+    }
+}
+
+/* an aggregate value: its address, in a new temporary (what the
+ * interpreter's ev gives as v.p) */
+static int gen_agg(J *j, Code *c)
+{
+    EvalFn e = c->ev;
+    if (!e) { j->ok = false; return alloc_g(j); }
+    if (e == ev_lagg) { int r = alloc_g(j); lea(j, r, FP, LOFF(c->off)); return r; }
+    if (e == ev_gagg) { int r = alloc_g(j); mov_ri(j, r, (uint64_t)(uintptr_t)c->p); return r; }
+    if (build_ok(c)) { build_into(j, c, LOFF(c->off)); int r = alloc_g(j); lea(j, r, FP, LOFF(c->off)); return r; }
+    if (e == ev_call) { int r = gen_call(j, c, false); if (r >= 0) return r; }
+    if (e == ev_ncall) { int r = gen_native(j, c, 2); if (r >= 0) return r; }
+    if (e == ev_agg_addr && c->ad && addr_ok(c)) return gen_addr(j, c);
+    if (e == ev_assign_agg && plain_agg(c->t) && c->a && c->a->ad && addr_ok(c->a)) {
+        int v = gen_agg(j, c->b);                          /* the value first, then the place */
+        int m = gen_addr(j, c->a);
+        copy_mem(j, m, 0, v, 0, type_unconst(c->t)->size);
+        free_g(j, v);
+        return m;
+    }
+    return gen_fallback(j, c, false);                      /* its ev gives the address */
 }
 
 static bool is_shape_ev(EvalFn f)
@@ -717,6 +1012,7 @@ static int gen_f(J *j, Code *c)
     }
     if (e == ev_call_simple) { int r = gen_call(j, c, true); if (r >= 0) return r; }
     if (is_shape_ev(e)) return gen_shape(j, c, 0);
+    if (e == ev_ncall) { int r = gen_native(j, c, 1); if (r >= 0) return r; }
     return gen_fallback(j, c, true);
 }
 
@@ -947,6 +1243,7 @@ static int gen_i(J *j, Code *c)
     }
     if (e == ev_call_simple) { int r = gen_call(j, c, false); if (r >= 0) return r; }
     if (is_shape_ev(e)) return gen_shape(j, c, 0);
+    if (e == ev_ncall) { int r = gen_native(j, c, 0); if (r >= 0) return r; }
     return gen_fallback(j, c, false);
 }
 
@@ -958,8 +1255,19 @@ static void gen_discard(J *j, Code *c)
         if (type_is_float(rt)) free_x(j, gen_shape(j, c, 0)); else free_g(j, gen_shape(j, c, 0));
         return;
     }
+    if (c->ev == ev_ncall) {
+        int rc = ((Func *)c->p)->native ? ((Func *)c->p)->native->rclass : FR_VOID;
+        int r = gen_native(j, c, 3);
+        if (r >= 0) { if (rc == FR_F64 || rc == FR_F32) free_x(j, r); else free_g(j, r); return; }
+    }
+    if (c->t && c->t->k == T_VOID && c->ev == ev_call_simple) {
+        int r = gen_call(j, c, false);
+        if (r >= 0) { free_g(j, r); return; }
+    }
+    if (plain_agg(c->t)) { free_g(j, gen_agg(j, c)); return; }
     if (!c->t || c->t->has_refs || c->t->k == T_PTR || !type_is_scalar(c->t)) {
         /* let the interpreter's discard handle ownership */
+        j->inline_bad = true;
         mov_ri(j, RDI, (uint64_t)(uintptr_t)c);
         op_rr(j, 0x89, RSI, CX);
         call_abs(j, (void *)jit_discard);
@@ -983,6 +1291,7 @@ static void set_line(J *j, int line)
 static void stmt_fallback(J *j, Code *c)
 {
     note_fallback(j->f, (void *)c->ex, "stmt");
+    j->inline_bad = true;
     mov_ri(j, RDI, (uint64_t)(uintptr_t)c);
     op_rr(j, 0x89, RSI, CX);
     call_abs(j, (void *)c->ex);
@@ -1035,53 +1344,39 @@ static void gen_stmt(J *j, Code *c)
             int x;
             if (c->a) x = gen_f(j, c->a);
             else { x = alloc_x(j); sse_rr(j, 0x66, 0x57, x, x, 0); }
-            if (t->k == T_F32) { sse_rr(j, 0xF2, 0x5A, 0, x, 0); sse_rm(j, 0xF3, 0x11, 0, FP, (int32_t)c->off, 0); }
-            else sse_rm(j, 0xF2, 0x11, x, FP, (int32_t)c->off, 0);
+            if (t->k == T_F32) { sse_rr(j, 0xF2, 0x5A, 0, x, 0); sse_rm(j, 0xF3, 0x11, 0, FP, LOFF(c->off), 0); }
+            else sse_rm(j, 0xF2, 0x11, x, FP, LOFF(c->off), 0);
             free_x(j, x);
         } else {
             int r;
             if (c->a) r = gen_i(j, c->a);
             else { r = alloc_g(j); mov_ri(j, r, 0); }
-            store_int(j, t, FP, (int32_t)c->off, r);
+            store_int(j, t, FP, LOFF(c->off), r);
             free_g(j, r);
         }
         return;
     }
-    if (e == ex_decl && c->op == 0 && !c->p2 && c->a && c->a->ev == ev_build && c->a->off == c->off
-        && c->t->k == T_STRUCT && !c->t->has_refs && !c->t->has_fns) {
-        /* struct s = { a, b, ... }: zero it, then store each value */
-        bool all_scalar = true;
-        for (int i = 0; i < c->a->n; i++) if (!type_is_num(c->a->list[i]->t)) all_scalar = false;
-        if (all_scalar) {
-            set_line(j, c->line);
-            int z = alloc_g(j);
-            mov_ri(j, z, 0);
-            int size = c->t->size;
-            for (int b = 0; b + 8 <= size; b += 8) store_mr(j, FP, (int32_t)c->off + b, z);
-            for (int b = size & ~7; b < size; b++) { rex(j, 0, z, 0, FP, true); put(j, 0x88); mem(j, z, FP, (int32_t)c->off + b); }
-            free_g(j, z);
-            for (int i = 0; i < c->a->n; i++) {
-                Code *it = c->a->list[i];
-                int32_t at = (int32_t)(c->off + it->off2);
-                if (type_is_float(it->t)) {
-                    int x = gen_f(j, it);
-                    if (it->t->k == T_F32) { sse_rr(j, 0xF2, 0x5A, 0, x, 0); sse_rm(j, 0xF3, 0x11, 0, FP, at, 0); }
-                    else sse_rm(j, 0xF2, 0x11, x, FP, at, 0);
-                    free_x(j, x);
-                } else {
-                    int r = gen_i(j, it);
-                    store_int(j, it->t, FP, at, r);
-                    free_g(j, r);
-                }
-            }
-            return;
-        }
+    if (e == ex_decl && c->op == 0 && !c->p2 && c->a && build_ok(c->a) && c->a->off == c->off) {
+        /* struct s = { a, b, ... }: built in place */
+        set_line(j, c->line);
+        build_into(j, c->a, LOFF(c->off));
+        return;
+    }
+    if (e == ex_decl && c->op == 0 && !c->p2 && c->a && plain_agg(c->t)) {
+        /* like the interpreter: zero it first (the value may read it), then copy */
+        set_line(j, c->line);
+        int size = type_unconst(c->t)->size;
+        zero_mem(j, FP, LOFF(c->off), size);
+        int r = gen_agg(j, c->a);
+        copy_mem(j, FP, LOFF(c->off), r, 0, size);
+        free_g(j, r);
+        return;
     }
     if (e == ex_decl && c->op == 0 && !c->p2 && c->a && type_is_scalar(c->t) && !c->t->has_refs && !type_is_float(c->t)) {
         set_line(j, c->line);
         int r = gen_i(j, c->a);
-        if (type_is_int(c->t)) store_int(j, c->t, FP, (int32_t)c->off, r);
-        else store_mr(j, FP, (int32_t)c->off, r);
+        if (type_is_int(c->t)) store_int(j, c->t, FP, LOFF(c->off), r);
+        else store_mr(j, FP, LOFF(c->off), r);
         free_g(j, r);
         return;
     }
@@ -1155,6 +1450,22 @@ static void gen_stmt(J *j, Code *c)
         jmp(j, j->epilogue);
         return;
     }
+    if (e == ex_return && !c->a) {
+        set_line(j, c->line);
+        mov_ri(j, RAX, EX_RETURN);
+        jmp(j, j->epilogue);
+        return;
+    }
+    if (e == ex_return && plain_agg(c->a->t)) {
+        set_line(j, c->line);
+        int r = gen_agg(j, c->a);
+        load_rm(j, RDI, CX, (int32_t)offsetof(Ctx, retp));
+        copy_mem(j, RDI, 0, r, 0, type_unconst(c->a->t)->size);
+        free_g(j, r);
+        mov_ri(j, RAX, EX_RETURN);
+        jmp(j, j->epilogue);
+        return;
+    }
     stmt_fallback(j, c);
 }
 
@@ -1173,6 +1484,7 @@ bool jit_func(Program *p, Func *f)
     J j = { .ok = true, .f = f };
     j.scratch = (f->frame + 15) & ~15;
     j.callslots = j.scratch + 8 * 32;
+    j.inline_top = j.frame_need = j.callslots + 16 * 16;
     j.epilogue = new_label(&j);
 
     /* prologue: keep rbx/r14/r15 (r15 keeps the stack aligned), rbx = x->fp */
@@ -1214,9 +1526,18 @@ bool jit_func(Program *p, Func *f)
             else {
                 f->jit_code = mem_;
                 f->jit_size = size;
-                f->frame = j.callslots + 16 * 16;             /* spill area + call slots */
+                f->frame = (j.frame_need + 15) & ~15;         /* spill area, call slots, inlined frames */
                 f->body_interp = f->body->ex;
                 f->body->ex = (ExecFn)mem_;
+                /* CM7_JIT_DUMP=dir: each function's machine code in dir/name.bin
+                 * (objdump -D -b binary -m i386:x86-64 name.bin) */
+                const char *dump = getenv("CM7_JIT_DUMP");
+                if (dump && *dump) {
+                    char path[512];
+                    snprintf(path, sizeof path, "%s/%s.bin", dump, f->name);
+                    FILE *o = fopen(path, "wb");
+                    if (o) { fwrite(mem_, 1, (size_t)pool_at, o); fclose(o); }
+                }
             }
         }
     }
@@ -1259,6 +1580,15 @@ int64_t jit_f2i(double f)
 }
 
 Val jit_discard(Code *c, Ctx *x) { discard(x, c); Val v; v.i = 0; return v; }
+
+/* the same, for a function that gives back a struct at retp */
+void jit_enter_ret(Ctx *x, Func *f, unsigned char *nf, unsigned char *retp)
+{
+    unsigned char *saved = x->retp;
+    x->retp = retp;
+    jit_enter(x, f, nf);
+    x->retp = saved;
+}
 
 /* enter a Cm7 function whose frame (arguments filled in) is nf */
 void jit_enter(Ctx *x, Func *f, unsigned char *nf)
