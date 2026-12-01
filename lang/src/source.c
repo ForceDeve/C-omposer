@@ -454,6 +454,18 @@ static src_param param_kind(const tok *t, int a, int b)
     return PARAM_OTHER;
 }
 
+/* parameter list (a, b) is a single int-like parameter */
+static bool param_is_int(const tok *t, int a, int b)
+{
+    static const char *const ints[] = { "int", "uint8_t", "uint16_t", "uint32_t", "int32_t", "int64_t", "long", "unsigned" };
+    for (int i = a; i < b; i++)
+        if (t[i].len == 1 && (t[i].s[0] == ',' || t[i].s[0] == '*')) return false;
+    if (b <= a) return false;
+    for (size_t k = 0; k < sizeof ints / sizeof ints[0]; k++)
+        if (tok_is(&t[a], ints[k])) return true;
+    return false;
+}
+
 /* A marker word in the comment after a closing brace: } //viz //midi */
 static bool rest_of_line_has(const tok *close, const char *word)
 {
@@ -549,6 +561,12 @@ int src_scan_functions(const char *text, src_function *out, int max)
                 }
                 if (ch == ')') pd--;
             }
+        }
+        /* loop(int pass): one pass of the song's loop */
+        if (!strcmp(f.name, "loop") && f.n_params == 1 && param_is_int(t, open + 1, close)) {
+            f.params[0] = PARAM_OTHER;
+            all_known = true;
+            f.n_params = 0;                      /* played with pass 0 */
         }
         /* a synth voice: played on a short phrase through synth() */
         if (f.n_params == 1 && f.params[0] == PARAM_VOICE

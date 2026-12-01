@@ -878,6 +878,7 @@ static Ast *statement(P *p)
         case KW_RETURN:
             next(p);
             a = node(p, S_RETURN, t->pos);
+            a->show_line = has_show(p, t->pos.line) ? t->pos.line : 0;
             if (!is_p(peek(p), ';')) a->a = expr(p);
             expect(p, ';', "';' after return");
             return a;

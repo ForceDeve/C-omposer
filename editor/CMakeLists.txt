@@ -2,7 +2,7 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
 
 # Templates live as real files in templates/ and are embedded at build time.
-set(TEMPLATE_NAMES basic test_functions synths)
+set(TEMPLATE_NAMES basic test_functions synths showcase)
 set(TEMPLATES_C ${CMAKE_CURRENT_BINARY_DIR}/templates_data.c)
 set(TEMPLATE_FILES)
 foreach(name ${TEMPLATE_NAMES})

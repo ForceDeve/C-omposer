@@ -6,6 +6,7 @@
 #include "voice.h"
 #include "../src/cm7/cm7i.h"
 
+#include <locale.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -54,6 +55,9 @@ static void test_basics(void)
     num("int f() { int i = 0, s = 0; do { s += i; i++; } while (i < 4); return s; }", "f", 6, "do/while");
     num("int f() { int s = 0; switch (2) { case 1: s += 1; case 2: s += 2; case 3: s += 3; break; default: s = 99; } return s; }", "f", 5, "switch falls through");
     num("int g() { return h(); } int h() { return 7; } int f() { return g(); }", "f", 7, "use before definition");
+    num("float add3(float a, float b, float c) { return a * 100 + b * 10 + c; } float one() { float t = 1; return t; }\n"
+        "float two() { float u = 2, w = 0; return u + w; } float f() { return add3(one(), two(), one() + two()); }",
+        "f", 123, "calls as arguments of a call");
     num("#define N 4\nint f() { int a[N] = { 1, 2, 3 }; return a[0] + a[2] + a[3] + len(a); }", "f", 8, "#define, arrays, zero fill, len");
     num("int f() { int m[2][3] = { { 1, 2, 3 }, { 4, 5, 6 } }; return m[1][2] * 10 + m[0][1]; }", "f", 62, "2-D arrays");
     num("struct pt { int x, y; }; int f() { pt a = { .y = 2, .x = 1 }; pt b = a; b.x = 9; return a.x * 10 + b.x; }", "f", 19, "structs are values");
@@ -152,8 +156,22 @@ static void test_sound(void)
     cm7_free(p);
 }
 
+/* GTK puts the editor in the user's locale; Romanian writes 0,5 */
+static void test_locale(void)
+{
+    if (!setlocale(LC_ALL, "ro_RO.UTF-8") && !setlocale(LC_ALL, "de_DE.UTF-8")) return;   /* not installed */
+    num("float f() { tempo(120bpm); uint32_t t = 0.5b; return t + .25; }", "f", 480.25, "0.5b in a comma-decimal locale");
+    cm7_program *p = cm7_compile("void main() { printf(\"%g %v\", 0.5, 1.5b); }", "t.cm7");
+    sound s;
+    CHECK(cm7_ok(p) && cm7_render(p, "main", &s), "printf in a comma-decimal locale");
+    sound_free(&s);
+    cm7_free(p);
+    setlocale(LC_ALL, "C");
+}
+
 int main(void)
 {
+    test_locale();
     test_basics();
     test_music();
     test_safety();

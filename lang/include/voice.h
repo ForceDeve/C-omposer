@@ -53,6 +53,7 @@ typedef struct voice_state {
     float    rate;            /* samples per second the voice runs at          */
     float    knob[VOICE_KNOBS]; /* the instrument's knobs                      */
     bool     done;            /* set it to end the note now                    */
+    void    *user;            /* the instrument's user pointer (interpreters)  */
 
     /* the engine's */
     struct voice_slot *slot_;
@@ -72,6 +73,7 @@ typedef struct {
     float knob[VOICE_KNOBS];  /* handed to every note as v->knob[]            */
     float gain;               /* dB                                           */
     float tail;               /* longest a note may ring after release, s (0 = 10) */
+    void *user;               /* handed to every note as v->user (for interpreters) */
 } instrument;
 
 sound instrument_render(const instrument *ins, const part *notes);

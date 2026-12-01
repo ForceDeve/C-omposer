@@ -13,11 +13,12 @@
  *   lowpass highpass bandpass ladder comb               filters
  *   drive fold pan                                      shaping
  *   patch_voice(p)                                      a stock synth inside yours
+ *   keep float x = 0;                                   a variable that lasts the whole note
  *
  * Blocks remember their state by the order they're called in, so call the
- * same blocks every sample: no saw() hidden behind an if. Times are plain
- * seconds here (0.25), not 250ms. One note at about 0.3 leaves room for
- * chords.
+ * same blocks every sample: no saw() hidden behind an if. Times can be
+ * written either way: adsr(5ms, 200ms, 0.7, 300ms) or adsr(0.005, 0.2, 0.7, 0.3).
+ * One note at about 0.3 leaves room for chords.
  */
 
 /* Subtractive: two oscillators into a ladder filter with its own envelope. */

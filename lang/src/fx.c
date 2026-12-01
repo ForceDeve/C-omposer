@@ -357,9 +357,32 @@ sound fx_limit(sound s, float ceiling_db)
     float *need = malloc(n * sizeof(float)), *gmin = malloc(n * sizeof(float));
     if (!need || !gmin) { free(need); free(gmin); return s; }
 
-    for (uint32_t i = 0; i < n; i++) {
-        float p = fmaxf(true_peak_at(s.l, n, i), true_peak_at(s.r, n, i));
-        need[i] = p > ceil_g ? ceil_g / p : 1.0f;
+    /* An interpolated peak can't exceed (largest nearby sample) x (sum of
+     * |taps|): blocks that stay under the ceiling by that bound need no
+     * gain change, and skip the 4x interpolation (same result, faster). */
+    float bound = 1.0f;
+    for (int ph = 0; ph < 3; ph++) {
+        float b = 0;
+        for (int k = 0; k < 8; k++) b += fabsf(tp_coef[ph][k]);
+        if (b > bound) bound = b;
+    }
+    for (uint32_t b0 = 0; b0 < n; b0 += 64) {
+        uint32_t b1 = b0 + 64 < n ? b0 + 64 : n;
+        uint32_t w0 = b0 >= 3 ? b0 - 3 : 0, w1 = b1 + 4 < n ? b1 + 4 : n;
+        float m = 0;
+        for (uint32_t j = w0; j < w1; j++) {
+            float a = fabsf(s.l[j]), c = fabsf(s.r[j]);
+            if (a > m) m = a;
+            if (c > m) m = c;
+        }
+        if (m * bound <= ceil_g) {
+            for (uint32_t i = b0; i < b1; i++) need[i] = 1.0f;
+            continue;
+        }
+        for (uint32_t i = b0; i < b1; i++) {
+            float p = fmaxf(true_peak_at(s.l, n, i), true_peak_at(s.r, n, i));
+            need[i] = p > ceil_g ? ceil_g / p : 1.0f;
+        }
     }
     /* a peak between i and i+1 also constrains i+1 */
     for (uint32_t i = n - 1; i > 0; i--)

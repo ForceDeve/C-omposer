@@ -443,6 +443,7 @@ sound instrument_render(const instrument *ins, const part *notes)
         v.index = n;
         v.rate = rate;
         memcpy(v.knob, ins->knob, sizeof v.knob);
+        v.user = ins->user;
         v.done = false;
         v.seed_ = n + e->pitch * 977u + e->start;          /* as the stock synth: patch_voice matches it */
         v.rng_ = v.seed_ * 2654435761u + 1;

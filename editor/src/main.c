@@ -70,11 +70,13 @@ static GList *all_windows;          /* Window*: settings apply to every window *
 extern const char TEMPLATE_basic[];
 extern const char TEMPLATE_test_functions[];
 extern const char TEMPLATE_synths[];
+extern const char TEMPLATE_showcase[];
 
 static const struct { const char *id, *label; const char *text; } templates[] = {
     { "basic",          "Basic C program", TEMPLATE_basic },
     { "test-functions", "Test functions",  TEMPLATE_test_functions },
     { "synths",         "Make a synth",    TEMPLATE_synths },
+    { "showcase",       "Cm7 showcase",    TEMPLATE_showcase },
 };
 
 static Window *window_new(GtkApplication *app);

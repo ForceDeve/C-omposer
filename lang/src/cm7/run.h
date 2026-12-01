@@ -69,8 +69,6 @@ Val ev_add_f(Code *, Ctx *); Val ev_sub_f(Code *, Ctx *); Val ev_mul_f(Code *, C
 Val ev_div_f(Code *, Ctx *);
 Val ev_arith(Code *, Ctx *);
 Val ev_cmp(Code *, Ctx *);
-Val ev_lt_f(Code *, Ctx *);
-Val ev_lt_i(Code *, Ctx *);
 Val ev_neg_i(Code *, Ctx *); Val ev_neg_f(Code *, Ctx *);
 Val ev_not(Code *, Ctx *); Val ev_bitnot(Code *, Ctx *);
 Val ev_and(Code *, Ctx *); Val ev_or(Code *, Ctx *);
@@ -134,3 +132,32 @@ int ex_decl_i(Code *, Ctx *);
 int ex_decl_scalar(Code *, Ctx *);
 Val ev_addassign_lf(Code *, Ctx *);
 int ex_return_scalar(Code *, Ctx *);
+Val ev_load_f32_self(Code *, Ctx *);
+#define DECL_FUSED(N) Val ev_##N##_lk(Code *, Ctx *); Val ev_##N##_kl(Code *, Ctx *); Val ev_##N##_ll(Code *, Ctx *); \
+    Val ev_##N##_xk(Code *, Ctx *); Val ev_##N##_kx(Code *, Ctx *); Val ev_##N##_lx(Code *, Ctx *); Val ev_##N##_xl(Code *, Ctx *);
+DECL_FUSED(addf) DECL_FUSED(subf) DECL_FUSED(mulf) DECL_FUSED(divf)
+#define DECL_CMPS(N) Val ev_##N##_f(Code *, Ctx *); Val ev_##N##_i(Code *, Ctx *); Val ev_##N##_fk(Code *, Ctx *); Val ev_##N##_ik(Code *, Ctx *);
+DECL_CMPS(lt) DECL_CMPS(gt) DECL_CMPS(le) DECL_CMPS(ge) DECL_CMPS(eq) DECL_CMPS(ne)
+int ex_expr_plain(Code *, Ctx *);
+Val ev_inc_li(Code *, Ctx *);
+Val ev_addassign_li(Code *, Ctx *);
+Val ev_call_simple(Code *, Ctx *);
+Val ev_vf32_l(Code *, Ctx *);
+Val ev_u32_add(Code *, Ctx *); Val ev_u32_sub(Code *, Ctx *); Val ev_u32_mul(Code *, Ctx *);
+Val ev_u32_xor(Code *, Ctx *); Val ev_u32_and(Code *, Ctx *); Val ev_u32_or(Code *, Ctx *);
+Val ev_u32_shl(Code *, Ctx *); Val ev_u32_shr(Code *, Ctx *);
+Val ev_opassign_lu32(Code *, Ctx *);
+void *ad_lindex(Code *, Ctx *, Ptr *);
+void *ad_gindex(Code *, Ctx *, Ptr *);
+EvalFn native_shape_ev(Func *f);
+/* native.c: calls bound to a shape */
+Val ev_sh_f0(Code *, Ctx *); Val ev_sh_f1(Code *, Ctx *); Val ev_sh_f2(Code *, Ctx *); Val ev_sh_f3(Code *, Ctx *);
+Val ev_sh_f4(Code *, Ctx *); Val ev_sh_fffi(Code *, Ctx *); Val ev_sh_d1(Code *, Ctx *); Val ev_sh_d2(Code *, Ctx *);
+Val ev_sh_f_pf(Code *, Ctx *); Val ev_sh_v_pf(Code *, Ctx *); Val ev_sh_p_f(Code *, Ctx *);
+/* jit.c */
+bool jit_func(Program *p, Func *f);
+void jit_free(Func *f);
+void jit_fail(Ctx *x, int64_t line, int64_t code, int64_t a, int64_t b);
+void jit_enter(Ctx *x, Func *f, unsigned char *nf);
+int64_t jit_f2i(double f);
+Val jit_discard(Code *c, Ctx *x);

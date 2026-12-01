@@ -565,10 +565,11 @@ static const char *const number_units[] = {
     "b",    /* beats        : 4b     */
     "bar",  /* bars (4/4)   : 1bar   */
     "bars", /*                2bars  */
+    "beat", /*                1beat  */
+    "beats",/*                2beats */
     "hz",   /* frequency    : 440hz  */
-    "st",   /* semitones    : 7st    */
-    "ct",   /* cents        : 25ct   */
-    NULL
+    "Hz",   /*                440Hz  */
+    NULL    /* keep in step with lang/src/cm7/syntax.def (the compiler's) */
 };
 
 static const char *const aggregate_keywords[] = { "struct", "union", NULL };

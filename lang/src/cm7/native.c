@@ -98,6 +98,7 @@ static ffi_type *ffi_of(Type *t)
 #endif
 
 enum { FA_INT, FA_F64, FA_F32, FA_PAIR, FA_STR, FA_FUNC, FA_PTR };
+enum { SH_NONE, SH_F0, SH_F1, SH_F2, SH_F3, SH_F4, SH_FFFI, SH_D1, SH_D2, SH_F_PF, SH_V_PF, SH_P_F };
 enum { FR_VOID, FR_INT, FR_U8, FR_I32, FR_U32, FR_F64, FR_F32, FR_PAIR, FR_PTR };
 
 static bool is_float_pair(Type *t)
@@ -157,6 +158,20 @@ static void classify_fast(Func *f)
     default: return;
     }
     nt->fast = true;
+    /* exact shapes: the voice blocks and the maths */
+    bool all32 = true, all64 = true;
+    for (int i = 0; i < s->n; i++) {
+        if (nt->aclass[i] != FA_F32) all32 = false;
+        if (nt->aclass[i] != FA_F64) all64 = false;
+    }
+    if (nt->rclass == FR_F32 && all32 && s->n <= 4) nt->shape = (uint8_t)(SH_F0 + s->n);
+    else if (nt->rclass == FR_F32 && s->n == 4 && nt->aclass[0] == FA_F32 && nt->aclass[1] == FA_F32
+             && nt->aclass[2] == FA_F32 && nt->aclass[3] == FA_INT) nt->shape = SH_FFFI;
+    else if (nt->rclass == FR_F64 && all64 && s->n >= 1 && s->n <= 2) nt->shape = (uint8_t)(SH_D1 + s->n - 1);
+    else if (s->n == 2 && nt->aclass[0] == FA_PTR && type_unconst(s->params[0])->k == T_HANDLE && nt->aclass[1] == FA_F32) {
+        if (nt->rclass == FR_F32) nt->shape = SH_F_PF;          /* tap(d, seconds) */
+        else if (nt->rclass == FR_VOID) nt->shape = SH_V_PF;    /* feed(d, x) */
+    } else if (s->n == 1 && nt->aclass[0] == FA_F32 && nt->rclass == FR_PTR) nt->shape = SH_P_F;   /* line(s) */
 #else
     (void)f;
 #endif
@@ -169,9 +184,44 @@ typedef double  (*fast_d)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
 
 static double bits_f32(float f) { double d = 0; memcpy(&d, &f, sizeof f); return d; }
 
+typedef float  (*sh_f0)(void);
+typedef float  (*sh_f1)(float);
+typedef float  (*sh_f2)(float, float);
+typedef float  (*sh_f3)(float, float, float);
+typedef float  (*sh_f4)(float, float, float, float);
+typedef float  (*sh_fffi)(float, float, float, int);
+typedef double (*sh_d1)(double);
+typedef double (*sh_d2)(double, double);
+typedef float  (*sh_f_pf)(void *, float);
+typedef void   (*sh_v_pf)(void *, float);
+typedef void  *(*sh_p_f)(float);
+
+#define ARGF(i) ((float)args[i]->ev(args[i], x).f)
+#define ARGD(i) (args[i]->ev(args[i], x).f)
+
+/* the commonest signatures, called exactly (no register juggling) */
+static inline bool shape_call(Ctx *x, Native *nt, Code **args, Val *out)
+{
+    switch (nt->shape) {
+    case SH_F0: out->f = ((sh_f0)nt->fn)(); return true;
+    case SH_F1: out->f = ((sh_f1)nt->fn)(ARGF(0)); return true;
+    case SH_F2: { float a = ARGF(0), b = ARGF(1); out->f = ((sh_f2)nt->fn)(a, b); return true; }
+    case SH_F3: { float a = ARGF(0), b = ARGF(1), c = ARGF(2); out->f = ((sh_f3)nt->fn)(a, b, c); return true; }
+    case SH_F4: { float a = ARGF(0), b = ARGF(1), c = ARGF(2), d = ARGF(3); out->f = ((sh_f4)nt->fn)(a, b, c, d); return true; }
+    case SH_FFFI: { float a = ARGF(0), b = ARGF(1), c = ARGF(2); int d = (int)args[3]->ev(args[3], x).i; out->f = ((sh_fffi)nt->fn)(a, b, c, d); return true; }
+    case SH_D1: out->f = ((sh_d1)nt->fn)(ARGD(0)); return true;
+    case SH_D2: { double a = ARGD(0), b = ARGD(1); out->f = ((sh_d2)nt->fn)(a, b); return true; }
+    case SH_F_PF: { void *h = args[0]->ev(args[0], x).p; float b = ARGF(1); out->f = ((sh_f_pf)nt->fn)(h, b); return true; }
+    case SH_V_PF: { void *h = args[0]->ev(args[0], x).p; float b = ARGF(1); ((sh_v_pf)nt->fn)(h, b); out->i = 0; return true; }
+    case SH_P_F: out->p = ((sh_p_f)nt->fn)(ARGF(0)); return true;
+    default: return false;
+    }
+}
+
 static void fast_call(Ctx *x, Func *f, Code **args, Val *out, unsigned char *ret_mem)
 {
     Native *nt = f->native;
+    if (shape_call(x, nt, args, out)) return;
     FuncSig *s = f->sig;
     int64_t ir[6];
     double fr[8];
@@ -205,7 +255,7 @@ static void fast_call(Ctx *x, Func *f, Code **args, Val *out, unsigned char *ret
             break;
         }
     }
-    x->failed = false;
+    if (nt->may_callback) x->failed = false;
     switch (nt->rclass) {
     case FR_F64: out->f = ((fast_d)nt->fn)(ir[0], ir[1], ir[2], ir[3], ir[4], ir[5], fr[0], fr[1], fr[2], fr[3], fr[4], fr[5], fr[6], fr[7]); break;
     case FR_F32: case FR_PAIR: {
@@ -226,7 +276,7 @@ static void fast_call(Ctx *x, Func *f, Code **args, Val *out, unsigned char *ret
     }
     }
     for (int i = 0; i < nrel; i++) obj_release(rel[i]);
-    if (x->failed) {
+    if (nt->may_callback && x->failed) {
         if (x->trap) longjmp(*x->trap, 1);
         fprintf(stderr, "%s\n", x->err);
     }
@@ -264,6 +314,11 @@ bool native_bind(Program *p, Func *f, const char *cname, Diags *d)
                 return false;
             }
         }
+    }
+    for (int i = 0; i < s->n; i++) {
+        Type *t = type_unconst(s->params[i]);
+        if (t->k == T_PTR) t = type_unconst(t->base);
+        if (t->k == T_FUNC || t->has_fns) f->native->may_callback = true;
     }
     classify_fast(f);
     ffi_cif *cif = calloc(1, sizeof *cif);
@@ -405,6 +460,68 @@ void native_free_closures(Program *p)
     }
 }
 
+/* ---- voices: the engine calls these directly, once per sample ------- */
+
+static bool is_voice_sig(FuncSig *s)
+{
+    return s->n == 1 && type_unconst(s->params[0])->k == T_VOICE;
+}
+
+static Val run_voice_trapped(Ctx *x, Func *f, voice_state *v, unsigned char *rmem, bool *ok);
+
+static Val run_voice(voice_state *v, unsigned char *rmem, bool *ok)
+{
+    Func *f = v->user;
+    Ctx *x = ctx_current(f->prog);
+    Val r;
+    r.i = 0;
+    *ok = false;
+    if (x->failed) return r;
+    return run_voice_trapped(x, f, v, rmem, ok);
+}
+
+static Val run_voice_trapped(Ctx *x, Func *f, voice_state *v, unsigned char *rmem, bool *ok)
+{
+    Val r;
+    r.i = 0;
+    void *saved_voice = x->voice;
+    jmp_buf trap;
+    jmp_buf *saved = x->trap;
+    x->trap = &trap;
+    x->voice = v;
+    if (setjmp(trap)) {
+        x->trap = saved;
+        x->voice = saved_voice;
+        return r;                             /* x->failed: the caller reports */
+    }
+    Val a[1];
+    a[0].p = v;
+    Val res = call_func(x, f, a, rmem);
+    x->trap = saved;
+    x->voice = saved_voice;
+    *ok = true;
+    return res;
+}
+
+float cm7_voice_mono(voice_state *v)
+{
+    bool ok;
+    Func *f = v->user;
+    Val r = run_voice(v, NULL, &ok);
+    if (!ok) return 0;
+    return type_is_float(f->sig->ret) ? (float)r.f : (float)r.i;
+}
+
+stereo cm7_voice_stereo(voice_state *v)
+{
+    bool ok;
+    unsigned char rmem[16] __attribute__((aligned(16)));
+    run_voice(v, rmem, &ok);
+    stereo s = { 0, 0 };
+    if (ok) memcpy(&s, rmem, sizeof s);
+    return s;
+}
+
 /* copy a struct for C, turning its function values into C pointers */
 static void struct_to_c(Ctx *x, Type *t, const unsigned char *src, unsigned char *dst)
 {
@@ -415,7 +532,17 @@ static void struct_to_c(Ctx *x, Type *t, const unsigned char *src, unsigned char
         int off = t->fields[i].off;
         if (ft->k == T_FUNC) {
             Func *f = *(Func *const *)(src + off);
-            *(void **)(dst + off) = f ? func_c_pointer_sig(x, f, ft->sig) : NULL;
+            void *cp = f ? func_c_pointer_sig(x, f, ft->sig) : NULL;
+            if (f && !f->native && is_voice_sig(ft->sig)) {
+                /* a voice: the engine calls our trampoline; user_ says which */
+                for (int j = 0; j < t->nfields; j++)
+                    if (t->fields[j].name && !strcmp(t->fields[j].name, "user_")) {
+                        *(void **)(dst + t->fields[j].off) = f;
+                        Type *r = type_unconst(ft->sig->ret);
+                        cp = r->k == T_STRUCT ? (void *)cm7_voice_stereo : (void *)cm7_voice_mono;
+                    }
+            }
+            *(void **)(dst + off) = cp;
         } else if (ft->k == T_STRUCT && ft->has_fns) {
             struct_to_c(x, ft, src + off, dst + off);
         }
@@ -605,6 +732,7 @@ static size_t show_into(Ctx *x, Type *t, const void *m, char *buf, size_t size, 
     case T_BOOL: return put(buf, size, at, "%s", v.i ? "true" : "false");
     case T_NOTE: {
         char nm[16];
+        if (depth == 0) return put(buf, size, at, "%s · %d · %.1f Hz", note_name((note)v.i, nm, sizeof nm), (int)v.i, note_freq((note)v.i));
         return put(buf, size, at, "%s", note_name((note)v.i, nm, sizeof nm));
     }
     case T_F32: case T_FLOAT: return put(buf, size, at, "%g", v.f);
@@ -613,17 +741,21 @@ static size_t show_into(Ctx *x, Type *t, const void *m, char *buf, size_t size, 
     case T_PART: {
         part *p = v.p ? OBJ_PART_OF((Obj *)v.p) : &empty_part;
         at = put(buf, size, at, "%u note%s · %.2f beats", p->count, p->count == 1 ? "" : "s", p->length / (double)TICKS_PER_BEAT);
-        for (uint32_t i = 0; i < p->count && i < 8; i++) {
+        uint32_t most = depth == 0 ? 16 : 6;
+        for (uint32_t i = 0; i < p->count && i < most; i++) {
             char nm[16];
-            at = put(buf, size, at, "%s%s", i ? " " : " · ", note_name_edo(p->events[i].pitch, p->events[i].edo, nm, sizeof nm));
+            const char *n = note_name_edo(p->events[i].pitch, p->events[i].edo, nm, sizeof nm);
+            if (depth == 0) at = put(buf, size, at, "%s%s vel %d", i ? ", " : " · ", n, p->events[i].velocity);
+            else at = put(buf, size, at, "%s%s", i ? " " : " · ", n);
         }
-        if (p->count > 8) at = put(buf, size, at, " …");
+        if (p->count > most) at = put(buf, size, at, " …");
         return at;
     }
     case T_SOUND: {
         sound *s = v.p ? OBJ_SOUND_OF((Obj *)v.p) : &empty_sound;
         float peak = sound_peak(s);
-        return put(buf, size, at, "%.2f s · peak %.1f dBFS", (double)s->length / audio.rate, peak > 0 ? 20 * log10(peak) : -120.0);
+        return put(buf, size, at, "%.2f s · peak %.1f dBFS%s", (double)s->length / audio.rate,
+                   peak > 0 ? 20 * log10(peak) : -120.0, s->frames > s->length ? " · rings on" : "");
     }
     case T_DURATION: {
         const double *d = m;
@@ -654,20 +786,35 @@ static size_t show_into(Ctx *x, Type *t, const void *m, char *buf, size_t size, 
             chord c;
             memcpy(&c, m, sizeof c);
             char nm[48];
-            if (!c.count) return put(buf, size, at, "(empty chord)");
+            if (!c.count) return put(buf, size, at, "(empty chord) · %d-EDO", edo_of(c.edo));
             chord_name(&c, nm, sizeof nm);
             at = put(buf, size, at, "%s ·", nm);
             for (int i = 0; i < c.count && i < CHORD_MAX; i++) {
                 char nn[16];
                 at = put(buf, size, at, " %s", note_name_edo(c.notes[i], c.edo, nn, sizeof nn));
             }
-            return at;
+            return depth == 0 ? put(buf, size, at, " · %d-EDO", edo_of(c.edo)) : at;
         }
         if (t->name && !strcmp(t->name, "scale")) {
             scale sc;
             memcpy(&sc, m, sizeof sc);
             char nm[64];
-            return put(buf, size, at, "%s", scale_mode_name(&sc, nm, sizeof nm));
+            at = put(buf, size, at, "%s", scale_mode_name(&sc, nm, sizeof nm));
+            if (depth) return at;
+            int nn = scale_size(&sc);
+            at = put(buf, size, at, " ·");
+            for (int i = 0; i < nn && i < 32; i++) {
+                char b2[16];
+                at = put(buf, size, at, " %s", note_name_edo(scale_degree(&sc, i), sc.edo, b2, sizeof b2));
+            }
+            return put(buf, size, at, " · %d-EDO", edo_of(sc.edo));
+        }
+        if (t->name && !strcmp(t->name, "synth_patch") && depth == 0) {
+            synth_patch sp;
+            memcpy(&sp, m, sizeof sp);
+            return put(buf, size, at, "cutoff %.0f Hz · res %.2f · drive %.2f · env %.3f/%.3f/%.2f/%.3f · gain %.1f dB",
+                       sp.cutoff, sp.resonance, sp.drive, sp.amp_env.attack, sp.amp_env.decay,
+                       sp.amp_env.sustain, sp.amp_env.release, sp.gain);
         }
         at = put(buf, size, at, "{ ");
         for (int i = 0; i < t->nfields && i < 12; i++) {
@@ -774,3 +921,32 @@ char *cm7l_chord_name(const chord *c) { char b[64]; chord_name(c, b, sizeof b); 
 char *cm7l_note_name(note n, uint8_t edo) { char b[32]; note_name_edo(n, edo, b, sizeof b); return strdup(b); }
 char *cm7l_interval_name(int steps, uint8_t edo) { char b[32]; interval_name(steps, edo, b, sizeof b); return strdup(b); }
 char *cm7l_scale_name(const scale *s) { char b[64]; scale_mode_name(s, b, sizeof b); return strdup(b); }
+
+/* ---- calls bound straight to their shape (check.c picks these) ---- */
+
+#define NFN(c) (((Func *)(c)->p)->native->fn)
+#define CARGF(i) ((float)c->list[i]->ev(c->list[i], x).f)
+#define CARGD(i) (c->list[i]->ev(c->list[i], x).f)
+Val ev_sh_f0(Code *c, Ctx *x) { (void)x; Val v; v.f = ((sh_f0)NFN(c))(); return v; }
+Val ev_sh_f1(Code *c, Ctx *x) { Val v; v.f = ((sh_f1)NFN(c))(CARGF(0)); return v; }
+Val ev_sh_f2(Code *c, Ctx *x) { float a = CARGF(0), b = CARGF(1); Val v; v.f = ((sh_f2)NFN(c))(a, b); return v; }
+Val ev_sh_f3(Code *c, Ctx *x) { float a = CARGF(0), b = CARGF(1), d = CARGF(2); Val v; v.f = ((sh_f3)NFN(c))(a, b, d); return v; }
+Val ev_sh_f4(Code *c, Ctx *x) { float a = CARGF(0), b = CARGF(1), d = CARGF(2), e = CARGF(3); Val v; v.f = ((sh_f4)NFN(c))(a, b, d, e); return v; }
+Val ev_sh_fffi(Code *c, Ctx *x) { float a = CARGF(0), b = CARGF(1), d = CARGF(2); int e = (int)c->list[3]->ev(c->list[3], x).i; Val v; v.f = ((sh_fffi)NFN(c))(a, b, d, e); return v; }
+Val ev_sh_d1(Code *c, Ctx *x) { Val v; v.f = ((sh_d1)NFN(c))(CARGD(0)); return v; }
+Val ev_sh_d2(Code *c, Ctx *x) { double a = CARGD(0), b = CARGD(1); Val v; v.f = ((sh_d2)NFN(c))(a, b); return v; }
+Val ev_sh_f_pf(Code *c, Ctx *x) { void *h = c->list[0]->ev(c->list[0], x).p; float b = CARGF(1); Val v; v.f = ((sh_f_pf)NFN(c))(h, b); return v; }
+Val ev_sh_v_pf(Code *c, Ctx *x) { void *h = c->list[0]->ev(c->list[0], x).p; float b = CARGF(1); ((sh_v_pf)NFN(c))(h, b); Val v; v.i = 0; return v; }
+Val ev_sh_p_f(Code *c, Ctx *x) { Val v; v.p = ((sh_p_f)NFN(c))(CARGF(0)); return v; }
+
+EvalFn native_shape_ev(Func *f)
+{
+    if (!f->native || f->native->intrinsic) return NULL;
+    static const EvalFn tab[] = {
+        [SH_F0] = ev_sh_f0, [SH_F1] = ev_sh_f1, [SH_F2] = ev_sh_f2, [SH_F3] = ev_sh_f3, [SH_F4] = ev_sh_f4,
+        [SH_FFFI] = ev_sh_fffi, [SH_D1] = ev_sh_d1, [SH_D2] = ev_sh_d2, [SH_F_PF] = ev_sh_f_pf,
+        [SH_V_PF] = ev_sh_v_pf, [SH_P_F] = ev_sh_p_f,
+    };
+    int s = f->native->shape;
+    return s > 0 && s < (int)(sizeof tab / sizeof tab[0]) ? tab[s] : NULL;
+}

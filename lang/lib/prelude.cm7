@@ -191,6 +191,7 @@ extern sound fx_limit(sound s, float32 ceiling_db);
 struct voice_state {
     float32 hz; float32 vel; note pitch; uint8_t edo; bool gate; float t;
     float32 held; float32 from_hz; uint32_t index; float32 rate; float32 knob[8]; bool done;
+    handle user_;              /* the interpreter's */
 };
 struct stereo { float32 l, r; };
 typedef float32 (*voice_fn)(voice v);
@@ -198,6 +199,7 @@ typedef stereo (*voice_fn_stereo)(voice v);
 struct instrument {
     voice_fn voice; voice_fn_stereo voice_stereo;
     float32 knob[8]; float32 gain; float32 tail;
+    handle user_;              /* the interpreter's: which Cm7 voice to run */
 };
 typedef handle delay_line;
 
@@ -258,8 +260,8 @@ extern sound beep_part(part p);
 extern "cm7_synth_preset" sound synth(patch_preset preset, part p);
 extern "cm7_synth_patch" sound synth(synth_patch patch, part p);
 extern "cm7_synth_instrument" sound synth(instrument ins, part p);
-extern "cm7_synth_voice" sound synth(voice_fn fn, part p);
-extern "cm7_synth_voice_stereo" sound synth(voice_fn_stereo fn, part p);
+sound synth(voice_fn fn, part p) { instrument i = { .voice = fn }; return synth(i, p); }
+sound synth(voice_fn_stereo fn, part p) { instrument i = { .voice_stereo = fn }; return synth(i, p); }
 extern sound drum_machine(kit_preset kit, part p);
 extern sound load_sample(string path);
 extern part pattern(string steps, note n);

@@ -609,8 +609,6 @@ Val ev_cmp(Code *c, Ctx *x)
     return v;
 }
 
-Val ev_lt_f(Code *c, Ctx *x) { Val v; v.i = c->a->ev(c->a, x).f < c->b->ev(c->b, x).f; return v; }
-Val ev_lt_i(Code *c, Ctx *x) { Val v; v.i = c->a->ev(c->a, x).i < c->b->ev(c->b, x).i; return v; }
 
 Val ev_neg_i(Code *c, Ctx *x) { Val v; v.i = wrap_int((TypeKind)c->off2, (int64_t)(0 - c->a->ev(c->a, x).u)); return v; }
 Val ev_neg_f(Code *c, Ctx *x) { Val v; v.f = -c->a->ev(c->a, x).f; return v; }
@@ -911,7 +909,6 @@ static void run_body(Ctx *x, Func *f, unsigned char *nf, unsigned char *retp)
     if (++x->depth > 20000) { x->depth = 0; rt_error(x, "too many calls inside each other (endless recursion?)"); }
     x->fp = nf;
     x->retp = retp;
-    if (f->n_ref == 0 && f->body->ex == NULL) { /* never */ }
     f->body->ex(f->body, x);
     release_locals(f, nf);
     x->depth--;
@@ -1259,3 +1256,163 @@ Val ev_addassign_lf(Code *c, Ctx *x)
     return v;
 }
 int ex_return_scalar(Code *c, Ctx *x) { x->line = c->line; x->ret = c->a->ev(c->a, x); return EX_RETURN; }
+
+/* ------------------------------------------------------------------ */
+/*  Fast paths (check.c picks them when the shapes fit)                */
+/* ------------------------------------------------------------------ */
+
+/* float32 read straight from its place, as a float */
+Val ev_load_f32_self(Code *c, Ctx *x) { Val v; v.f = *(float *)c->ad(c, x, NULL); return v; }
+
+/* fused float arithmetic: L = local, K = constant, X = anything */
+#define LOC(c) (*(double *)(x->fp + (c)->off))
+#define FUSED(NAME, OP)                                                                              \
+    Val ev_##NAME##_lk(Code *c, Ctx *x) { Val v; v.f = LOC(c->a) OP c->b->k.f; return v; }           \
+    Val ev_##NAME##_kl(Code *c, Ctx *x) { Val v; v.f = c->a->k.f OP LOC(c->b); return v; }           \
+    Val ev_##NAME##_ll(Code *c, Ctx *x) { Val v; v.f = LOC(c->a) OP LOC(c->b); return v; }           \
+    Val ev_##NAME##_xk(Code *c, Ctx *x) { Val v; v.f = c->a->ev(c->a, x).f OP c->b->k.f; return v; } \
+    Val ev_##NAME##_kx(Code *c, Ctx *x) { Val v; v.f = c->a->k.f OP c->b->ev(c->b, x).f; return v; } \
+    Val ev_##NAME##_lx(Code *c, Ctx *x) { Val v; v.f = LOC(c->a) OP c->b->ev(c->b, x).f; return v; } \
+    Val ev_##NAME##_xl(Code *c, Ctx *x) { Val v; v.f = c->a->ev(c->a, x).f OP LOC(c->b); return v; }
+FUSED(addf, +)
+FUSED(subf, -)
+FUSED(mulf, *)
+FUSED(divf, /)
+
+/* comparisons, one function per operator and kind */
+#define CMPS(NAME, OP)                                                                              \
+    Val ev_##NAME##_f(Code *c, Ctx *x) { Val v; v.i = c->a->ev(c->a, x).f OP c->b->ev(c->b, x).f; return v; } \
+    Val ev_##NAME##_i(Code *c, Ctx *x) { Val v; v.i = c->a->ev(c->a, x).i OP c->b->ev(c->b, x).i; return v; } \
+    Val ev_##NAME##_fk(Code *c, Ctx *x) { Val v; v.i = c->a->ev(c->a, x).f OP c->b->k.f; return v; }        \
+    Val ev_##NAME##_ik(Code *c, Ctx *x) { Val v; v.i = c->a->ev(c->a, x).i OP c->b->k.i; return v; }
+CMPS(lt, <)
+CMPS(gt, >)
+CMPS(le, <=)
+CMPS(ge, >=)
+CMPS(eq, ==)
+CMPS(ne, !=)
+
+/* statements whose value holds nothing to let go of */
+int ex_expr_plain(Code *c, Ctx *x)
+{
+    x->line = c->line;
+    c->a->ev(c->a, x);
+    return EX_NEXT;
+}
+
+/* i++ / ++i / i-- on an int local */
+Val ev_inc_li(Code *c, Ctx *x)
+{
+    int64_t *m = (int64_t *)(x->fp + c->a->off);
+    Val v;
+    int64_t old = *m;
+    *m = (int64_t)((uint64_t)old + (uint64_t)c->k.i);
+    v.i = c->op ? old : *m;
+    return v;
+}
+
+Val ev_addassign_li(Code *c, Ctx *x)
+{
+    int64_t *m = (int64_t *)(x->fp + c->a->off);
+    int64_t b = c->b->ev(c->b, x).i;
+    Val v;
+    v.i = *m = (int64_t)(c->op == '+' ? (uint64_t)*m + (uint64_t)b : (uint64_t)*m - (uint64_t)b);
+    return v;
+}
+
+/* calls to functions that take and give only numbers and hold no
+ * references: no frame clearing, no cleanup, arguments stored directly */
+Val ev_call_simple(Code *c, Ctx *x)
+{
+    Func *f = c->p;
+    if (!f->simple) return ev_call(c, x);
+    size_t base = (x->sp + 15) & ~(size_t)15;
+    if (base + (size_t)f->frame + 64 > x->size) rt_error(x, "too many calls inside each other (endless recursion?)");
+    unsigned char *nf = x->stack + base;
+    size_t saved_sp = x->sp;
+    x->sp = base + (size_t)f->frame;          /* reserve it first: arguments may call functions too */
+    for (int i = 0; i < c->n; i++) {
+        Code *a = c->list[i];
+        unsigned char *m = nf + f->poff[i];
+        switch (f->pkind[i]) {
+        case 0: *(int64_t *)m = a->ev(a, x).i; break;      /* ints, voices, handles */
+        case 1: *(double *)m = a->ev(a, x).f; break;
+        case 3: memcpy(m, a->ev(a, x).p, (size_t)f->sig->params[i]->size); break;   /* plain struct */
+        default: store_val(f->sig->params[i], m, a->ev(a, x)); break;
+        }
+    }
+    unsigned char *saved_fp = x->fp;
+    int saved_line = x->line;
+    if (++x->depth > 20000) { x->depth = 0; rt_error(x, "too many calls inside each other (endless recursion?)"); }
+    x->fp = nf;
+    f->body->ex(f->body, x);
+    x->depth--;
+    x->fp = saved_fp;
+    x->line = saved_line;
+    x->sp = saved_sp;
+    return x->ret;
+}
+
+/* v->hz with v a local voice: one step */
+Val ev_vf32_l(Code *c, Ctx *x)
+{
+    unsigned char *v = *(unsigned char **)(x->fp + c->a->off);
+    if (!v) rt_error(x, "this voice isn't playing (voice used outside a voice function?)");
+    Val r;
+    r.f = *(float *)(v + c->off);
+    return r;
+}
+
+/* 32-bit unsigned arithmetic (hashes, bit tricks): wraps like C */
+#define U32OP(NAME, EXPR)                                                                            \
+    Val ev_u32_##NAME(Code *c, Ctx *x)                                                               \
+    { uint32_t a = (uint32_t)c->a->ev(c->a, x).i, b = (uint32_t)c->b->ev(c->b, x).i; Val v; v.i = (uint32_t)(EXPR); return v; }
+U32OP(add, a + b)
+U32OP(sub, a - b)
+U32OP(mul, a * b)
+U32OP(xor, a ^ b)
+U32OP(and, a & b)
+U32OP(or, a | b)
+Val ev_u32_shl(Code *c, Ctx *x) { uint32_t a = (uint32_t)c->a->ev(c->a, x).i; int64_t b = c->b->ev(c->b, x).i; Val v; v.i = (b < 0 || b > 63) ? 0 : (uint32_t)((uint64_t)a << b); return v; }
+Val ev_u32_shr(Code *c, Ctx *x) { uint32_t a = (uint32_t)c->a->ev(c->a, x).i; int64_t b = c->b->ev(c->b, x).i; Val v; v.i = (b < 0 || b > 63) ? 0 : (uint32_t)(a >> b); return v; }
+
+/* x op= y on a uint32_t local */
+Val ev_opassign_lu32(Code *c, Ctx *x)
+{
+    uint32_t *m = (uint32_t *)(x->fp + c->a->off);
+    int64_t bi = c->b->ev(c->b, x).i;
+    uint32_t b = (uint32_t)bi;
+    switch (c->op) {
+    case '+': *m += b; break;
+    case '-': *m -= b; break;
+    case '*': *m *= b; break;
+    case '^': *m ^= b; break;
+    case '&': *m &= b; break;
+    case '|': *m |= b; break;
+    case P_SHL: *m = (bi < 0 || bi > 31) ? 0 : *m << bi; break;
+    case P_SHR: *m = (bi < 0 || bi > 31) ? 0 : *m >> bi; break;
+    default: return ev_opassign(c, x);
+    }
+    Val v;
+    v.i = *m;
+    return v;
+}
+
+/* a[i] on a local or global array: no chain of address calls */
+void *ad_lindex(Code *c, Ctx *x, Ptr *out)
+{
+    int64_t i = c->b->ev(c->b, x).i;
+    int64_t len = c->k.i;
+    if (i < 0 || i >= len) rt_error(x, "index %lld is outside the array (0 .. %lld)", (long long)i, (long long)len - 1);
+    if (out) { out->owner = NULL; out->lo = (int32_t)i; out->hi = (int32_t)(len - 1 - i); }
+    return x->fp + c->off2 + i * c->off;
+}
+
+void *ad_gindex(Code *c, Ctx *x, Ptr *out)
+{
+    int64_t i = c->b->ev(c->b, x).i;
+    int64_t len = c->k.i;
+    if (i < 0 || i >= len) rt_error(x, "index %lld is outside the array (0 .. %lld)", (long long)i, (long long)len - 1);
+    if (out) { out->owner = NULL; out->lo = (int32_t)i; out->hi = (int32_t)(len - 1 - i); }
+    return (unsigned char *)c->p + i * c->off;
+}

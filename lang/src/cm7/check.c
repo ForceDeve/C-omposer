@@ -455,6 +455,15 @@ static Code *rv(C *c, Code *k)
         d->pv = pv_decay;
         return d;
     }
+    if (k->t->k == T_F32 && k->lvalue && k->ad) {
+        Code *r = code(c, k->pos, &ty_float);
+        *r = *k;
+        r->t = &ty_float;
+        r->lvalue = false;
+        r->ev = (k->ad == ad_local) ? ev_lload_f32 : (k->ad == ad_global) ? ev_gload_f32 : ev_load_f32_self;
+        if (k->ad == ad_vmember && k->a && k->a->ev == ev_lload_ptr) r->ev = ev_vf32_l;
+        return r;
+    }
     if (k->t->k == T_F32) {
         Code *r = code(c, k->pos, &ty_float);
         r->a = k;
@@ -572,7 +581,12 @@ static Code *conv(C *c, Code *e, Type *to, const char *what, bool explicit_cast)
         return conv_node(c, e, t, ev_f2i, t->k);
     }
     if (from->k == T_DURATION && type_is_int(t)) return conv_node(c, e, t, ev_dur_ticks, t->k);
-    if (from->k == T_DURATION && type_is_float(t)) return conv_node(c, e, t, ev_dur_secs, 0);
+    if (from->k == T_DURATION && type_is_float(t)) {
+        /* clock time only (250ms, 2s): the same number of seconds at any tempo */
+        if (e->ev == ev_const && e->k.p && ((double *)e->k.p)[0] == 0)
+            return const_float(c, e->pos, ((double *)e->k.p)[1]);
+        return conv_node(c, e, t, ev_dur_secs, 0);
+    }
     if (t->k == T_DURATION && type_is_num(from)) {
         Code *r = code(c, e->pos, t);
         r->a = e;
@@ -892,8 +906,16 @@ static Code *binop(C *c, Pos pos, int op, Code *a, Code *b)
         k->a = ca; k->b = cb; k->op = op; k->off2 = t->k;
         if (cmp) {
             k->ev = ev_cmp;
-            if (op == '<' && t->k == T_FLOAT) k->ev = ev_lt_f;
-            else if (op == '<' && t->k == T_INT) k->ev = ev_lt_i;
+            if (t->k == T_FLOAT || t->k == T_INT) {
+                bool fl = t->k == T_FLOAT, kb = cb->is_const;
+                static EvalFn const tab[6][4] = {
+                    { ev_lt_f, ev_lt_i, ev_lt_fk, ev_lt_ik }, { ev_gt_f, ev_gt_i, ev_gt_fk, ev_gt_ik },
+                    { ev_le_f, ev_le_i, ev_le_fk, ev_le_ik }, { ev_ge_f, ev_ge_i, ev_ge_fk, ev_ge_ik },
+                    { ev_eq_f, ev_eq_i, ev_eq_fk, ev_eq_ik }, { ev_ne_f, ev_ne_i, ev_ne_fk, ev_ne_ik },
+                };
+                int row = op == '<' ? 0 : op == '>' ? 1 : op == P_LE ? 2 : op == P_GE ? 3 : op == P_EQ ? 4 : 5;
+                k->ev = tab[row][(fl ? 0 : 1) + (kb ? 2 : 0)];
+            }
             if (t->k == T_U8 || t->k == T_U16 || t->k == T_U32 || t->k == T_I8 || t->k == T_I16 || t->k == T_I32) k->off2 = T_INT;
             return fold(c, k);
         }
@@ -912,6 +934,35 @@ static Code *binop(C *c, Pos pos, int op, Code *a, Code *b)
             case '-': k->ev = ev_sub_f; break;
             case '*': k->ev = ev_mul_f; break;
             case '/': k->ev = ev_div_f; break;
+            default: k->ev = ev_arith; break;
+            }
+            Code *folded = fold(c, k);
+            if (folded != k || op == '%') return folded;
+            /* fused forms: a local or a constant on either side */
+            bool la = ca->ev == ev_lload_f64, lb = cb->ev == ev_lload_f64;
+            bool ka = ca->is_const, kb = cb->is_const;
+            int form = la && kb ? 0 : ka && lb ? 1 : la && lb ? 2 : kb ? 3 : ka ? 4 : la ? 5 : lb ? 6 : -1;
+            if (form >= 0) {
+                static EvalFn const fused[4][7] = {
+                    { ev_addf_lk, ev_addf_kl, ev_addf_ll, ev_addf_xk, ev_addf_kx, ev_addf_lx, ev_addf_xl },
+                    { ev_subf_lk, ev_subf_kl, ev_subf_ll, ev_subf_xk, ev_subf_kx, ev_subf_lx, ev_subf_xl },
+                    { ev_mulf_lk, ev_mulf_kl, ev_mulf_ll, ev_mulf_xk, ev_mulf_kx, ev_mulf_lx, ev_mulf_xl },
+                    { ev_divf_lk, ev_divf_kl, ev_divf_ll, ev_divf_xk, ev_divf_kx, ev_divf_lx, ev_divf_xl },
+                };
+                int row = op == '+' ? 0 : op == '-' ? 1 : op == '*' ? 2 : 3;
+                k->ev = fused[row][form];
+            }
+            return k;
+        } else if (t->k == T_U32 && !cmp) {
+            switch (op) {
+            case '+': k->ev = ev_u32_add; break;
+            case '-': k->ev = ev_u32_sub; break;
+            case '*': k->ev = ev_u32_mul; break;
+            case '^': k->ev = ev_u32_xor; break;
+            case '&': k->ev = ev_u32_and; break;
+            case '|': k->ev = ev_u32_or; break;
+            case P_SHL: k->ev = ev_u32_shl; break;
+            case P_SHR: k->ev = ev_u32_shr; break;
             default: k->ev = ev_arith; break;
             }
         } else k->ev = ev_arith;
@@ -1067,6 +1118,17 @@ static Code *member(C *c, Ast *a)
     Type *ft = base->t->is_const ? type_const(f->t) : f->t;
     if (base->lvalue && base->ad) {
         Code *k = code(c, a->pos, ft);
+        if (base->ad == ad_local || base->ad == ad_keep) {      /* fold: one offset */
+            k->ad = base->ad;
+            k->off = base->off + f->off;
+            k->off2 = base->off2;
+            return place(k);
+        }
+        if (base->ad == ad_global) {
+            k->ad = ad_global;
+            k->p = (unsigned char *)base->p + f->off;
+            return place(k);
+        }
         k->a = base;
         k->off = f->off;
         k->ad = ad_member;
@@ -1139,6 +1201,21 @@ static Code *index_expr(C *c, Ast *a)
         if (idx->is_const && (idx->k.i < 0 || idx->k.i >= bt->len))
             ERR(c, a->pos, "index %lld is outside the array (0 .. %d)", (long long)idx->k.i, bt->len - 1);
         k->ad = (base->lvalue && base->ad) ? ad_index : ad_rindex;
+        if (idx->is_const && idx->k.i >= 0 && idx->k.i < bt->len) {
+            if (base->ad == ad_local || base->ad == ad_keep) {
+                k->ad = base->ad; k->off = base->off + idx->k.i * bt->base->size; k->off2 = base->off2;
+                k->a = k->b = NULL;
+            } else if (base->ad == ad_global) {
+                k->ad = ad_global; k->p = (unsigned char *)base->p + idx->k.i * bt->base->size;
+                k->a = k->b = NULL;
+            } else if (base->lvalue && base->ad) {
+                k->ad = ad_member; k->off = idx->k.i * bt->base->size; k->b = NULL;   /* a[i][2]: a field-like step */
+            }
+        } else if (base->ad == ad_local) {
+            k->ad = ad_lindex; k->off2 = base->off; k->k.i = bt->len; k->a = NULL;
+        } else if (base->ad == ad_global) {
+            k->ad = ad_gindex; k->p = base->p; k->k.i = bt->len; k->a = NULL;
+        }
         place(k);
         if (k->ad == ad_rindex) k->lvalue = false;
         return k;
@@ -1361,8 +1438,9 @@ static Code *make_call(C *c, Pos pos, Func *f, Code **args, int n)
     for (int i = f->sig->n; i < n; i++) k->list[i] = rv(c, args[i]);   /* variadic extras */
     k->n = total;
     k->p = f;
-    if (f->native) k->ev = ev_ncall;
+    if (f->native) { k->ev = ev_ncall; EvalFn sh = native_shape_ev(f); if (sh) k->ev = sh; }
     else if (rt->k == T_PTR) k->pv = pv_call;
+    else if (type_is_num(rt) || rt->k == T_VOID) k->ev = ev_call_simple;
     else k->ev = ev_call;
     if (f->native && f->native->intrinsic && f->native->which == 1) k->ev = ev_printf;
     if (!type_is_scalar(rt) && rt->k != T_VOID && rt->k != T_PTR) k->off = temp(c, rt);
@@ -1506,6 +1584,10 @@ static Code *assign(C *c, Ast *a)
             k->ev = ev_opassign;
             if (lhs->ad == ad_local && t->k == T_FLOAT && (op == '+' || op == '-' || op == '*' || op == '/'))
                 k->ev = ev_addassign_lf;
+            if (lhs->ad == ad_local && t->k == T_INT && ct->k == T_INT && (op == '+' || op == '-'))
+                k->ev = ev_addassign_li;
+            if (lhs->ad == ad_local && t->k == T_U32 && type_is_int(ct))
+                k->ev = ev_opassign_lu32;
             return k;
         }
         /* a op= b on other types: a = a op b (sound += sound) */
@@ -1557,6 +1639,7 @@ static Code *incdec(C *c, Ast *a)
     k->k.i = a->op == P_INC ? 1 : -1;
     k->op = a->k == A_POSTINC;
     k->ev = ev_incdec;
+    if (lhs->ad == ad_local && t->k == T_INT) k->ev = ev_inc_li;
     return k;
 }
 
@@ -1954,6 +2037,8 @@ static Code *stmt(C *c, Ast *a)
         if (k->a->t && k->a->t->k == T_PTR && !k->a->pv) k->a->pv = pv_null;
         if (!k->a->ev && k->a->t->k != T_PTR) k->a->ev = ev_const;
         k->ex = ex_expr;
+        if (!a->show_line && k->a->ev && (!k->a->t || (!k->a->t->has_refs && k->a->t->k != T_PTR)))
+            k->ex = ex_expr_plain;
         if (a->show_line) {
             Ast *root = assigned_root(a->a);
             if (root) {
@@ -2035,6 +2120,23 @@ static Code *stmt(C *c, Ast *a)
             if (type_is_num(rt)) k->ex = ex_return_scalar;
         } else if (rt->k != T_VOID) {
             ERR(c, a->pos, "%s() must return a value here", c->fn->name);
+        }
+        if (a->show_line && a->a && a->a->k == A_IDENT) {
+            /* return p; //show  -> show p, then return it */
+            Code *lv = expr(c, a->a);
+            if (lv->lvalue && lv->ad) {
+                Code *sh = code(c, a->pos, &ty_void);
+                sh->a = const_int(c, a->pos, &ty_int, 0);
+                sh->ex = ex_expr;
+                show_attach(c, sh, lv, a->a->name);
+                Code *blk = code(c, a->pos, &ty_void);
+                blk->ex = ex_block;
+                blk->n = 2;
+                blk->list = arena_alloc(c->p, 2 * sizeof *blk->list);
+                blk->list[0] = sh;
+                blk->list[1] = k;
+                return blk;
+            }
         }
         return k;
     }
@@ -2161,6 +2263,18 @@ static void compile_func(C *c, Func *f)
     }
     f->body = body;
     f->frame = (c->frame + 15) & ~15;
+    /* simple: numbers in and out, nothing to clean up, no boxes or keeps */
+    f->pkind = calloc((size_t)(f->sig->n ? f->sig->n : 1), 1);
+    bool simple = f->n_ref == 0 && !nprologue
+               && (type_is_num(f->sig->ret) || f->sig->ret->k == T_VOID);
+    for (int i = 0; i < f->sig->n; i++) {
+        Type *pt = type_unconst(f->sig->params[i]);
+        bool plain_agg = (pt->k == T_STRUCT || pt->k == T_DURATION) && !pt->has_refs && !pt->has_fns;
+        bool ptrlike = pt->k == T_VOICE || pt->k == T_HANDLE;
+        if (!type_is_num(pt) && !plain_agg && !ptrlike) simple = false;
+        f->pkind[i] = (pt->k == T_INT || pt->k == T_U64 || ptrlike) ? 0 : pt->k == T_FLOAT ? 1 : plain_agg ? 3 : 2;
+    }
+    f->simple = simple;
     free(c->boxed);
     free(c->keeps);
     Diags *d = c->d;
@@ -2173,6 +2287,7 @@ static Func *new_func(C *c, const char *name, Pos pos)
     Func *f = arena_alloc(c->p, sizeof *f);
     f->name = name;
     f->pos = pos;
+    f->prog = c->p;
     Program *p = c->p;
     if (p->nfuncs == p->capfuncs) { p->capfuncs = p->capfuncs ? p->capfuncs * 2 : 256; p->funcs = realloc(p->funcs, (size_t)p->capfuncs * sizeof *p->funcs); }
     p->funcs[p->nfuncs++] = f;
@@ -2432,6 +2547,8 @@ Program *program_build(const char *text, const char *file)
         }
     }
     for (int i = 1; i < p->nfuncs; i++) compile_func(&c, p->funcs[i]);
+    if (p->diags.count == 0)
+        for (int i = 1; i < p->nfuncs; i++) jit_func(p, p->funcs[i]);   /* machine code where it can */
     for (int i = 1; i < p->nfuncs; i++) {
         Func *f = p->funcs[i];
         if (!f->native && !f->body && f->ast && !f->ast->body)
@@ -2477,6 +2594,8 @@ void program_free(Program *p)
         free(f->ref_locals);
         free(f->ref_offs);
         free(f->poff);
+        free(f->pkind);
+        jit_free(f);
         if (f->native) { free(f->native->cif); free(f->native->atypes); free(f->native); }
     }
     for (Type *t = p->types, *n; t; t = n) {

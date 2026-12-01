@@ -5,9 +5,21 @@
 #include "cm7lang.h"
 #include "cm7.h"
 
+#define _GNU_SOURCE
+#include <locale.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Cm7 reads and writes numbers the same everywhere: 0.5 is a half even in
+ * a host whose locale writes "0,5" (GTK switches the process to the
+ * user's locale). The switch is per thread, so the host is untouched. */
+static locale_t c_numbers(void)
+{
+    static locale_t l;
+    if (!l) l = newlocale(LC_ALL_MASK, "C", (locale_t)0);
+    return l;
+}
 
 static int loop_count_cli;
 void cm7_set_loop_count(int n) { loop_count_cli = n; }
@@ -16,7 +28,13 @@ void cm7_set_loop_count(int n) { loop_count_cli = n; }
 typedef struct { bool globals_done; char err[600]; } RunState;
 #define state_of(p) ((RunState *)(void *)&(p)->globals_done)
 
-cm7_program *cm7_compile(const char *text, const char *file) { return program_build(text, file); }
+cm7_program *cm7_compile(const char *text, const char *file)
+{
+    locale_t old = uselocale(c_numbers());
+    cm7_program *p = program_build(text, file);
+    uselocale(old);
+    return p;
+}
 bool cm7_ok(const cm7_program *p) { return p->ok; }
 const char *cm7_errors(const cm7_program *p) { return p->diags.text ? p->diags.text : ""; }
 
@@ -62,6 +80,7 @@ static cm7_fn_kind kind_of(Func *f)
     Type *r = type_unconst(s->ret);
     if (f->is_voice && (r->k == T_FLOAT || r->k == T_F32 || (r->k == T_STRUCT && r->name && !strcmp(r->name, "stereo"))))
         return CM7_FN_VOICE;
+    if (!strcmp(f->name, "loop") && s->n == 1 && type_is_int(type_unconst(s->params[0]))) return CM7_FN_SONG;
     for (int i = 0; i < s->n; i++) {
         Type *t = type_unconst(s->params[i]);
         bool chord = t->k == T_STRUCT && t->name && !strcmp(t->name, "chord");
@@ -168,14 +187,14 @@ static bool run_to_sound(cm7_program *p, Func *f, sound *out, int pass)
     }
 }
 
-bool cm7_render_loop_pass(cm7_program *p, int pass, sound *out)
+static bool loop_pass_impl(cm7_program *p, int pass, sound *out)
 {
     Func *f = program_find(p, "loop");
     if (!f) { snprintf(state_of(p)->err, sizeof state_of(p)->err, "there is no loop()"); return false; }
     return run_to_sound(p, f, out, pass);
 }
 
-bool cm7_render(cm7_program *p, const char *function, sound *out)
+static bool render_impl(cm7_program *p, const char *function, sound *out)
 {
     *out = (sound){ 0 };
     reset_globals(p);
@@ -216,7 +235,7 @@ bool cm7_render(cm7_program *p, const char *function, sound *out)
         if (forced <= 0 && cm7_loop_count <= 0) fprintf(stderr, "loop() played once: say how many times with loop_count(n) in main(), or --loop-count n\n");
         for (int i = 0; i < n; i++) {
             sound pass;
-            if (!cm7_render_loop_pass(p, i, &pass)) { sound_free(&song); return false; }
+            if (!loop_pass_impl(p, i, &pass)) { sound_free(&song); return false; }
             song = sound_then(song, pass);
         }
     }
@@ -224,7 +243,7 @@ bool cm7_render(cm7_program *p, const char *function, sound *out)
     return true;
 }
 
-bool cm7_call_number(cm7_program *p, const char *function, double *out)
+static bool call_number_impl(cm7_program *p, const char *function, double *out)
 {
     reset_globals(p);
     Func *f = program_find(p, function);
@@ -237,4 +256,28 @@ bool cm7_call_number(cm7_program *p, const char *function, double *out)
     Type *r = type_unconst(f->sig->ret);
     *out = type_is_float(r) ? v.f : r->k == T_U64 ? (double)v.u : (double)v.i;
     return true;
+}
+
+bool cm7_render(cm7_program *p, const char *function, sound *out)
+{
+    locale_t old = uselocale(c_numbers());
+    bool ok = render_impl(p, function, out);
+    uselocale(old);
+    return ok;
+}
+
+bool cm7_render_loop_pass(cm7_program *p, int pass, sound *out)
+{
+    locale_t old = uselocale(c_numbers());
+    bool ok = loop_pass_impl(p, pass, out);
+    uselocale(old);
+    return ok;
+}
+
+bool cm7_call_number(cm7_program *p, const char *function, double *out)
+{
+    locale_t old = uselocale(c_numbers());
+    bool ok = call_number_impl(p, function, out);
+    uselocale(old);
+    return ok;
 }

@@ -348,6 +348,12 @@ struct Func {
     void    *closure_code;
     Func    *next_overload;
     bool     is_voice;      /* float/stereo f(voice) */
+    bool     simple;        /* numbers in and out, no references: fast calls */
+    Program *prog;          /* the program it belongs to */
+    uint8_t *pkind;         /* per parameter: 0 int64, 1 double, 2 other */
+    void    *jit_code;      /* machine code for the body (jit.c), or NULL */
+    size_t   jit_size;
+    ExecFn   body_interp;   /* the body's interpreter runner, kept */
 };
 
 /* Run-time state of one thread running a program. */
@@ -424,6 +430,8 @@ struct Native {
     uint8_t aclass[16];      /* per parameter: FA_* */
     uint8_t aslot[16];       /* which int / float register */
     uint8_t rclass;          /* FR_* */
+    uint8_t shape;           /* an exact common signature (SH_*), 0 = none */
+    bool   may_callback;     /* takes functions: Cm7 may run inside it */
 };
 bool  native_bind(Program *p, Func *f, const char *cname, Diags *d);
 void  native_call(Ctx *x, Func *f, Code **args, int n, Val *out, unsigned char *ret_mem);
