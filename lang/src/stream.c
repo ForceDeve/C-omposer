@@ -565,6 +565,14 @@ bool sound_materialize(sound *s)
 
 bool sound_is_lazy(const sound *s) { return s->node != NULL; }
 
+uint32_t sound_frames(const sound *s)
+{
+    if (!s->node) return s->frames;
+    return snode_materialize(s->node) ? s->node->mat_frames : 0;
+}
+
+double audio_bpm_now(void) { return audio_voice_bpm > 0 ? audio_voice_bpm : audio.bpm; }
+
 /* ------------------------------------------------------------------ */
 /*  Buffer and silence                                                 */
 /* ------------------------------------------------------------------ */

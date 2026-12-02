@@ -144,6 +144,8 @@ typedef struct voice_hooks {
     /* Around each run of the node, on the rendering thread. */
     void  (*enter)(sinst *I, void *cap);
     void  (*leave)(sinst *I, void *cap);
+    /* A render of the node is over (release what enter() set up in I). */
+    void  (*inst_done)(sinst *I, void *cap);
 } voice_hooks;
 extern const voice_hooks *audio_voice_hooks;
 

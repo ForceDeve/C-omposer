@@ -2603,6 +2603,7 @@ void program_free(Program *p)
         free(f->ref_offs);
         free(f->poff);
         free(f->pkind);
+        free(f->vg_idx);
         jit_free(f);
         if (f->native) { free(f->native->cif); free(f->native->atypes); free(f->native); }
     }

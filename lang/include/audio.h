@@ -98,6 +98,11 @@ void  audio_lazy(bool on);
  * failed (out of memory, a voice failed). */
 bool  sound_materialize(sound *s);
 bool  sound_is_lazy(const sound *s);
+/* All of a sound's frames, tails included (renders a recipe to find out). */
+uint32_t sound_frames(const sound *s);
+/* The tempo in effect: inside a voice, the song's tempo when its synth()
+ * was made; elsewhere audio.bpm. */
+double audio_bpm_now(void);
 
 void sound_mark_add(sound *s, sound_mark m);
 /* Move src's marks into dst, `offset` frames later. */

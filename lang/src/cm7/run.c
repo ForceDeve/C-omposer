@@ -390,12 +390,15 @@ void *ad_vmember(Code *c, Ctx *x, Ptr *out)
     return v + c->off;
 }
 
+static void sound_ready(Ctx *x, Obj *o, int64_t field);
+
 /* sound.l[i] / sound.r[i]: the samples, through the object */
 void *ad_sample(Code *c, Ctx *x, Ptr *out)
 {
     Obj **slot = c->a->ad(c->a, x, NULL);
     int64_t i = c->b->ev(c->b, x).i;
     Obj *o = c->op ? obj_unique(slot, OBJ_SOUND) : *slot;    /* writing: unshare first */
+    sound_ready(x, o, -1);
     sound *s = o ? OBJ_SOUND_OF(o) : NULL;
     uint32_t n = s ? s->frames : 0;
     if (i < 0 || (uint64_t)i >= n) rt_error(x, "sample %lld is outside the sound (0 .. %d)", (long long)i, (int)n - 1);
@@ -417,12 +420,22 @@ void *ad_event(Code *c, Ctx *x, Ptr *out)
 }
 
 /* part.count / part.length / sound.frames ...: a field of the engine struct inside */
+/* A sound that is still a recipe gets its samples before anyone looks at
+ * them (its musical length is known without rendering). */
+static void sound_ready(Ctx *x, Obj *o, int64_t field)
+{
+    if (!o || o->kind != OBJ_SOUND || field == (int64_t)offsetof(sound_t, length)) return;
+    sound_t *s = OBJ_SOUND_OF(o);
+    if (s->node && !sound_materialize(s)) rt_error(x, "this sound couldn't be rendered");
+}
+
 Val ev_objfield(Code *c, Ctx *x)
 {
     Val v = c->a->ev(c->a, x);
     Obj *o = v.p;
     Val r;
     r.i = 0;
+    sound_ready(x, o, c->off);
     if (o) r = load_val(c->t, o->data + c->off);
     if (c->a->owned) obj_release(o);
     return r;
@@ -432,6 +445,7 @@ void *ad_objfield(Code *c, Ctx *x, Ptr *out)
 {
     Obj **slot = c->a->ad(c->a, x, NULL);
     Obj *o = obj_unique(slot, c->op);
+    sound_ready(x, o, -1);                   /* writing any field: samples first */
     if (out) { out->owner = o; out->lo = out->hi = 0; }
     return o->data + c->off;
 }
@@ -691,8 +705,8 @@ Val ev_dur_neg(Code *c, Ctx *x)
     Val v; v.p = r; return v;
 }
 
-double dur_seconds(const Dur *d) { return d->secs + d->beats * 60.0 / audio.bpm; }
-double dur_ticks(const Dur *d) { return d->beats * TICKS_PER_BEAT + d->secs * audio.bpm / 60.0 * TICKS_PER_BEAT; }
+double dur_seconds(const Dur *d) { return d->secs + d->beats * 60.0 / audio_bpm_now(); }
+double dur_ticks(const Dur *d) { return d->beats * TICKS_PER_BEAT + d->secs * audio_bpm_now() / 60.0 * TICKS_PER_BEAT; }
 
 Val ev_dur_ticks(Code *c, Ctx *x)
 {

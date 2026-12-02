@@ -492,6 +492,7 @@ static void instr_stop(sinst *I, void *vst)
     for (uint32_t i = 0; st->voice && i < p->count; i++) voice_free(st->voice[i]);
     free(st->voice);
     free(st->active);
+    if (p->cap && audio_voice_hooks && audio_voice_hooks->inst_done) audio_voice_hooks->inst_done(I, p->cap);
 }
 
 /* Play a note until its next output frame would be >= F. False: it ended. */

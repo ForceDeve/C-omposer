@@ -307,8 +307,8 @@ int clamp(int x, int lo, int hi) { return x < lo ? lo : x > hi ? hi : x; }
 float clamp(float x, float lo, float hi) { return x < lo ? lo : x > hi ? hi : x; }
 bool isnan(float x) { return x != x; }
 bool isfinite(float x) { return x == x && x - x == 0; }
-extern int32_t rand();
-extern void srand(uint32_t seed);
+extern "cm7_rand" int32_t rand();          /* reproducible: the same numbers every render */
+extern "cm7_srand" void srand(uint32_t seed);
 
 extern "cm7i_printf" int printf(string format, ...);
 extern "cm7i_printf" int print(string format, ...);

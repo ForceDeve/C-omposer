@@ -45,6 +45,9 @@ int cm7_functions(const cm7_program *p, cm7_function *out, int max);
  * if it didn't). Global variables are set up before the first run. On an
  * error returns false and cm7_last_error() says where. */
 bool        cm7_render(cm7_program *p, const char *function, sound *out);
+/* The same, as a recipe: runs the song's code but renders nothing; play it
+ * (audio_stream) or render it (sound_materialize). Identical samples. */
+bool        cm7_song(cm7_program *p, const char *function, sound *out);
 const char *cm7_last_error(const cm7_program *p);
 /* Passes of loop() for cm7_render("main"), overriding loop_count() (0 = the program's). */
 void        cm7_set_loop_count(int n);

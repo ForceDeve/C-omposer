@@ -18,6 +18,7 @@ add_library(cm7_runtime STATIC
         src/cm7/native.c
         src/cm7/api.c
         src/cm7/jit.c
+        src/cm7/voices.c
         ${CMAKE_CURRENT_BINARY_DIR}/prelude_text.c
 )
 target_include_directories(cm7_runtime PUBLIC include)

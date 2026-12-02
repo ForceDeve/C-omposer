@@ -298,7 +298,7 @@ static void render_thread(GTask *task, gpointer src, gpointer task_data, GCancel
     cm7_write_info(j->info, &s);               /* //show values even when it failed */
     if (!ok) {
         g_string_append_printf(j->out, "%s\n", cm7_last_error(p));
-    } else if (!s.frames) {
+    } else if (!s.frames && !s.node) {
         g_string_append_printf(j->out, "%s() made no sound\n", j->function);
         ok = false;
     } else {

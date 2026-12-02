@@ -28,8 +28,15 @@ void cm7_set_loop_count(int n) { loop_count_cli = n; }
 typedef struct { bool globals_done; char err[600]; } RunState;
 #define state_of(p) ((RunState *)(void *)&(p)->globals_done)
 
+/* voices.c / prelude.c */
+void cm7_voices_install(void);
+void cm7_globals_lock(void);
+void cm7_globals_unlock(void);
+void cm7_rand_reset(void);
+
 cm7_program *cm7_compile(const char *text, const char *file)
 {
+    cm7_voices_install();
     locale_t old = uselocale(c_numbers());
     cm7_program *p = program_build(text, file);
     uselocale(old);
@@ -54,12 +61,20 @@ void cm7_on_print(cm7_program *p, void (*hook)(void *, const char *), void *ctx)
 /* globals back to how the program starts (every ▶ starts fresh) */
 static void reset_globals(cm7_program *p)
 {
+    cm7_globals_lock();
     for (int i = 0; i < p->nglob; i++) {
         val_release(p->gtype[i], p->gaddr[i]);
         memset(p->gaddr[i], 0, (size_t)p->gtype[i]->size);
     }
     p->globals_done = false;
+    cm7_rand_reset();                            /* rand() gives the same numbers every render */
+    cm7_globals_unlock();
 }
+
+/* The song's code runs with sounds as recipes (nothing renders until the
+ * song is played or written), and holding the globals voices copy from. */
+static void song_code_begin(void) { cm7_globals_lock(); audio_lazy(true); }
+static void song_code_end(void) { audio_lazy(false); cm7_globals_unlock(); }
 
 void cm7_on_show(cm7_program *p, void (*hook)(void *, int, const char *, const char *), void *ctx)
 {
@@ -171,7 +186,7 @@ static bool run_to_sound(cm7_program *p, Func *f, sound *out, int pass)
         *out = o ? sound_copy(OBJ_SOUND_OF(o)) : (sound){ 0 };
         obj_release(o);
         sound rest_of = cm7_take_song();       /* anything it play()ed too */
-        if (rest_of.frames) *out = sound_mix(*out, rest_of); else sound_free(&rest_of);
+        if (rest_of.frames || rest_of.node) *out = sound_mix(*out, rest_of); else sound_free(&rest_of);
         return true;
     }
     case CM7_FN_PART: {
@@ -258,20 +273,43 @@ static bool call_number_impl(cm7_program *p, const char *function, double *out)
     return true;
 }
 
-bool cm7_render(cm7_program *p, const char *function, sound *out)
+/* Render a song's recipe into samples. A voice that fails stops it, with
+ * the voice's line and reason. */
+static bool render_samples(cm7_program *p, sound *s)
+{
+    Ctx *x = ctx_current(p);
+    x->failed = false;
+    x->err[0] = 0;
+    bool ok = sound_materialize(s);
+    if (x->failed) ok = fail(p, x);
+    else if (!ok) snprintf(state_of(p)->err, sizeof state_of(p)->err, "the song couldn't be rendered (out of memory?)");
+    if (!ok) sound_free(s);
+    return ok;
+}
+
+bool cm7_song(cm7_program *p, const char *function, sound *out)
 {
     locale_t old = uselocale(c_numbers());
+    song_code_begin();
     bool ok = render_impl(p, function, out);
+    song_code_end();
     uselocale(old);
     return ok;
+}
+
+bool cm7_render(cm7_program *p, const char *function, sound *out)
+{
+    return cm7_song(p, function, out) && render_samples(p, out);
 }
 
 bool cm7_render_loop_pass(cm7_program *p, int pass, sound *out)
 {
     locale_t old = uselocale(c_numbers());
+    song_code_begin();
     bool ok = loop_pass_impl(p, pass, out);
+    song_code_end();
     uselocale(old);
-    return ok;
+    return ok && render_samples(p, out);
 }
 
 bool cm7_call_number(cm7_program *p, const char *function, double *out)

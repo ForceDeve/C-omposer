@@ -128,7 +128,7 @@ int main(int argc, char **argv)
         cm7_free(p);
         return 3;
     }
-    if (!s.frames) {
+    if (!s.frames && !s.node) {
         fprintf(stderr, "cm7: %s() made no sound\n", call);
         sound_free(&s);
         cm7_free(p);

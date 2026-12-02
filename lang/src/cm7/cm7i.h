@@ -355,6 +355,11 @@ struct Func {
     void    *jit_code;      /* machine code for the body (jit.c), or NULL */
     size_t   jit_size;
     ExecFn   body_interp;   /* the body's interpreter runner, kept */
+    /* as a voice (voices.c): the mutable globals it may touch, worked out once */
+    int      vg_state;      /* 0: not yet, 2: done */
+    int      vg_n;
+    int     *vg_idx;        /* indexes into the program's gaddr / gtype */
+    bool     vg_rand;       /* calls rand() / srand() */
 };
 
 /* Run-time state of one thread running a program. */

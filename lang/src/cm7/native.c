@@ -759,7 +759,7 @@ static size_t show_into(Ctx *x, Type *t, const void *m, char *buf, size_t size, 
         sound *s = v.p ? OBJ_SOUND_OF((Obj *)v.p) : &empty_sound;
         float peak = sound_peak(s);
         return put(buf, size, at, "%.2f s · peak %.1f dBFS%s", (double)s->length / audio.rate,
-                   peak > 0 ? 20 * log10(peak) : -120.0, s->frames > s->length ? " · rings on" : "");
+                   peak > 0 ? 20 * log10(peak) : -120.0, sound_frames(s) > s->length ? " · rings on" : "");
     }
     case T_DURATION: {
         const double *d = m;

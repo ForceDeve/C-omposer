@@ -7,24 +7,55 @@
 
 static song the_song;
 
+/* Song functions belong to the song's code: a voice (rendering, maybe on
+ * another thread, maybe ahead of the song) can't move the song on. */
+extern __thread int audio_in_render;
+static bool song_only(const char *what)
+{
+    if (!audio_in_render) return true;
+    static __thread bool warned;
+    if (!warned) fprintf(stderr, "%s() only works in the song's functions, not inside a voice (ignored)\n", what);
+    warned = true;
+    return false;
+}
+
 int cm7_loop_count;                 /* loop_count(n): passes of loop() when compiled */
-void loop_count(int n) { if (n > 0) cm7_loop_count = n; }
+void loop_count(int n) { if (song_only("loop_count") && n > 0) cm7_loop_count = n; }
 
 void tempo(double bpm)
 {
-    if (bpm > 1 && bpm < 2000) audio.bpm = bpm;
+    if (song_only("tempo") && bpm > 1 && bpm < 2000) audio.bpm = bpm;
 }
+
+/* ---- rand(): the song's own random numbers ------------------------- */
+/* Reproducible: every render starts from the same seed. A voice gets its
+ * own stream, split off the song's when its synth() is made, so it plays
+ * the same however and whenever it is rendered (cm7_rand_split). */
+static uint32_t song_rand = 1;
+__thread uint32_t *cm7_rand_cur;    /* a voice's stream while it renders; NULL: the song's */
+
+static uint32_t rand_step(uint32_t *s)
+{
+    uint32_t x = *s ? *s : 0x6D2B79F5u;  /* xorshift32 */
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    return *s = x;
+}
+
+int32_t cm7_rand(void) { return (int32_t)(rand_step(cm7_rand_cur ? cm7_rand_cur : &song_rand) >> 1); }
+void cm7_srand(uint32_t seed) { *(cm7_rand_cur ? cm7_rand_cur : &song_rand) = seed ? seed : 1; }
+void cm7_rand_reset(void) { song_rand = 1; }
+uint32_t cm7_rand_split(void) { return rand_step(&song_rand) * 2654435761u + 0x9E3779B9u; }
 
 uint32_t cm7_ms(double ms)
 {
-    return (uint32_t)(ms / 1000.0 * audio.bpm / 60.0 * TICKS_PER_BEAT + 0.5);
+    return (uint32_t)(ms / 1000.0 * audio_bpm_now() / 60.0 * TICKS_PER_BEAT + 0.5);
 }
 
 uint32_t cm7_seconds(double s) { return cm7_ms(s * 1000.0); }
 
-void play(sound s)  { song_play(&the_song, s); }
-void layer(sound s) { song_layer(&the_song, s); }
-void rest(uint32_t ticks) { song_rest(&the_song, ticks); }
+void play(sound s)  { if (song_only("play")) song_play(&the_song, s); else sound_free(&s); }
+void layer(sound s) { if (song_only("layer")) song_layer(&the_song, s); else sound_free(&s); }
+void rest(uint32_t ticks) { if (song_only("rest")) song_rest(&the_song, ticks); }
 
 sound cm7_take_song(void) { return song_take(&the_song); }   /* a trailing rest() counts */
 
@@ -226,7 +257,7 @@ void cm7_show_sound(int line, const char *name, sound s)
 {
     float peak = sound_peak(&s);
     show_add(line, name, "%.2f s · peak %.1f dBFS%s", (double)s.length / audio.rate,
-             peak > 0 ? 20 * log10(peak) : -120.0, s.frames > s.length ? " · rings on" : "");
+             peak > 0 ? 20 * log10(peak) : -120.0, sound_frames(&s) > s.length ? " · rings on" : "");
 }
 
 void cm7_show_patch(int line, const char *name, synth_patch p)
