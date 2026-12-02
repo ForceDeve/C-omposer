@@ -362,3 +362,8 @@ chord chord_just(note root, const char *ratios, uint8_t edo);
  * 11ths and neutral thirds want 24, 22, 41 or 72; 5-limit wants 31, 53, 72.
  * An unknown name gives an empty chord and the list on stderr. */
 chord micro_chord(const char *name, uint8_t edo);
+
+/* The chord rebuilt as one of micro_chord()'s kinds on its own root, in
+ * its own tuning (and its root's octave): chord_to_micro(c, "harm7").
+ * The prelude has a to_<kind>() for each: to_harm9, to_neutral, to_utonal... */
+chord chord_to_micro(chord c, const char *kind);

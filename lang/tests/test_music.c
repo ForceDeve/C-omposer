@@ -529,6 +529,12 @@ static void test_qualities_and_micro(void)
     chord bad = micro_chord("C nothing", 31);
     CHECK(bad.count == 0, "unknown microtonal chord: empty");
 
+    /* microtonal qualities: rebuilt on the chord's own root */
+    chord t7 = chord_to_micro(chord_make("C7", 31), "harm7"), w7 = micro_chord("C harm7", 31);
+    CHECK(t7.count == w7.count && !memcmp(t7.notes, w7.notes, w7.count), "to_harm7(C7, 31-EDO) is C harm7");
+    chord tn = chord_to_micro(chord_make("Am/C", 24), "neutral"), wn = micro_chord("A neutral", 24);
+    CHECK(tn.count == wn.count && tn.notes[1] - tn.notes[0] == wn.notes[1] - wn.notes[0], "to_neutral keeps the root A");
+
     /* shimmer: bass, open spread, the 3rd and 4th harmonics on top */
     chord s = chord_shimmer(chord_make("C", 0));
     const note want_s[] = { 60, 67, 76, 79, 84 };

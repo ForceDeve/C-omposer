@@ -869,3 +869,27 @@ chord micro_chord(const char *name, uint8_t edo)
     fprintf(stderr, " (\"C harm7\")\n");
     return c;
 }
+
+/* The chord rebuilt as a named just chord (micro_chord's names) on its own
+ * root, in its own tuning and the root's octave: to_harm7(C7 in 31-EDO) is
+ * C's 4:5:6:7. The root is read as chord_analyze() reads it (else the bass). */
+chord chord_to_micro(chord c, const char *kind)
+{
+    if (!c.count) return c;
+    int e = edo_of(c.edo);
+    chord_info ci;
+    int root = -1;
+    if (chord_analyze(&c, &ci) == 0)
+        for (int i = 0; i < c.count; i++) {
+            int pc = mod(c.notes[i], e);
+            if (mod((int)lround(pc * 12.0 / e), 12) == ci.root && (root < 0 || c.notes[i] < root)) root = c.notes[i];
+        }
+    if (root < 0) {                               /* no reading: the bass */
+        root = c.notes[0];
+        for (int i = 1; i < c.count; i++) if (c.notes[i] < root) root = c.notes[i];
+    }
+    for (size_t i = 0; i < sizeof micro_chords / sizeof *micro_chords; i++)
+        if (kind && !strcmp(kind, micro_chords[i].name)) return chord_just((note)root, micro_chords[i].ratios, c.edo);
+    fprintf(stderr, "to_micro: no chord \"%s\"\n", kind ? kind : "(null)");
+    return c;
+}

@@ -81,6 +81,26 @@ extern float ratio_error(int32_t num, int32_t den, uint8_t edo = 0);
 extern "chord_just" chord just_chord(note root, string ratios, uint8_t edo = 0);
 extern chord micro_chord(string name, uint8_t edo = 0);
 
+/* microtonal qualities: the chord rebuilt on its root as that just chord,
+ * in its own tuning (pick one that has the ratios: 31, 22, 41, 53, 72 ...) */
+extern chord chord_to_micro(chord c, string kind);
+chord to_harm7(chord c)        { return chord_to_micro(c, "harm7"); }
+chord to_harm9(chord c)        { return chord_to_micro(c, "harm9"); }
+chord to_harm11(chord c)       { return chord_to_micro(c, "harm11"); }
+chord to_harm13(chord c)       { return chord_to_micro(c, "harm13"); }
+chord to_utonal(chord c)       { return chord_to_micro(c, "utonal"); }
+chord to_subminor(chord c)     { return chord_to_micro(c, "subminor"); }
+chord to_subminor7(chord c)    { return chord_to_micro(c, "subminor7"); }
+chord to_supermajor(chord c)   { return chord_to_micro(c, "supermajor"); }
+chord to_neutral(chord c)      { return chord_to_micro(c, "neutral"); }
+chord to_neutral7(chord c)     { return chord_to_micro(c, "neutral7"); }
+chord to_septimal_dim(chord c) { return chord_to_micro(c, "septimal_dim"); }
+chord to_undecimal(chord c)    { return chord_to_micro(c, "undecimal"); }
+chord to_just(chord c)         { return chord_to_micro(c, "just"); }
+chord to_just_minor(chord c)   { return chord_to_micro(c, "just_minor"); }
+chord to_just_maj7(chord c)    { return chord_to_micro(c, "just_maj7"); }
+chord to_just_m7(chord c)      { return chord_to_micro(c, "just_m7"); }
+
 extern int32_t wheel_size(wheel w, uint8_t edo);
 extern int32_t wheel_pos(note n, wheel w, uint8_t edo);
 extern note    wheel_note(int32_t pos, wheel w, uint8_t edo);
@@ -288,6 +308,45 @@ extern part pattern(string steps, note n);
 extern part one_note(note n, uint32_t length);
 extern part one_chord(chord c, uint32_t length);
 extern part cm7_audition();
+
+/* ---- Shepard tones: the endless rise ------------------------------ */
+/* Every note of the chord in seven octaves at once, loudest around the
+ * middle of the range and fading to nothing at the top and bottom. The
+ * loudness stays put while the notes move, so stepping the chord up fades
+ * its high octaves out as new low ones come in: after an octave it is
+ * exactly where it started, but it never stops climbing. Transpose it up a
+ * step every pass of loop() and it rises forever. Any tuning. */
+synth_patch shepard_patch() {
+    synth_patch p = patch(PATCH_WARM_PAD);
+    p.osc[0].wave = WAVE_SINE; p.osc[0].unison = 1; p.osc[0].level = 1;
+    p.osc[1].level = 0; p.sub = 0; p.noise = 0;
+    p.filter = FILTER_OFF; p.lfo_filter = 0; p.lfo_pitch = 0; p.drift = 0;
+    p.amp_env.attack = 0.04; p.amp_env.decay = 0.1; p.amp_env.sustain = 1; p.amp_env.release = 0.25;
+    p.velocity_to_amp = 0; p.gain = -12;
+    return p;
+}
+sound shepard(chord c, uint32_t length, synth_patch p) {
+    int e = edo_of(c.edo);
+    int centre = edo_c4(c.edo);
+    sound out;
+    for (int i = 0; i < c.count; i++) {
+        int pc = (c.notes[i] - centre) % e;
+        if (pc < 0) pc = pc + e;
+        for (int k = -3; k <= 3; k++) {
+            int n = centre + pc + k * e;
+            if (n < 0 || n > 255) continue;
+            float x = (n - centre - e * 0.5) / e;            /* octaves from the loudest point */
+            float a = exp(-0.5 * x * x);
+            if (a < 0.005) continue;
+            part pt = part_new(length);
+            part_note_edo(&pt, 0, length, n, c.edo, 100);
+            out = mix(out, sound_gain(synth(p, pt), 20 * log10(a)));
+        }
+    }
+    return out;
+}
+sound shepard(chord c, uint32_t length) { return shepard(c, length, shepard_patch()); }
+sound shepard(note n, uint32_t length) { chord c; chord_add(&c, n); return shepard(c, length); }
 
 /* ---- maths ------------------------------------------------------- */
 

@@ -233,6 +233,51 @@ Named chords (`micro_chord("<root> <name>", edo)`):
 | `just_maj7` `just_m7` | 8:10:12:15, 10:12:15:18 | Pure seventh chords. |
 | `just_sus2` `just_sus4` | 8:9:12, 6:8:9 | Pure suspended chords. |
 
+**Changing a chord's microtonal quality.** Like `to_major` … `to_dim`, but
+the chord is rebuilt on its own root as a just chord, in its own tuning (so
+give it a tuning that has the ratios: `make_chord("C", 31)`):
+
+| Function | Becomes | Music theory |
+|---|---|---|
+| `to_harm7(chord c)`, `to_harm9`, `to_harm11`, `to_harm13` | 4:5:6:7, … 4:5:6:7:9:11:13 | The harmonic series over the root: a dominant chord tuned to nature. |
+| `to_utonal(chord c)` | 1/4:1/5:1/6:1/7 | The harmonic chord upside down: subharmonic, dark. |
+| `to_subminor(chord c)`, `to_subminor7` | 6:7:9, 12:14:18:21 | Darker than minor (7/6 third). |
+| `to_supermajor(chord c)` | 14:18:21 | Brighter than major (9/7 third). |
+| `to_neutral(chord c)`, `to_neutral7` | 18:22:27, 18:22:27:33 | Neither major nor minor (11/9 third): maqam colour. |
+| `to_septimal_dim(chord c)` | 5:6:7 | A consonant diminished triad. |
+| `to_undecimal(chord c)` | 8:11:12 | Suspended on the 11th harmonic. |
+| `to_just(chord c)`, `to_just_minor`, `to_just_maj7`, `to_just_m7` | 4:5:6, 10:12:15, ... | The same chord, purely tuned. |
+| `chord_to_micro(chord c, string kind)` | any `micro_chord` kind | The general form. |
+
+`otonal` (= `harm7`) and the just sus chords (`to_sus2`/`to_sus4` cover them)
+have no separate `to_` function.
+
+### Shepard tones: the endless rise
+
+| Function | Does | Music theory |
+|---|---|---|
+| `shepard(chord c, uint32_t length)`, `shepard(note n, uint32_t length)` | Every note of the chord in seven octaves at once, loudest in the middle of the range and fading out at the top and bottom (sine tones). | The **Shepard tone** (Roger Shepard, 1964): an auditory illusion of a pitch that rises forever. |
+| `shepard(chord c, uint32_t length, synth_patch p)` | The same on your own patch (`shepard_patch()` is the default). | |
+
+The loudness curve is fixed in pitch while the notes move: as you step up,
+the top octaves fade out and new bottom ones fade in, so after a whole
+octave the sound is exactly where it started, but every step sounds higher.
+Pitch has two sides, *which note* (chroma: C, D, E ...) and *how high*
+(height); Shepard tones keep the first and blur the second, so pitch moves
+round a circle that feels like a spiral (Shepard's "pitch helix"). The
+continuous, gliding version is the **Risset glissando**; composers use it
+for endless tension (Risset's *Computer Suite*, Ligeti's *L'escalier du
+diable*, the rising engine of film scores).
+
+```
+chord c = make_chord("Cmaj7", 31);
+void main() { loop_count(31); }          // live: leave it out and it rises forever
+void loop(int pass) {
+    play(shepard(c, 1b));
+    c = c + 1;                           // one step up, every pass
+}
+```
+
 Tips for microtonal music that sounds good:
 - Stay on one family per piece: 7-limit chords in 31-EDO, or neutral chords
   in 24-EDO.
