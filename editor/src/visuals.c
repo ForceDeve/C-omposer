@@ -25,6 +25,7 @@ struct Visuals {
     float          intensity;        /* 0.1 .. 1 */
     float         *mono;             /* only while a visualizer is on */
     guint          frames, rate;
+    guint64        stream_base;      /* live play: frames let go from the front of mono */
     gint64         play_start;       /* 0 = not playing */
     guint          tick;
     float          bands[BANDS];     /* smoothed 0..1 */
@@ -100,6 +101,7 @@ void visuals_set_audio(Visuals *v, const float *l, const float *r, guint frames,
 {
     g_clear_pointer(&v->mono, g_free);
     v->frames = 0;
+    v->stream_base = 0;
     if (!visuals_wants_audio(v) || !frames) return;
     v->mono = g_new(float, frames);
     for (guint i = 0; i < frames; i++) v->mono[i] = (l[i] + r[i]) * 0.5f;
@@ -156,7 +158,7 @@ static gboolean analyse(Visuals *v)
     gboolean playing = FALSE;
     if (v->play_start && v->mono) {
         double t = (now - v->play_start) / 1e6;
-        long pos = (long)(t * v->rate);
+        long pos = (long)(t * v->rate) - (long)v->stream_base;
         if (pos < (long)v->frames) {
             playing = TRUE;
             static float re[FFT_N], im[FFT_N];
@@ -239,6 +241,35 @@ void visuals_play_started(Visuals *v)
 void visuals_play_stopped(Visuals *v)
 {
     v->play_start = 0;            /* the tick keeps running until things settle */
+}
+
+#define STREAM_KEEP_S 60          /* live play: seconds of audio kept for the analysis */
+
+void visuals_stream_start(Visuals *v, guint rate)
+{
+    g_clear_pointer(&v->mono, g_free);
+    v->frames = 0;
+    v->stream_base = 0;
+    v->rate = rate;
+    if (!visuals_wants_audio(v)) return;
+    v->mono = g_new0(float, (gsize)rate * STREAM_KEEP_S);
+    v->play_start = g_get_monotonic_time();
+    v->last_frame = 0;
+    if (!v->tick) v->tick = gtk_widget_add_tick_callback(v->view, on_tick, v, NULL);
+}
+
+void visuals_stream_push(Visuals *v, const float *l, const float *r, guint frames)
+{
+    if (!v->mono || !v->play_start) return;
+    guint cap = v->rate * STREAM_KEEP_S;
+    if (v->frames + frames > cap) {               /* slide: keep the last part */
+        guint drop = v->frames + frames - cap;
+        if (drop > v->frames) drop = v->frames;
+        memmove(v->mono, v->mono + drop, (v->frames - drop) * sizeof *v->mono);
+        v->frames -= drop;
+        v->stream_base += drop;
+    }
+    for (guint i = 0; i < frames && v->frames < cap; i++) v->mono[v->frames++] = (l[i] + r[i]) * 0.5f;
 }
 
 /* ------------------------------------------------------------------ */

@@ -145,26 +145,39 @@ void ctx_init(Ctx *x, Program *p)
 
 void ctx_free(Ctx *x) { free(x->stack); x->stack = NULL; free(x->memo); x->memo = NULL; x->nmemo = 0; }
 
-/* one context per thread per program (voices are called on render threads) */
-static __thread Ctx *tls_ctx;
-static __thread Program *tls_prog;
+/* A few contexts per thread, most recent first: render threads play the
+ * voices of several programs at once (live play runs its own copy of the
+ * song while the editor renders //viz panels from another). */
+#define CTX_CACHE 4
+static __thread Ctx *tls_ctx[CTX_CACHE];
 
 Ctx *ctx_current(Program *p)
 {
-    if (tls_ctx && tls_prog == p && tls_ctx->serial == p->serial) return tls_ctx;
-    if (tls_ctx) { ctx_free(tls_ctx); free(tls_ctx); }
-    tls_ctx = malloc(sizeof *tls_ctx);
-    if (!tls_ctx) abort();
-    ctx_init(tls_ctx, p);
-    tls_prog = p;
-    return tls_ctx;
+    Ctx *x = tls_ctx[0];
+    if (x && x->prog == p && x->serial == p->serial) return x;
+    int i;
+    for (i = 1; i < CTX_CACHE; i++) {
+        x = tls_ctx[i];
+        if (x && x->prog == p && x->serial == p->serial) break;
+    }
+    if (i == CTX_CACHE) {                       /* a new one, in place of the oldest */
+        i = CTX_CACHE - 1;
+        if (tls_ctx[i]) { ctx_free(tls_ctx[i]); free(tls_ctx[i]); }
+        x = malloc(sizeof *x);
+        if (!x) abort();
+        ctx_init(x, p);
+    }
+    memmove(tls_ctx + 1, tls_ctx, (size_t)i * sizeof *tls_ctx);
+    tls_ctx[0] = x;
+    return x;
 }
 
 void ctx_forget_thread(void)
 {
-    if (tls_ctx) { ctx_free(tls_ctx); free(tls_ctx); }
-    tls_ctx = NULL;
-    tls_prog = NULL;
+    for (int i = 0; i < CTX_CACHE; i++) {
+        if (tls_ctx[i]) { ctx_free(tls_ctx[i]); free(tls_ctx[i]); }
+        tls_ctx[i] = NULL;
+    }
 }
 
 /* ------------------------------------------------------------------ */

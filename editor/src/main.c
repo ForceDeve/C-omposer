@@ -927,6 +927,46 @@ static void play_rendered(gboolean ok, const char *out, const char *path, gpoint
     job_free(j);
 }
 
+/* Live play: what the runner says while the song plays. */
+static void live_event(RunnerLiveEvent ev, const char *text, const float *l, const float *r, guint frames, gpointer data)
+{
+    Job *j = data;
+    Doc *d = j->d;
+    Visuals *vis = composer_editor_visuals(d->editor);
+    switch (ev) {
+    case RUNNER_LIVE_OUTPUT:
+        output_append(d->w, text);
+        break;
+    case RUNNER_LIVE_STARTED: {
+        composer_editor_set_busy(d->editor, NULL);
+        load_info(d, j->function, j->path, TRUE);
+        composer_editor_set_playing(d->editor, j->function);
+        visuals_stream_start(vis, audio.rate);
+        char *msg = g_strdup_printf("Playing %s() live", j->function);
+        set_status(d->w, msg);
+        g_free(msg);
+        break;
+    }
+    case RUNNER_LIVE_AUDIO:
+        visuals_stream_push(vis, l, r, frames);
+        break;
+    case RUNNER_LIVE_FAILED:
+        composer_editor_set_busy(d->editor, NULL);
+        set_status(d->w, "Run failed — see Output");
+        break;
+    case RUNNER_LIVE_ENDED: {
+        composer_editor_set_busy(d->editor, NULL);
+        const char *playing = composer_editor_playing(d->editor);
+        if (playing && !strcmp(playing, j->function)) {
+            composer_editor_set_playing(d->editor, NULL);
+            set_status(d->w, NULL);
+        }
+        visuals_play_stopped(vis);
+        break;
+    }
+    }
+}
+
 static void play_built(gboolean ok, const char *log, gpointer data)
 {
     Job *j = data;
@@ -940,8 +980,17 @@ static void play_built(gboolean ok, const char *log, gpointer data)
     }
     char *file = g_strdup_printf("play_%s.wav", j->function);
     char *path = g_build_filename(runner_dir(d->runner), file, NULL);
+    g_free(file);
+    /* live: it renders while it plays, so it starts at once */
+    stop_all(d->w);
+    composer_editor_set_busy(d->editor, j->function);
+    g_free(j->path);
+    j->path = path;
+    char *err = NULL;
+    if (runner_live(d->runner, j->function, path, live_event, j, job_free, &err)) return;
+    output_append(d->w, err);                   /* no live audio here: render, then play the file */
+    g_free(err);
     runner_render(d->runner, j->function, path, play_rendered, j, job_free);
-    g_free(file); g_free(path);
 }
 
 /* ▶ next to a function (or Run in interpreter mode: main). */
@@ -1645,7 +1694,7 @@ static Window *window_new(GtkApplication *app)
     gtk_widget_add_css_class(runbox, "linked");
     w->play_button = gtk_button_new_from_icon_name("media-playback-start-symbolic");
     gtk_actionable_set_action_name(GTK_ACTIONABLE(w->play_button), "win.run");
-    gtk_widget_set_tooltip_text(w->play_button, "Run main() live in the interpreter (F5)\n//viz panels and ▶ buttons stay live as you type");
+    gtk_widget_set_tooltip_text(w->play_button, "Play main() live (F5): it starts at once and sounds exactly like the compiled file\n//viz panels and ▶ buttons stay live as you type");
     w->build_button = gtk_button_new_from_icon_name("composer-hammer-symbolic");
     gtk_actionable_set_action_name(GTK_ACTIONABLE(w->build_button), "win.build");
     gtk_widget_set_tooltip_text(w->build_button, "Compile the song to an audio file and play it (Ctrl+B)\nAsks where the first time; ☰ → Export as… to change");

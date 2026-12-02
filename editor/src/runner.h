@@ -35,6 +35,21 @@ void runner_render(Runner *r, const char *function, const char *path,
  * directory, and in the scratch directory for exports elsewhere. */
 char *runner_info_prefix(Runner *r, const char *path);
 
+/* Live play: `function` of the last successful build (main(): then its
+ * loop() passes, until loop_count() or ■) renders while it plays, so it
+ * starts at once; the samples are the ones compiling it would write.
+ * //show and //midi info goes where a render of info_path would leave it.
+ * Events come on the main thread: OUTPUT (printf, errors), STARTED (sound
+ * is coming out), AUDIO (what was just played, for the visualizer),
+ * FAILED, ENDED (always last). */
+typedef enum { RUNNER_LIVE_OUTPUT, RUNNER_LIVE_STARTED, RUNNER_LIVE_AUDIO, RUNNER_LIVE_FAILED, RUNNER_LIVE_ENDED } RunnerLiveEvent;
+typedef void (*RunnerLiveCb)(RunnerLiveEvent ev, const char *text, const float *l, const float *r,
+                             guint frames, gpointer data);
+/* free_data releases data after the last event (also when stopped or the runner goes first). */
+gboolean runner_live(Runner *r, const char *function, const char *info_path, RunnerLiveCb cb, gpointer data,
+                     GDestroyNotify free_data, char **error);
+gboolean runner_live_playing(Runner *r);
+
 /* Play an audio file (stops anything already playing). */
 gboolean runner_play(Runner *r, const char *path, RunnerPlayDone done, gpointer data, char **error);
 void     runner_stop(Runner *r);

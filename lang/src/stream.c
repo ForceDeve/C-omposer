@@ -1020,8 +1020,39 @@ typedef struct {
     sedge  **e;               /* a reader per part taken so far */
     int64_t *at;
     int      ne, cap;
+    sinst  **kept;            /* parts kept whole (keep), oldest first */
+    int      nkept, capkept;
     float    tl[CHUNK], tr[CHUNK];
 } tl_st;
+
+/* Kept parts let a part played again replay; past this many frames of
+ * them, the oldest are let go (about 10 minutes of audio, 230 MB). */
+#define KEEP_FRAMES ((int64_t)48000 * 600)
+
+static void tl_keep(tl_st *st, sinst *C)
+{
+    for (int i = 0; i < st->nkept; i++) if (st->kept[i] == C) return;   /* reused: kept already */
+    if (st->nkept == st->capkept) {
+        int cap = st->capkept ? st->capkept * 2 : 16;
+        sinst **k = realloc(st->kept, (size_t)cap * sizeof *k);
+        if (!k) return;
+        st->kept = k;
+        st->capkept = cap;
+    }
+    st->kept[st->nkept++] = C;
+    int64_t total = 0;
+    for (int i = 0; i < st->nkept; i++) total += st->kept[i]->pos;
+    while (st->nkept > 1 && total > KEEP_FRAMES) {
+        sinst *old = st->kept[0];
+        memmove(st->kept, st->kept + 1, (size_t)(st->nkept - 1) * sizeof *st->kept);
+        st->nkept--;
+        pthread_mutex_lock(&old->m);
+        total -= old->pos;
+        old->keep = false;
+        trim(old);                                /* what its readers are past goes now */
+        pthread_mutex_unlock(&old->m);
+    }
+}
 
 static int64_t tl_avail(sinst *I)
 {
@@ -1065,7 +1096,12 @@ static void tl_take(sinst *I, tl_st *st)
         st->ne++;
         sinst *C = attach(I->S, p->part[k].n, e);
         if (!C) { fail(I); break; }
-        if (p->keep) { pthread_mutex_lock(&C->m); C->keep = true; pthread_mutex_unlock(&C->m); }
+        if (p->keep) {
+            pthread_mutex_lock(&C->m);
+            C->keep = true;
+            pthread_mutex_unlock(&C->m);
+            tl_keep(st, C);
+        }
     }
     pthread_mutex_unlock(&p->m);
 }
@@ -1118,6 +1154,7 @@ static void tl_stop(sinst *I, void *vst)
     for (int k = 0; k < st->ne; k++) free(st->e[k]);
     free(st->e);
     free(st->at);
+    free(st->kept);
 }
 
 static void tl_drop(snode *n)

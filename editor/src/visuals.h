@@ -26,6 +26,10 @@ gboolean visuals_wants_audio(Visuals *v);
 void visuals_set_audio(Visuals *v, const float *l, const float *r, guint frames, guint rate);
 void visuals_play_started(Visuals *v);
 void visuals_play_stopped(Visuals *v);
+/* Live play: the audio arrives as it is played. start: sound is coming out
+ * now; push: the next frames played (kept for the last minute). */
+void visuals_stream_start(Visuals *v, guint rate);
+void visuals_stream_push(Visuals *v, const float *l, const float *r, guint frames);
 
 /* Called from the text view's below-text layer (buffer coordinates). */
 void visuals_snapshot(Visuals *v, GtkSnapshot *snapshot, const graphene_rect_t *visible);

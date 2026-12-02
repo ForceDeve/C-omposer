@@ -25,6 +25,7 @@ add_library(composer_core STATIC
         src/language.c
         src/theme.c
         src/runner.c
+        src/audio_out.c
         src/settings.c
         src/sighelp.c
         src/sidebar.c
@@ -55,6 +56,12 @@ target_link_libraries(test_tabs PRIVATE composer_core)
 # Opens a song in the editor, waits for live renders, saves a PNG (needs a display).
 add_executable(screenshot tests/screenshot.c)
 target_link_libraries(screenshot PRIVATE composer_core)
+
+# Live play end to end: starts at once, the speakers get the compiled
+# file's exact samples, ■ stops it (no display or sound card needed).
+add_executable(test_live tests/test_live.c)
+target_link_libraries(test_live PRIVATE composer_core)
+target_compile_definitions(test_live PRIVATE COMPOSER_TEMPLATE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/templates")
 
 # What the "." popup offers, typed into the real editor (needs a display).
 add_executable(test_completion tests/test_completion.c)
