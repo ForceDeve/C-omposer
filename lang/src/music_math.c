@@ -485,3 +485,307 @@ chord chord_shimmer(chord c)
     sort_notes(&out);
     return out;
 }
+
+/* ------------------------------------------------------------------ */
+/*  walks: chord and note paths on the Tonnetz                         */
+/* ------------------------------------------------------------------ */
+/* A move string is read once into a flat list of steps:
+ *
+ *   chords:  P L R  (S = LPR slide, N = RLP, H = LPL hexatonic pole)
+ *   notes:   5 (fifth)  M (major third)  m (minor third)
+ *   both:    "3R" repeat, "(PL)" group, "-x" backwards, spaces ignored
+ *
+ * Backwards reverses a group's order and, for notes, flips each step's
+ * direction; P, L, R, S, N and H undo themselves, so "-P" is "P". */
+
+#define WALK_MAX 4096
+
+typedef struct { char kind; signed char dir; } walk_step;
+typedef struct { const char *src, *at; bool notes; walk_step *out; int n; bool bad; } walk_reader;
+
+static void walk_error(walk_reader *r, const char *what)
+{
+    if (!r->bad) fprintf(stderr, "walk: %s in \"%s\" (at \"%s\")\n", what, r->src, r->at);
+    r->bad = true;
+}
+
+static void walk_skip(walk_reader *r)
+{
+    while (*r->at == ' ' || *r->at == ',' || *r->at == '|' || *r->at == '\t') r->at++;
+}
+
+static void walk_seq(walk_reader *r, bool inner);
+
+static void walk_item(walk_reader *r)
+{
+    bool back = false;
+    if (*r->at == '-') { back = true; r->at++; }
+    int count = 1;
+    if (*r->at >= '0' && *r->at <= '9') {
+        const char *d = r->at;
+        int v = 0;
+        while (*r->at >= '0' && *r->at <= '9' && v < 100000) v = v * 10 + (*r->at++ - '0');
+        bool counted = *r->at == '(' || (*r->at && strchr(r->notes ? "Mm" : "PLRSNHplrsnh", *r->at));
+        if (!counted) {                               /* a bare number: only "5", the fifth */
+            if (!r->notes || r->at - d != 1 || *d != '5') {
+                r->at = d;
+                walk_error(r, r->notes ? "a count must come right before a move or a group (two fifths: \"5 5\" or \"2(5)\")"
+                                       : "a count must come right before a move or a group");
+                return;
+            }
+            if (r->n >= WALK_MAX) { walk_error(r, "too many steps"); return; }
+            r->out[r->n++] = (walk_step){ '5', (signed char)(back ? -1 : 1) };
+            return;
+        }
+        count = v;
+    }
+    int from = r->n;
+    if (*r->at == '(') {
+        r->at++;
+        walk_seq(r, true);
+        if (r->bad) return;
+        if (*r->at != ')') { walk_error(r, "missing ')'"); return; }
+        r->at++;
+    } else {
+        char k = *r->at;
+        if (!r->notes && k >= 'a' && k <= 'z') k = (char)(k - 'a' + 'A');
+        if (!k || !strchr(r->notes ? "Mm" : "PLRSNH", k)) {
+            walk_error(r, r->notes ? "a note move is 5, M or m" : "a chord move is P, L, R, S, N or H");
+            return;
+        }
+        r->at++;
+        if (r->n >= WALK_MAX) { walk_error(r, "too many steps"); return; }
+        r->out[r->n++] = (walk_step){ k, 1 };
+    }
+    if (back)                                         /* reversed, each step flipped */
+        for (int i = from, j = r->n - 1; i <= j; i++, j--) {
+            walk_step t = r->out[i];
+            r->out[i] = r->out[j];
+            r->out[j] = t;
+            r->out[i].dir = (signed char)-r->out[i].dir;
+            if (i != j) r->out[j].dir = (signed char)-r->out[j].dir;
+        }
+    int len = r->n - from;
+    if (count == 0) { r->n = from; return; }
+    if ((long)len * count > WALK_MAX - from) { walk_error(r, "too many steps"); return; }
+    for (int k = 1; k < count; k++)
+        for (int i = 0; i < len; i++) r->out[r->n++] = r->out[from + i];
+}
+
+static void walk_seq(walk_reader *r, bool inner)
+{
+    for (walk_skip(r); *r->at && !(inner && *r->at == ')') && !r->bad; walk_skip(r)) {
+        if (*r->at == ')') { walk_error(r, "')' without '('"); return; }
+        walk_item(r);
+    }
+}
+
+static int walk_read(const char *moves, bool notes, walk_step *out)
+{
+    walk_reader r = { .src = moves ? moves : "", .at = moves ? moves : "", .notes = notes, .out = out };
+    walk_seq(&r, false);
+    return r.bad ? -1 : r.n;
+}
+
+/* The triad inside a chord: the chord itself if it is one, else the first
+ * note (from the bass) with a perfect fifth and a major or minor third
+ * above it, so C7's triad is C E G and its Bb rides along. */
+static bool walk_triad(const chord *c, triad *t)
+{
+    if (read_triad(c, t)) return true;
+    int pcs[CHORD_MAX], n = classes(c, pcs), e = edo_of(c->edo), f = edo_fifth(c->edo);
+    int M = major_third(e, f), m = minor_third(e, f);
+    for (int i = 0; i < c->count; i++) {
+        int root = pc_of(c->notes[i], e);
+        bool has5 = false, hasM = false, hasm = false;
+        for (int j = 0; j < n; j++) {
+            int d = mod(pcs[j] - root, e);
+            has5 |= d == f;
+            hasM |= d == M;
+            hasm |= d == m;
+        }
+        if (has5 && (hasM || hasm)) {
+            t->root = root;
+            t->major = hasM;
+            t->third = mod(root + (hasM ? M : m), e);
+            t->fifth = mod(root + f, e);
+            return true;
+        }
+    }
+    return false;
+}
+
+static chord triad_move(chord c, const triad *t, char k)
+{
+    int e = edo_of(c.edo), f = edo_fifth(c.edo);
+    switch (k) {
+    case 'P': return shift_class(c, t->third, t->major ? -edo_chromatic(c.edo) : edo_chromatic(c.edo));
+    case 'L': return t->major ? shift_class(c, t->root, -semitone(e, f)) : shift_class(c, t->fifth, semitone(e, f));
+    case 'R': return t->major ? shift_class(c, t->fifth, whole_tone(e, f)) : shift_class(c, t->root, -whole_tone(e, f));
+    }
+    return c;
+}
+
+static chord walk_PLR(chord c, char k)
+{
+    triad t;
+    if (!read_triad(&c, &t)) return c;               /* not a major or minor triad: stays */
+    return triad_move(c, &t, k);
+}
+
+/* The root of three notes stacked in thirds (major, minor, diminished ...):
+ * the one the others sit closest above. */
+static int stack_root(const chord *c)
+{
+    int e = edo_of(c->edo), best = -1, best_span = INT_MAX;
+    for (int i = 0; i < c->count; i++) {
+        int r = pc_of(c->notes[i], e), span = 0;
+        for (int j = 0; j < c->count; j++) { int d = mod(c->notes[j] - r, e); if (d > span) span = d; }
+        if (span < best_span) { best_span = span; best = r; }
+    }
+    return best;
+}
+
+static chord walk_move(chord c, char k)
+{
+    switch (k) {
+    case 'S': return walk_PLR(walk_PLR(walk_PLR(c, 'L'), 'P'), 'R');
+    case 'N': return walk_PLR(walk_PLR(walk_PLR(c, 'R'), 'L'), 'P');
+    case 'H': return walk_PLR(walk_PLR(walk_PLR(c, 'L'), 'P'), 'L');
+    }
+    return walk_PLR(c, k);
+}
+
+static bool same_classes(const chord *a, const chord *b)
+{
+    int pa[CHORD_MAX], pb[CHORD_MAX], na = classes(a, pa), nb = classes(b, pb);
+    if (na != nb) return false;
+    for (int i = 0; i < na; i++) {
+        bool found = false;
+        for (int j = 0; j < nb; j++) found |= pa[i] == pb[j];
+        if (!found) return false;
+    }
+    return true;
+}
+
+static bool in_key(const chord *c, const scale *key)
+{
+    for (int i = 0; i < c->count; i++) if (!scale_has(key, c->notes[i])) return false;
+    return true;
+}
+
+/* walk_safe's step: the move if it stays in the key; else the key's chord
+ * (same size, stacked in thirds) nearest to where the move was heading,
+ * never the chord it started from; ties go to the smaller voice motion. */
+static chord safe_move(chord c, char k, const scale *key)
+{
+    chord want = walk_move(c, k);
+    if (in_key(&want, key) && !same_classes(&want, &c)) return want;
+    int pcs[CHORD_MAX], size = classes(&want, pcs), degrees = scale_size(key);
+    if (size < 3) size = 3;
+    if (size > degrees) size = degrees;
+    chord best = c;
+    int best_d = INT_MAX, best_m = INT_MAX;
+    for (int d = 0; d < degrees; d++) {
+        chord cand = chord_from_scale(key, d, size);
+        if (same_classes(&cand, &c)) continue;
+        int dist = chord_distance(&want, &cand, WHEEL_CHROMATIC);
+        int motion = chord_distance(&c, &cand, WHEEL_CHROMATIC);
+        if (dist < 0) continue;
+        if (dist < best_d || (dist == best_d && motion < best_m)) { best = cand; best_d = dist; best_m = motion; }
+    }
+    return best_d == INT_MAX ? c : chord_lead(c, best);
+}
+
+chord chord_walk_ex(chord c, const char *moves, const scale *key, bool safe, int steps, bool stepped)
+{
+    static _Thread_local walk_step path[WALK_MAX];
+    if (key && edo_of(key->edo) != edo_of(c.edo)) c = chord_to_edo(c, key->edo);
+    int n = walk_read(moves, false, path);
+    if (n <= 0) return c;
+    if (!stepped) steps = n;
+    bool back = steps < 0;
+    long todo = back ? -(long)steps : steps;
+    int e = edo_of(c.edo);
+
+    /* The triad is found once, and the walk keeps track of it: the moves act
+     * on it, and the other notes (sevenths, ninths ...) keep their interval
+     * above its root, each moving the shortest way (C7 -L-> Em7, -P-> Cm7).
+     * Re-reading every step could pick another triad (Am7 is also C6). */
+    triad t;
+    chord tri = c;
+    int ext_iv[CHORD_MAX], next = 0;
+    note ext[CHORD_MAX], ext_home[CHORD_MAX];
+    if (c.count > 3 && walk_triad(&c, &t)) {
+        tri.count = 0;
+        for (int i = 0; i < c.count; i++) {
+            int pc = pc_of(c.notes[i], e);
+            if (pc == t.root || pc == t.third || pc == t.fifth) tri.notes[tri.count++] = c.notes[i];
+            else { ext[next] = ext_home[next] = c.notes[i]; ext_iv[next++] = mod(pc - t.root, e); }
+        }
+    }
+    long home = 0;
+    for (int i = 0; i < tri.count; i++) home += tri.notes[i];
+    int home_count = tri.count ? tri.count : 1;
+
+    for (long i = 0; i < todo; i++) {
+        char k = back ? path[n - 1 - i % n].kind : path[i % n].kind;
+        tri = safe && key ? safe_move(tri, k, key) : walk_move(tri, k);
+        /* Small steps can add up: the circle of fifths ("LR") comes home an
+         * octave down. Past half an octave from home, the outermost voice
+         * goes an octave back (a new inversion), so the walk keeps its
+         * register forever. */
+        for (int guard = 0; guard < 2 * CHORD_MAX && tri.count; guard++) {
+            long sum = 0;
+            for (int j = 0; j < tri.count; j++) sum += tri.notes[j];
+            long drift = sum * home_count - home * tri.count;        /* mean drift, scaled */
+            if (2 * labs(drift) <= (long)e * tri.count * home_count) break;
+            int at = drift > 0 ? tri.count - 1 : 0, to = tri.notes[at] + (drift > 0 ? -e : e);
+            if (to < 0 || to > 255) break;
+            tri.notes[at] = (note)to;
+            sort_notes(&tri);
+        }
+        if (!next) continue;
+        int root = stack_root(&tri);                  /* extensions follow the root */
+        for (int j = 0; j < next; j++) {
+            int x = nearest(ext[j], mod(root + ext_iv[j], e), e);
+            while (2 * (x - ext_home[j]) > e && x - e >= 0) x -= e;    /* each near its own home */
+            while (2 * (ext_home[j] - x) > e && x + e <= 255) x += e;
+            ext[j] = safe && key ? note_snap((note)x, key) : (note)x;
+        }
+    }
+    c = tri;
+    for (int j = 0; j < next; j++) {
+        bool dup = false;
+        for (int q = 0; q < c.count; q++) dup |= c.notes[q] == ext[j];
+        if (!dup && c.count < CHORD_MAX) c.notes[c.count++] = ext[j];
+    }
+    sort_notes(&c);
+    return c;
+}
+
+chord chord_walk(chord c, const char *moves) { return chord_walk_ex(c, moves, NULL, false, 0, false); }
+
+note note_walk_ex(note n, const char *moves, uint8_t edo, const scale *key, bool safe, int steps, bool stepped)
+{
+    static _Thread_local walk_step path[WALK_MAX];
+    if (key) edo = key->edo;
+    int e = edo_of(edo), f = edo_fifth(edo), cnt = walk_read(moves, true, path);
+    if (cnt <= 0) return n;
+    if (!stepped) steps = cnt;
+    bool back = steps < 0;
+    long todo = back ? -(long)steps : steps;
+    int lo = (int)n - e / 2, x = n;                   /* within half an octave of the start */
+    for (long i = 0; i < todo; i++) {
+        walk_step s = back ? path[cnt - 1 - i % cnt] : path[i % cnt];
+        int dir = back ? -s.dir : s.dir;
+        int size = s.kind == '5' ? f : s.kind == 'M' ? major_third(e, f) : minor_third(e, f);
+        x += dir * size;
+        while (x < lo) x += e;
+        while (x >= lo + e) x -= e;
+        if (safe && key) x = note_snap((note)(x < 0 ? 0 : x > 255 ? 255 : x), key);
+    }
+    return (note)(x < 0 ? 0 : x > 255 ? 255 : x);
+}
+
+note note_walk(note n, const char *moves, uint8_t edo) { return note_walk_ex(n, moves, edo, NULL, false, 0, false); }

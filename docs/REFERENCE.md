@@ -198,6 +198,72 @@ fifth gets one.
 | `chord_common(const chord *a, const chord *b)` | Pitch classes shared (C and Am: 2). | Common tones: why some progressions feel smooth. |
 | `distance(chord a, chord b, wheel w = WHEEL_CHROMATIC)` (also `chord_distance`) | Least total movement turning a into b, in steps (C → Am = 2, C → G = 3, C → F# = 6). | Voice-leading distance: parsimonious voice leading. |
 
+### Walks on the Tonnetz: progressions that move but don't climb
+
+The **Tonnetz** ("tone network") lays notes on a triangular grid: across,
+each note is a fifth from the next; the two diagonals are major and minor
+thirds. Every major and minor triad is a triangle, and each triangle shares
+an edge (two notes) with three others. Flipping across those edges moves one
+voice by a step and gives the three **neo-Riemannian** moves:
+
+| Move | Flips | C goes to | Moves one voice |
+|---|---|---|---|
+| `P` parallel | across C–G | Cm | the third, a semitone |
+| `L` leading-tone | across E–G | Em | the root down a semitone |
+| `R` relative | across C–E | Am | the fifth up a tone |
+| `S` slide (= LPR) | | C♯m | |
+| `N` (= RLP) | | Fm | |
+| `H` hexatonic pole (= LPL) | | A♭m | |
+
+A path is a string: `"P L R"`; `"3R"` repeats; `"(PL)"` groups; `-` walks a
+move or group backwards (`"-(PL)"` is L then P). P, L, R, S, N and H each
+undo themselves, so `-P` is just `P`; `-` matters on groups and paths.
+Spaces and commas are ignored.
+
+Every move changes only the voices that must move, by the smallest step,
+so a walk **changes colour without climbing**. Repeating a path walks a
+cycle that comes home in the same register:
+
+| Path | Cycle | |
+|---|---|---|
+| `"PL"` | C Cm A♭ A♭m E Em (6) | hexatonic cycle: around by major thirds, dramatic, filmic |
+| `"PR"` | C Cm E♭ E♭m F♯ F♯m A Am (8) | octatonic cycle: around by minor thirds |
+| `"LR"` | all 24 major and minor chords | the circle of fifths, alternating major/minor |
+
+| Function | Does | Music theory |
+|---|---|---|
+| `walk(chord c, string moves)` | The chord at the end of the path. | A progression as a path through harmonic space. |
+| `walk(chord c, string moves, int steps)` | The path repeated round, stopped after `steps` moves; negative goes backwards. | Made for `loop(int pass)`: `walk(C, "PL", pass)` cycles forever without climbing. |
+| `walk(chord c, string moves, scale key[, int steps])` | The moves as written; chords that leave the key are fine (in the key's tuning). | **Borrowing** (modal mixture): C → P → Cm in C major is the minor world borrowed from C minor. |
+| `walk_safe(chord c, string moves, scale key[, int steps])` | Stays in the key: a move that would leave it goes to the key's chord nearest to where the move was heading, never staying put. | Diatonic harmony. In C major, P from C gives Em. |
+| `walk(note n, string moves[, int steps, uint8_t edo])`, `note_walk(n, moves, edo)` | Note walks: `5` a fifth, `M` a major third, `m` a minor third (`-` for down). The note stays within half an octave of where it started. | Melodies and bass lines on the Tonnetz: `"5 5 5"` walks the circle of fifths. |
+| `walk(note n, string moves, scale key[, int steps])`, `walk_safe(...)` | With a key; `walk_safe` snaps every step into it. | |
+
+```
+chord C = make_chord("C");
+void loop(int pass) {
+    play(synth(PATCH_WARM_PAD, one_chord(walk(C, "PL", pass), 2b)));   // C Cm Ab Abm E Em C ...
+}
+```
+
+Things to know:
+- Moves act on the major or minor triad in a chord. Sevenths and other
+  extensions keep their interval above the root: C7 goes to Cm7 (P), Em7
+  (L), C♯m7 (S), and round the whole circle of fifths (`"LR"`, 24 steps) it
+  passes D7, E7, F♯7 ... and comes home as C7. A chord with no major or
+  minor triad (diminished, augmented, sus) stays where it is under `walk`.
+- Small steps can add up (the circle of fifths would come home an octave
+  lower), so when the chord drifts half an octave from where the walk began,
+  its outermost voice moves an octave back, like a new inversion. A walk
+  keeps its register forever.
+- In a 7-note key the chords don't alternate major/minor all the way round
+  (the diminished chord breaks the pattern), so a two-move path like `"LR"`
+  under `walk_safe` can settle into going back and forth between two
+  chords (in C major: B° ↔ Dm).
+- In other tunings the moves use the tuning's own thirds. In 31-EDO the
+  cycles don't quite close: `"PL"` comes back one step (a diesis) lower
+  each time round. That's a **comma pump**, a famous microtonal effect.
+
 ## 10. Just intonation and microtonal chords
 
 Just intonation builds chords from **whole-number frequency ratios**. Their

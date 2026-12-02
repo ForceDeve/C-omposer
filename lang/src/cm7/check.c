@@ -1470,6 +1470,8 @@ static Code *call_named(C *c, Pos pos, const char *name, Code **args, int n, boo
     Func *f = pick(s->f, args, n, &amb);
     if (!f) {
         if (quiet) return NULL;
+        for (int i = 0; i < n; i++)                   /* an argument already failed: said once */
+            if (args[i]->p2 == &bad_marker) return bad(c, pos);
         char have[300];
         describe_args(args, n, have, sizeof have);
         if (!s->f->next_overload) {

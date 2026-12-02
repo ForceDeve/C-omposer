@@ -529,6 +529,47 @@ static void test_qualities_and_micro(void)
     chord bad = micro_chord("C nothing", 31);
     CHECK(bad.count == 0, "unknown microtonal chord: empty");
 
+    /* walks on the Tonnetz */
+    {
+        chord C = chord_make("C", 0), w;
+        bool closes = true;
+        w = chord_walk_ex(C, "PL", NULL, false, 6, true);
+        closes = !memcmp(w.notes, C.notes, 3) && w.count == 3;
+        CHECK(closes, "PL six times: back on C, same register");
+        NAME(chord_walk(C, "PL"), "Ab/C");
+        w = chord_walk_ex(chord_walk(C, "PL"), "PL", NULL, false, -2, true);
+        CHECK(!memcmp(w.notes, C.notes, 3), "two steps back undo PL");
+        NAME(chord_walk(C, "S"), "C#m");
+        NAME(chord_walk(C, "N"), "Fm/C");
+        chord h = chord_walk(C, "H");
+        CHECK(chord_root(&h) == 8, "H: C -> Abm");
+        NAME(chord_walk(C, "-(PL)"), "E/B");
+        chord c7 = chord_walk(chord_make("C7", 0), "P");
+        NAME(c7, "Cm7");
+        NAME(chord_walk(chord_make("C7", 0), "S"), "C#m7");
+        chord c24 = chord_walk_ex(chord_make("C7", 0), "LR", NULL, false, 24, true);
+        CHECK(c24.count == 4 && chord_root(&c24) == 0 && c24.notes[0] >= 55 && c24.notes[3] <= 72,
+              "C7 round the circle of fifths: C7 again, in its register");
+        int lo = 255, hi = 0;
+        for (int i = 0; i <= 240; i++) {
+            chord x = chord_walk_ex(C, "LR", NULL, false, i, true);
+            if (x.notes[0] < lo) lo = x.notes[0];
+            if (x.notes[x.count - 1] > hi) hi = x.notes[x.count - 1];
+        }
+        CHECK(lo >= 53 && hi <= 67, "LR ten times round never climbs (%d..%d)", lo, hi);
+        chord m9 = chord_make("Cmaj9", 0), m9w = chord_walk_ex(m9, "PL", NULL, false, 6, true);
+        CHECK(m9w.count == m9.count && !memcmp(m9w.notes, m9.notes, m9.count), "Cmaj9 round PL: home exactly");
+        scale key = { .root = 60, .mode = IONIAN, .kind = SCALE_MAJOR };
+        chord sp = chord_walk_ex(C, "P", &key, true, 0, false);
+        NAME(sp, "Em/B");
+        NAME(chord_walk_ex(C, "P", &key, false, 0, false), "Cm");
+        CHECK(note_walk_ex(60, "5", 0, NULL, false, 12, true) == 60, "twelve fifths: back on C4");
+        CHECK(note_walk(60, "5", 0) == 55, "a fifth up folds to G3 (within half an octave)");
+        CHECK(note_walk(60, "-(5 M -m)", 0) == 64, "backwards note walk");
+        CHECK(note_walk(60, "2(5)", 0) == 62 && note_walk(60, "5 5", 0) == 62, "two fifths: D4");
+        CHECK(chord_walk(C, "PQ").count == 3 && note_walk(60, "25", 0) == 60, "bad move strings change nothing");
+    }
+
     /* microtonal qualities: rebuilt on the chord's own root */
     chord t7 = chord_to_micro(chord_make("C7", 31), "harm7"), w7 = micro_chord("C harm7", 31);
     CHECK(t7.count == w7.count && !memcmp(t7.notes, w7.notes, w7.count), "to_harm7(C7, 31-EDO) is C harm7");

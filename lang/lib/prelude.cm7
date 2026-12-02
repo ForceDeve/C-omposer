@@ -127,6 +127,29 @@ extern "wheel_turn" note turn(note n, int32_t spots, wheel w = WHEEL_CHROMATIC, 
 extern "chord_turn" chord turn(chord c, int32_t spots, wheel w = WHEEL_CHROMATIC);
 /* the same in another tuning: the chord is spelled into it first (a chord carries its tuning) */
 chord turn(chord c, int spots, wheel w, uint8_t edo) { return chord_turn(chord_to_edo(c, edo), spots, w); }
+
+/* ---- walks on the Tonnetz ------------------------------------------ */
+/* chords: P L R S N H     notes: 5 M m     "3R" "(PL)" "-x" (backwards)
+ * walk: the moves as written (leaving the key is borrowing);
+ * walk_safe: stays in the key. With `steps`: the string repeated round,
+ * stopped after that many moves (negative: backwards); for loop(pass). */
+extern chord chord_walk(chord c, string moves);
+extern chord chord_walk_ex(chord c, string moves, const scale *key, bool safe, int steps, bool stepped);
+extern note  note_walk(note n, string moves, uint8_t edo);
+extern note  note_walk_ex(note n, string moves, uint8_t edo, const scale *key, bool safe, int steps, bool stepped);
+chord walk(chord c, string moves)                       { return chord_walk(c, moves); }
+chord walk(chord c, string moves, int steps)            { return chord_walk_ex(c, moves, NULL, false, steps, true); }
+chord walk(chord c, string moves, scale key)            { return chord_walk_ex(c, moves, &key, false, 0, false); }
+chord walk(chord c, string moves, scale key, int steps) { return chord_walk_ex(c, moves, &key, false, steps, true); }
+chord walk_safe(chord c, string moves, scale key)            { return chord_walk_ex(c, moves, &key, true, 0, false); }
+chord walk_safe(chord c, string moves, scale key, int steps) { return chord_walk_ex(c, moves, &key, true, steps, true); }
+/* a note doesn't carry its tuning: note_walk(n, moves, edo) walks the whole string in one */
+note walk(note n, string moves)                             { return note_walk(n, moves, 0); }
+note walk(note n, string moves, int steps, uint8_t edo = 0) { return note_walk_ex(n, moves, edo, NULL, false, steps, true); }
+note walk(note n, string moves, scale key)              { return note_walk_ex(n, moves, 0, &key, false, 0, false); }
+note walk(note n, string moves, scale key, int steps)   { return note_walk_ex(n, moves, 0, &key, false, steps, true); }
+note walk_safe(note n, string moves, scale key)            { return note_walk_ex(n, moves, 0, &key, true, 0, false); }
+note walk_safe(note n, string moves, scale key, int steps) { return note_walk_ex(n, moves, 0, &key, true, steps, true); }
 note  mirror(note n, note a, note b) { return a + b - n; }
 chord mirror(chord c, note a, note b) { return chord_mirror(c, a, b); }
 

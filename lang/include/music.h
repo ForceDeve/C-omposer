@@ -367,3 +367,20 @@ chord micro_chord(const char *name, uint8_t edo);
  * its own tuning (and its root's octave): chord_to_micro(c, "harm7").
  * The prelude has a to_<kind>() for each: to_harm9, to_neutral, to_utonal... */
 chord chord_to_micro(chord c, const char *kind);
+
+/* Walks on the Tonnetz. A move string:
+ *   chords: P L R (neo-Riemannian), S (slide, C->C#m), N (C->Fm), H (C->Abm)
+ *   notes:  5 (a fifth), M (a major third), m (a minor third)
+ *   "3R" repeats, "(PL)" groups, "-x" goes backwards, spaces are ignored.
+ * Chord moves act on the major or minor triad in the chord (extensions
+ * ride along) and move only the voices that must, so walks never climb;
+ * notes stay within half an octave of where they started.
+ * With a key, a chord is first put in the key's tuning; safe walks stay in
+ * the key (a chord move that would leave it goes to the key's chord nearest
+ * to where it was heading, never staying put; a note snaps to the key).
+ * stepped: stop after `steps` moves of the string repeated round
+ * (negative: backwards), which is the pass-by-pass form for loop(). */
+chord chord_walk(chord c, const char *moves);
+chord chord_walk_ex(chord c, const char *moves, const scale *key, bool safe, int steps, bool stepped);
+note  note_walk(note n, const char *moves, uint8_t edo);
+note  note_walk_ex(note n, const char *moves, uint8_t edo, const scale *key, bool safe, int steps, bool stepped);
