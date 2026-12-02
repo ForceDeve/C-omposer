@@ -189,7 +189,7 @@ fifth gets one.
 | Function | Does | Music theory |
 |---|---|---|
 | `transpose(chord c, int steps)` (also `chord_transpose`), `chord + int`, `chord - int` | Every note moves by `steps`. | Transposition. |
-| `turn(chord c, int spots, wheel w = WHEEL_CHROMATIC)` (also `chord_turn`) | Every note moves round a wheel (register kept). | On the fifths wheel: a key a fifth away (closely related keys). |
+| `turn(chord c, int spots, wheel w = WHEEL_CHROMATIC)` (also `chord_turn`), `turn(chord c, int spots, wheel w, uint8_t edo)` | Every note moves round a wheel (register kept). A chord carries its own tuning; with `edo` it is spelled into that tuning first. Gives the turned chord: `c = turn(c, 2);`. | On the fifths wheel: a key a fifth away (closely related keys). |
 | `mirror(chord c, note a, note b)` (also `chord_mirror`) | Every note mirrored around the axis between a and b. | Negative harmony: around C and G, C major (C E G) becomes C minor (G Eb C). |
 | `chord_P(chord c)` | Parallel: C ↔ Cm (the third moves a chromatic semitone). | Neo-Riemannian P. |
 | `chord_L(chord c)` | Leading-tone exchange: C ↔ Em (C moves down to B). | Neo-Riemannian L. |

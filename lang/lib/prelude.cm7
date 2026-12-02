@@ -105,6 +105,8 @@ note  transpose(note n, int steps) { return n + steps; }
 chord transpose(chord c, int steps) { return chord_transpose(c, steps); }
 extern "wheel_turn" note turn(note n, int32_t spots, wheel w = WHEEL_CHROMATIC, uint8_t edo = 0);
 extern "chord_turn" chord turn(chord c, int32_t spots, wheel w = WHEEL_CHROMATIC);
+/* the same in another tuning: the chord is spelled into it first (a chord carries its tuning) */
+chord turn(chord c, int spots, wheel w, uint8_t edo) { return chord_turn(chord_to_edo(c, edo), spots, w); }
 note  mirror(note n, note a, note b) { return a + b - n; }
 chord mirror(chord c, note a, note b) { return chord_mirror(c, a, b); }
 

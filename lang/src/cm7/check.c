@@ -545,8 +545,11 @@ static Code *conv_node(C *c, Code *e, Type *to, EvalFn f, int k)
 }
 
 /* Convert e to type `to` (implicitly, or explicitly in a cast). */
+static char bad_marker;                        /* bad(): an expression that already failed */
+
 static Code *conv(C *c, Code *e, Type *to, const char *what, bool explicit_cast)
 {
+    if (e->p2 == &bad_marker) return e;          /* already reported: no second error about it */
     e = rv(c, e);
     Type *from = type_unconst(e->t);
     Type *t = type_unconst(to);
@@ -758,6 +761,7 @@ static Code *bad(C *c, Pos pos)
 {
     Code *k = const_int(c, pos, &ty_int, 0);
     k->is_const = false;
+    k->p2 = &bad_marker;
     return k;
 }
 
@@ -998,6 +1002,10 @@ static Code *binop(C *c, Pos pos, int op, Code *a, Code *b)
     Code *k = call_named(c, pos, name, args, 2, true);
     if (k) return k;
     ERR(c, pos, "can't use '%s' between a %s and a %s", name + 8, type_str(ta, x1, sizeof x1), type_str(tb, x2, sizeof x2));
+    if (type_unconst(ta)->k == T_STRUCT && type_unconst(tb)->k == T_STRUCT && ta->name && !strcmp(type_unconst(ta)->name, "chord")
+        && tb->name && !strcmp(type_unconst(tb)->name, "chord"))
+        ERR(c, pos, "  (a chord moves by a number of steps: c + 2; turn(c, 2) gives the turned chord itself; "
+                    "to play two chords together, chord_add() the notes of one to the other)");
     return bad(c, pos);
 }
 
@@ -1472,11 +1480,18 @@ static Code *call_named(C *c, Pos pos, const char *name, Code **args, int n, boo
             }
             return make_call(c, pos, g, args, n);  /* conv() says which argument is wrong */
         }
-        ERR(c, pos, "no %s() takes (%s)", name, have);
-        char b[200];
+        ERR(c, pos, "no %s() takes (%s); there are:", name, have);
         for (Func *g = s->f; g; g = g->next_overload) {
-            Type *ft = type_func(g->sig->ret, g->sig->params, g->sig->n, false);
-            ERR(c, g->pos, "  this one takes %s", type_str(ft, b, sizeof b));
+            /* "chord turn(chord c, int32_t spots, wheel w = ...)" */
+            char sig[400], t[120];
+            size_t at = (size_t)snprintf(sig, sizeof sig, "%s %s(", type_str(g->sig->ret, t, sizeof t), name);
+            for (int i = 0; i < g->sig->n && at < sizeof sig; i++)
+                at += (size_t)snprintf(sig + at, sizeof sig - at, "%s%s%s%s%s", i ? ", " : "",
+                                       type_str(g->sig->params[i], t, sizeof t),
+                                       g->pnames && g->pnames[i] ? " " : "", g->pnames && g->pnames[i] ? g->pnames[i] : "",
+                                       g->pdefaults && g->pdefaults[i] ? " = ..." : "");
+            if (at < sizeof sig) snprintf(sig + at, sizeof sig - at, ")");
+            ERR(c, g->pos, "  %s", sig);
         }
         return bad(c, pos);
     }
