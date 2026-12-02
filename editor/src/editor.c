@@ -1673,6 +1673,27 @@ static gboolean playhead_tick(GtkWidget *w, GdkFrameClock *clock, gpointer data)
     return G_SOURCE_CONTINUE;
 }
 
+/* How long anything moves with the playback of the playing function (its
+ * waveform, its notes, //show values that follow the song), and keep the
+ * view redrawing that long. */
+static void playing_measure(ComposerEditor *ed)
+{
+    const char *function = ed->playing_fn;
+    if (!function) return;
+    ed->play_length = 0;
+    Viz *v = g_hash_table_lookup(ed->viz, function);
+    if (v && v->n) { v->play_start = ed->play_start; ed->play_length = MAX(ed->play_length, v->seconds); }
+    if (v && v->has_midi && v->midi) ed->play_length = MAX(ed->play_length, v->midi_seconds);
+    for (guint i = 0; i < ed->show_lines->len; i++) {
+        ShowLine *sl = g_ptr_array_index(ed->show_lines, i);
+        if (g_strcmp0(sl->function, function)) continue;
+        for (guint k = 0; k < sl->vals->len; k++)
+            ed->play_length = MAX(ed->play_length, ((ShowVal *)g_ptr_array_index(sl->vals, k))->at);
+    }
+    if (ed->play_length > 0 && !ed->playhead_tick)
+        ed->playhead_tick = gtk_widget_add_tick_callback(GTK_WIDGET(ed->view), playhead_tick, ed, NULL);
+}
+
 void composer_editor_set_playing(ComposerEditor *ed, const char *function)
 {
     if (ed->playing_fn) {                          /* stop the previous playhead */
@@ -1683,22 +1704,27 @@ void composer_editor_set_playing(ComposerEditor *ed, const char *function)
     ed->playing_fn = g_strdup(function);
     ed->play_start = function ? g_get_monotonic_time() : 0;
     ed->play_length = 0;
-    if (function) {
-        /* anything that moves with the playback? */
-        Viz *v = g_hash_table_lookup(ed->viz, function);
-        if (v && v->n) { v->play_start = ed->play_start; ed->play_length = MAX(ed->play_length, v->seconds); }
-        if (v && v->has_midi && v->midi) ed->play_length = MAX(ed->play_length, v->midi_seconds);
-        for (guint i = 0; i < ed->show_lines->len; i++) {
-            ShowLine *sl = g_ptr_array_index(ed->show_lines, i);
-            if (g_strcmp0(sl->function, function)) continue;
-            for (guint k = 0; k < sl->vals->len; k++)
-                ed->play_length = MAX(ed->play_length, ((ShowVal *)g_ptr_array_index(sl->vals, k))->at);
-        }
-        if (ed->play_length > 0 && !ed->playhead_tick)
-            ed->playhead_tick = gtk_widget_add_tick_callback(GTK_WIDGET(ed->view), playhead_tick, ed, NULL);
-    }
+    playing_measure(ed);
     gtk_widget_queue_draw(GTK_WIDGET(ed->view));
     gtk_widget_queue_draw(ed->gutter);
+}
+
+void composer_editor_playing_grew(ComposerEditor *ed)
+{
+    playing_measure(ed);
+    gtk_widget_queue_draw(GTK_WIDGET(ed->view));
+}
+
+/* Playheads go by the clock between updates; this sets them to what is
+ * actually heard. Small differences are left alone so they move smoothly. */
+void composer_editor_sync_playhead(ComposerEditor *ed, double seconds)
+{
+    if (!ed->playing_fn || !ed->play_start) return;
+    gint64 start = g_get_monotonic_time() - (gint64)(seconds * G_USEC_PER_SEC);
+    if (ABS(start - ed->play_start) < 15000) return;
+    ed->play_start = start;
+    Viz *v = g_hash_table_lookup(ed->viz, ed->playing_fn);
+    if (v && v->play_start) v->play_start = start;
 }
 
 void composer_editor_set_midi(ComposerEditor *ed, const char *function, const EditorNote *notes, int n, double seconds)

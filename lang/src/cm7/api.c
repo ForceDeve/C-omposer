@@ -275,6 +275,7 @@ static bool player_add(cm7_player *pl, sound s)
     uint32_t len = s.length;
     bool ok = audio_stream_add(pl->st, s, pl->cursor);
     pl->cursor += len;
+    pl->marks.length = (uint32_t)pl->cursor;       /* //midi: the song so far is this long */
     audio_stream_commit(pl->st, pl->cursor);      /* nothing more goes before the next pass */
     if (!ok) snprintf(state_of(pl->p)->err, sizeof state_of(pl->p)->err, "the stream didn't take the song");
     return ok;

@@ -15,7 +15,7 @@ typedef struct { float x, y, vx, vy, life, size, hue; } Particle;
 
 struct Visuals {
     GtkWidget     *view;
-    gboolean       active;           /* Interpreter mode */
+    gboolean       active;           /* live mode */
     /* picture */
     char          *image_path;
     GdkTexture    *texture;
@@ -256,6 +256,13 @@ void visuals_stream_start(Visuals *v, guint rate)
     v->play_start = g_get_monotonic_time();
     v->last_frame = 0;
     if (!v->tick) v->tick = gtk_widget_add_tick_callback(v->view, on_tick, v, NULL);
+}
+
+void visuals_stream_sync(Visuals *v, double seconds)
+{
+    if (!v->play_start) return;
+    gint64 start = g_get_monotonic_time() - (gint64)(seconds * G_USEC_PER_SEC);
+    if (ABS(start - v->play_start) >= 15000) v->play_start = start;
 }
 
 void visuals_stream_push(Visuals *v, const float *l, const float *r, guint frames)

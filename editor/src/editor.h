@@ -33,11 +33,15 @@ void            composer_editor_set_cursor_callback(ComposerEditor *editor, Edit
 void composer_editor_set_play_callback(ComposerEditor *editor, EditorPlayCallback cb, gpointer user_data);
 /* The functions in the document (up to date). */
 int  composer_editor_functions(ComposerEditor *editor, const src_function **out);
-/* Interpreter mode: show //viz panels under functions marked with it. */
+/* Live mode: show //viz panels under functions marked with it. */
 void composer_editor_set_viz_mode(ComposerEditor *editor, gboolean on);
 /* Gutter state: which function is being built/rendered or is playing. */
 void composer_editor_set_busy(ComposerEditor *editor, const char *function);
 void composer_editor_set_playing(ComposerEditor *editor, const char *function);
+/* Live play: more of the song is known (a loop() pass went in): playheads go further. */
+void composer_editor_playing_grew(ComposerEditor *editor);
+/* Live play: the playheads follow what is actually heard (seconds since it started). */
+void composer_editor_sync_playhead(ComposerEditor *editor, double seconds);
 const char *composer_editor_playing(ComposerEditor *editor);   /* NULL if nothing */
 /* Panel contents for a //viz function. */
 void composer_editor_set_viz_state(ComposerEditor *editor, const char *function, const char *state);
@@ -70,5 +74,5 @@ void composer_editor_shows_end(ComposerEditor *editor);
 /* The autocompletion popup (tests look at what it offers). */
 struct Completion *composer_editor_completion(ComposerEditor *editor);
 
-/* What's drawn behind the code (Interpreter mode). */
+/* What's drawn behind the code (live mode). */
 Visuals *composer_editor_visuals(ComposerEditor *editor);

@@ -11,7 +11,7 @@ typedef struct {
     char          *theme;          /* theme id ("c-omposer-dark", "dracula", ...) */
     char          *project_dir;    /* last project folder, or NULL */
     gboolean       sidebar;        /* projects sidebar shown */
-    /* interpreter-mode background */
+    /* live-mode background */
     char          *bg_image;       /* picture behind the code, or NULL */
     int            bg_dim;         /* 0..95: how much the editor colour covers it */
     VisualizerKind visualizer;     /* audio visualizer behind the code (off by default) */

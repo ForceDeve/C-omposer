@@ -105,6 +105,8 @@ uint32_t sound_frames(const sound *s);
 double audio_bpm_now(void);
 /* Why the last render on this thread failed (a voice's error, ...). */
 const char *audio_render_error(void);
+/* Let this (rendering) thread yield to the rest of the program. */
+void audio_render_thread_priority(void);
 
 /* ---- streams: play a timeline while it renders ---------------------- *
  * Sounds are added at frame positions and the mix is read from the start,

@@ -54,7 +54,7 @@ struct Window {
     gboolean        destroying;      /* tearing down: ignore tab switches */
 
     RunMode         mode;
-    GtkWidget      *play_button;     /* ▶ run in the interpreter               */
+    GtkWidget      *play_button;     /* ▶ play live                             */
     GtkWidget      *build_button;    /* 🔨 compile to an audio file and play it */
     GMenu          *template_menu;   /* rebuilt when templates change          */
     GtkTextBuffer  *output;
@@ -950,6 +950,14 @@ static void live_event(RunnerLiveEvent ev, const char *text, const float *l, con
     case RUNNER_LIVE_AUDIO:
         visuals_stream_push(vis, l, r, frames);
         break;
+    case RUNNER_LIVE_POSITION:                  /* where the sound really is: playheads follow it */
+        composer_editor_sync_playhead(d->editor, frames / (double)audio.rate);
+        visuals_stream_sync(vis, frames / (double)audio.rate);
+        break;
+    case RUNNER_LIVE_INFO:                      /* a loop() pass went in: its notes and //show values */
+        load_info(d, j->function, j->path, FALSE);
+        composer_editor_playing_grew(d->editor);
+        break;
     case RUNNER_LIVE_FAILED:
         composer_editor_set_busy(d->editor, NULL);
         set_status(d->w, "Run failed — see Output");
@@ -993,7 +1001,7 @@ static void play_built(gboolean ok, const char *log, gpointer data)
     runner_render(d->runner, j->function, path, play_rendered, j, job_free);
 }
 
-/* ▶ next to a function (or Run in interpreter mode: main). */
+/* ▶ next to a function (or ▶ Run: main), played live. */
 static void play_function(Doc *d, const char *name)
 {
     stop_all(d->w);
@@ -1145,7 +1153,7 @@ static void show_export_dialog(Doc *d)
 
 static void set_mode(Window *w, RunMode mode);
 
-/* ▶ : interpreter mode, run main() */
+/* ▶ : live mode, play main() */
 static void act_run(GSimpleAction *a, GVariant *p, gpointer data)
 {
     (void)a; (void)p;
@@ -1183,7 +1191,7 @@ static void act_export_as(GSimpleAction *a, GVariant *p, gpointer data)
     if (d) show_export_dialog(d);
 }
 
-/* ---- interpreter mode: keep //viz panels live ----------------------- */
+/* ---- live mode: keep //viz panels live ----------------------------- */
 
 typedef struct { Doc *d; guint gen; char *function; } VizJob;
 
@@ -1303,7 +1311,7 @@ static void on_text_changed(GtkTextBuffer *b, gpointer data)
     schedule_live_update(data, 900);
 }
 
-/* Visuals animate only on the visible tab, and only in interpreter mode. */
+/* Visuals animate only on the visible tab, and only in live mode. */
 static void update_doc_activity(Window *w)
 {
     Doc *cur = current_doc(w);
@@ -1689,7 +1697,7 @@ static Window *window_new(GtkApplication *app)
     gtk_widget_set_tooltip_text(newtab, "New tab (Ctrl+N)");
     gtk_header_bar_pack_start(GTK_HEADER_BAR(header), newtab);
 
-    /* ▶ run (interpreter) · 🔨 compile & run · ■ stop */
+    /* ▶ play live · 🔨 compile & run · ■ stop */
     GtkWidget *runbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_add_css_class(runbox, "linked");
     w->play_button = gtk_button_new_from_icon_name("media-playback-start-symbolic");

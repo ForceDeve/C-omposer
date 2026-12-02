@@ -42,7 +42,12 @@ char *runner_info_prefix(Runner *r, const char *path);
  * Events come on the main thread: OUTPUT (printf, errors), STARTED (sound
  * is coming out), AUDIO (what was just played, for the visualizer),
  * FAILED, ENDED (always last). */
-typedef enum { RUNNER_LIVE_OUTPUT, RUNNER_LIVE_STARTED, RUNNER_LIVE_AUDIO, RUNNER_LIVE_FAILED, RUNNER_LIVE_ENDED } RunnerLiveEvent;
+typedef enum {
+    RUNNER_LIVE_OUTPUT, RUNNER_LIVE_STARTED, RUNNER_LIVE_AUDIO,
+    RUNNER_LIVE_POSITION,     /* frames: how far the sound that is heard has got */
+    RUNNER_LIVE_INFO,         /* a loop() pass went in: //midi and //show info for the song so far */
+    RUNNER_LIVE_FAILED, RUNNER_LIVE_ENDED
+} RunnerLiveEvent;
 typedef void (*RunnerLiveCb)(RunnerLiveEvent ev, const char *text, const float *l, const float *r,
                              guint frames, gpointer data);
 /* free_data releases data after the last event (also when stopped or the runner goes first). */

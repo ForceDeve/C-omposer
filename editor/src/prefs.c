@@ -229,8 +229,8 @@ void prefs_show(GtkWindow *parent, PrefsChanged changed, gpointer data)
     gtk_box_append(GTK_BOX(box), note("Themes are .ini files, the same format as FHI's. Yours go in "
                                       "~/.config/c-omposer/themes and win over the built-in ones."));
 
-    /* interpreter background */
-    gtk_box_append(GTK_BOX(box), heading("Interpreter mode background"));
+    /* live-mode background */
+    gtk_box_append(GTK_BOX(box), heading("Live mode background"));
     GtkWidget *pic = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     p->picture_label = gtk_label_new(NULL);
     gtk_label_set_xalign(GTK_LABEL(p->picture_label), 0);
@@ -263,7 +263,7 @@ void prefs_show(GtkWindow *parent, PrefsChanged changed, gpointer data)
     gtk_range_set_value(GTK_RANGE(inten), s->vis_intensity);
     g_signal_connect(inten, "value-changed", G_CALLBACK(on_intensity), p);
     gtk_box_append(GTK_BOX(box), row("Intensity", inten));
-    gtk_box_append(GTK_BOX(box), note("Plays behind the code in Interpreter mode while something is "
+    gtk_box_append(GTK_BOX(box), note("Plays behind the code in live mode while something is "
                                       "playing. Off by default: when off, no audio is kept and nothing "
                                       "is animated, so it costs no memory or CPU."));
 

@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sched.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 /* ------------------------------------------------------------------ */
@@ -211,9 +213,17 @@ static struct {
 
 static void produce(sinst *I, int64_t upto);
 
+/* Rendering yields to the rest of the program (an editor drawing its
+ * playhead): it is always ahead of what is heard, so it can wait a little. */
+void audio_render_thread_priority(void)
+{
+    setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 5);
+}
+
 static void *pool_main(void *arg)
 {
     (void)arg;
+    audio_render_thread_priority();
     audio_fp_setup();
     audio_in_render = 1;
     in_pool = true;

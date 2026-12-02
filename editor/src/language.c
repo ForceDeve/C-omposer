@@ -15,8 +15,8 @@
  *
  * NOTE: note/scale/chord and their fields mirror lang/include/music.h;
  * voice/instrument/stereo mirror lang/include/voice.h.
- * The other music types and most built-ins are placeholders until the
- * interpreter exists.
+ * Built-ins here are what the editor knows about (completion, hover docs);
+ * the language itself takes them from lang/lib/prelude.cm7.
  */
 #include "language.h"
 

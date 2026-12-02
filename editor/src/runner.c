@@ -265,7 +265,7 @@ void runner_build(Runner *r, const char *text, const char *label,
 }
 
 /* ------------------------------------------------------------------ */
-/*  Render one function (interpreter, worker thread)                   */
+/*  Render one function (worker thread), as compiling writes it        */
 /* ------------------------------------------------------------------ */
 
 typedef struct {
@@ -535,6 +535,7 @@ static void live_post(Live *L, RunnerLiveEvent ev, const char *text, const float
     m->L = L;
     m->ev = ev;
     m->text = g_strdup(text);
+    m->frames = frames;                        /* POSITION: frames heard so far */
     if (x && frames) {                         /* audio for the visualizer */
         m->l = g_new(float, frames);
         m->r = g_new(float, frames);
@@ -542,7 +543,8 @@ static void live_post(Live *L, RunnerLiveEvent ev, const char *text, const float
         m->frames = frames;
     }
     g_atomic_int_inc(&L->refs);
-    g_idle_add(live_deliver, m);
+    /* default priority: plain idle would wait behind every redraw while the playhead moves */
+    g_idle_add_full(G_PRIORITY_DEFAULT, live_deliver, m, NULL);
 }
 
 static void live_print(void *ctx, const char *text) { g_string_append((GString *)ctx, text); }
@@ -566,6 +568,7 @@ static void leave_song(char *old)
 static gpointer live_render(gpointer data)
 {
     Live *L = data;
+    audio_render_thread_priority();           /* the audio thread and the editor come first */
     GString *out = g_string_new(NULL);
     char *old = enter_song(L);
     cm7_program *p = cm7_compile(L->text, L->label);
@@ -599,8 +602,10 @@ static gpointer live_render(gpointer data)
             old = enter_song(L);
             gboolean added = cm7_player_next(pl);
             if (!added) g_string_append_printf(out, "%s\n", cm7_last_error(p));
+            else cm7_write_info(L->info, cm7_player_marks(pl));   /* the song so far, for //midi and //show */
             leave_song(old);
             if (out->len) { live_post(L, RUNNER_LIVE_OUTPUT, out->str, NULL, 0); g_string_truncate(out, 0); }
+            if (added) live_post(L, RUNNER_LIVE_INFO, NULL, NULL, 0);
             if (!added) { ok = FALSE; break; }
             /* loop_count() ends it, as in a file; a pass that adds no time would loop forever */
             if ((asked > 0 && cm7_player_pass(pl) >= asked) || cm7_player_cursor(pl) == before) {
@@ -653,6 +658,7 @@ static gpointer live_write(gpointer data)
     char *err = NULL;
     AudioOut *ao = audio_out_open(audio.rate, &err);
     gboolean started = FALSE, failed = FALSE;
+    guint64 written = 0, told = 0;
     float *piece = g_new(float, 2 * LIVE_PIECE);
     float *vis = g_new(float, 2 * 8192);
     guint nvis = 0;
@@ -675,9 +681,18 @@ static gpointer live_write(gpointer data)
         if (k) {
             if (!started) { started = TRUE; live_post(L, RUNNER_LIVE_STARTED, NULL, NULL, 0); }
             if (!audio_out_write(ao, piece, k)) break;
+            written += k;
             memcpy(vis + 2 * nvis, piece, 2 * k * sizeof *piece);
             nvis += k;
             if (nvis + LIVE_PIECE > 8192) { live_post(L, RUNNER_LIVE_AUDIO, NULL, vis, nvis); nvis = 0; }
+            /* where the sound actually is (what's written, less what's still queued),
+             * a few times a second: the playheads follow that, not a clock of their own */
+            if (written - told >= audio.rate / 8) {
+                gint64 queued = audio_out_latency(ao) * (gint64)audio.rate / G_USEC_PER_SEC;
+                gint64 heard = (gint64)written - queued;
+                live_post(L, RUNNER_LIVE_POSITION, NULL, NULL, (guint)CLAMP(heard, 0, (gint64)G_MAXUINT));
+                told = written;
+            }
         }
         if (done) break;
     }
