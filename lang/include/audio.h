@@ -338,6 +338,9 @@ sound fx_compress(sound s, float threshold_db, float ratio, float attack_ms,
                   float release_ms, float makeup_db);
 sound fx_pump(sound s, uint32_t every_ticks, float depth, float release);  /* sidechain feel */
 sound fx_limit(sound s, float ceiling_db);                                 /* true-peak, 5 ms look-ahead */
+/* A reverb whose tail climbs in octaves (each trip round adds the octave
+ * above): shimmer 0..0.85 is how much climbs back in. */
+sound fx_shimmer(sound s, float size, float decay_seconds, float shimmer, float mix);
 
 /* ------------------------------------------------------------------ */
 /*  Song: the timeline main() plays onto                               */

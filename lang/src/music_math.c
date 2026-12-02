@@ -6,6 +6,7 @@
 #include "music.h"
 
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -386,4 +387,101 @@ note note_snap(note n, const scale *s)
         if (dist < best_d || (dist == best_d && x > best)) { best = x; best_d = dist; }
     }
     return best < 0 ? n : (note)best;
+}
+
+/* ------------------------------------------------------------------ */
+/*  chord qualities: to_major, to_minor, to_sus, to_aug, to_dim        */
+/* ------------------------------------------------------------------ */
+
+/* A note's interval from the root as the nearest 12-tone semitone count
+ * (the chord's analysis is 12-tone; its notes are moved in their own
+ * tuning). */
+static int semis_from(int steps, int e) { return mod((int)lround(steps * 12.0 / e), 12); }
+
+/* Set the chord's third to `third` and (unless fifth < 0) its fifth to
+ * `fifth`, both in steps of the chord's tuning above the root. Each note
+ * moves within its own octave; the root, seventh and extensions stay. A
+ * chord with no third (or no fifth) gets one, an octave's worth above the
+ * root's lowest note. */
+static chord set_quality(chord c, int third, int fifth, bool need_fifth)
+{
+    if (!c.count) return c;
+    int e = edo_of(c.edo);
+    chord_info ci;
+    if (chord_analyze(&c, &ci) != 0) return c;
+    /* the root's pitch class in the chord's tuning, and its lowest note */
+    int root = -1, low = -1;
+    for (int i = 0; i < c.count; i++)
+        if (semis_from(pc_of(c.notes[i], e), e) == ci.root) {
+            if (root < 0) root = pc_of(c.notes[i], e);
+            if (low < 0 || c.notes[i] < low) low = c.notes[i];
+        }
+    if (root < 0) return c;
+    bool got3 = false, got5 = false;
+    chord out = c;
+    out.count = 0;
+    for (int i = 0; i < c.count; i++) {
+        int n = c.notes[i], d = mod(n - root, e), s = semis_from(d, e);
+        bool is3 = (ci.third == THIRD_MAJOR && s == 4) || (ci.third == THIRD_MINOR && s == 3)
+                || (ci.third == THIRD_SUS2 && s == 2) || (ci.third == THIRD_SUS4 && s == 5);
+        bool is5 = fifth >= 0 && ((ci.fifth == FIFTH_PERFECT && s == 7) || (ci.fifth == FIFTH_FLAT && s == 6)
+                || (ci.fifth == FIFTH_SHARP && s == 8));
+        if (is3) { n = n - d + third; got3 = true; }
+        else if (is5) { n = n - d + fifth; got5 = true; }
+        bool dup = false;
+        for (int k = 0; k < out.count; k++) dup |= out.notes[k] == (note)n;
+        if (!dup && out.count < CHORD_MAX) out.notes[out.count++] = (note)n;
+    }
+    if (!got3 && out.count < CHORD_MAX) out.notes[out.count++] = (note)(low + third);
+    if (!got5 && fifth >= 0 && (need_fifth || ci.fifth == FIFTH_NONE) && out.count < CHORD_MAX)
+        out.notes[out.count++] = (note)(low + fifth);
+    sort_notes(&out);
+    return out;
+}
+
+/* intervals above the root, on the chain of fifths of the tuning */
+static int p5(uint8_t edo)  { return edo_fifth(edo); }
+static int d5(uint8_t edo)  { return 4 * edo_of(edo) - 6 * edo_fifth(edo); }   /* 6 fifths down */
+static int a5(uint8_t edo)  { return 8 * edo_fifth(edo) - 4 * edo_of(edo); }   /* 8 fifths up   */
+
+chord chord_to_major(chord c) { int e = edo_of(c.edo); return set_quality(c, major_third(e, edo_fifth(c.edo)), p5(c.edo), false); }
+chord chord_to_minor(chord c) { int e = edo_of(c.edo); return set_quality(c, minor_third(e, edo_fifth(c.edo)), p5(c.edo), false); }
+chord chord_to_sus2(chord c)  { int e = edo_of(c.edo); return set_quality(c, whole_tone(e, edo_fifth(c.edo)), p5(c.edo), false); }
+chord chord_to_sus4(chord c)  { return set_quality(c, edo_of(c.edo) - edo_fifth(c.edo), p5(c.edo), false); }
+chord chord_to_aug(chord c)   { int e = edo_of(c.edo); return set_quality(c, major_third(e, edo_fifth(c.edo)), a5(c.edo), true); }
+chord chord_to_dim(chord c)   { int e = edo_of(c.edo); return set_quality(c, minor_third(e, edo_fifth(c.edo)), d5(c.edo), true); }
+
+/* ------------------------------------------------------------------ */
+/*  shimmer voicing                                                    */
+/* ------------------------------------------------------------------ */
+
+/* The bass stays; the other pitch classes spread over the next octave
+ * and a half (an open voicing, no seconds crowding the middle); on top
+ * the bass's 3rd and 4th harmonics (an octave and a fifth, two octaves
+ * up), which ring like a shimmer reverb's octaves. Up to CHORD_MAX notes. */
+chord chord_shimmer(chord c)
+{
+    if (!c.count) return c;
+    int e = edo_of(c.edo);
+    sort_notes(&c);
+    int bass = c.notes[0];
+    chord out = { .edo = c.edo };
+    out.notes[out.count++] = (note)bass;
+    int top = bass;
+    for (int i = 1; i < c.count && out.count < CHORD_MAX - 2; i++) {
+        int pc = mod(c.notes[i] - bass, e);
+        if (!pc) continue;
+        /* the lower notes of the chord go up an octave: spread, not clustered */
+        int n = bass + pc + (pc < e / 2 ? e : 0);
+        bool dup = false;
+        for (int k = 0; k < out.count; k++) dup |= mod(out.notes[k] - n, e) == 0;
+        if (dup) continue;
+        out.notes[out.count++] = (note)n;
+        if (n > top) top = n;
+    }
+    int twelfth = bass + e + edo_fifth(c.edo), double_oct = bass + 2 * e;
+    if (twelfth > top && out.count < CHORD_MAX) out.notes[out.count++] = (note)twelfth;
+    if (double_oct > top && out.count < CHORD_MAX) out.notes[out.count++] = (note)double_oct;
+    sort_notes(&out);
+    return out;
 }

@@ -493,9 +493,51 @@ static void test_chord_math(void)
     CHECK(note_snap(Db4, &Cmaj) == D4 && note_snap(Bb4, &Cmaj) == B4 && note_snap(G4, &Cmaj) == G4, "snap: ties go up");
 }
 
+
+static void test_qualities_and_micro(void)
+{
+    /* qualities, 12-EDO */
+    NAME(chord_to_minor(chord_make("C", 0)), "Cm");
+    NAME(chord_to_major(chord_make("Am", 0)), "A");
+    NAME(chord_to_dim(chord_make("Cm7", 0)), "Cm7b5");
+    NAME(chord_to_dim(chord_make("C", 0)), "Cdim");
+    NAME(chord_to_aug(chord_make("Am", 0)), "Aaug");
+    NAME(chord_to_sus4(chord_make("C7", 0)), "C7sus4");
+    NAME(chord_to_sus2(chord_make("G", 0)), "Gsus2");
+    NAME(chord_to_major(chord_make("Csus4", 0)), "C");
+    NAME(chord_to_minor(chord_make("Cmaj7", 0)), "Cm(maj7)");
+    NAME(chord_to_major(chord_make("C5", 0)), "C");                 /* a power chord gets its third */
+    NAME(chord_to_minor(chord_make("C/E", 0)), "Cm/Eb");            /* the voicing stays */
+    /* 31-EDO: the tuning's own intervals, same as spelling the chord there */
+    chord m31 = chord_to_minor(chord_make("C", 31)), want = chord_make("Cm", 31);
+    CHECK(m31.count == want.count && !memcmp(m31.notes, want.notes, want.count), "to_minor in 31-EDO is 31-EDO's Cm");
+    chord d31 = chord_to_dim(chord_make("C", 31)), wd = chord_make("Cdim", 31);
+    CHECK(d31.count == wd.count && !memcmp(d31.notes, wd.notes, wd.count), "to_dim in 31-EDO is 31-EDO's Cdim");
+
+    /* just intonation */
+    CHECK(ratio_steps(3, 2, 0) == 7 && ratio_steps(3, 2, 31) == 18 && ratio_steps(7, 4, 31) == 25, "ratio steps");
+    CHECK(fabs(ratio_error(5, 4, 0) - 13.686) < 0.01, "12-EDO's major third is 13.7 cents sharp of 5/4: %f", ratio_error(5, 4, 0));
+    CHECK(fabs(ratio_error(5, 4, 31)) < 1.0, "31-EDO's is within a cent: %f", ratio_error(5, 4, 31));
+    chord h = micro_chord("C harm7", 31);
+    note c4 = edo_c4(31);
+    CHECK(h.count == 4 && h.edo == 31 && h.notes[0] == c4 && h.notes[1] == c4 + 10 && h.notes[2] == c4 + 18 && h.notes[3] == c4 + 25,
+          "C harm7 in 31-EDO is 0 10 18 25 steps");
+    chord n24 = micro_chord("D neutral", 24);
+    CHECK(n24.count == 3 && n24.notes[1] - n24.notes[0] == 7 && n24.notes[2] - n24.notes[0] == 14, "neutral triad in 24-EDO: 7 and 14 steps");
+    chord j = chord_just(60, "4:5:6:7", 0);
+    NAME(j, "C7");                                                    /* 12-EDO's nearest: a plain C7 */
+    chord bad = micro_chord("C nothing", 31);
+    CHECK(bad.count == 0, "unknown microtonal chord: empty");
+
+    /* shimmer: bass, open spread, the 3rd and 4th harmonics on top */
+    chord s = chord_shimmer(chord_make("C", 0));
+    const note want_s[] = { 60, 67, 76, 79, 84 };
+    CHECK(s.count == 5 && !memcmp(s.notes, want_s, 5), "C shimmer voicing: C4 G4 E5 G5 C6");
+}
 int main(void)
 {
     test_note();
+    test_qualities_and_micro();
     test_scale();
     test_chord_names();
     test_chord_follows_notes();

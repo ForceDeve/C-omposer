@@ -784,3 +784,88 @@ chord chord_octave(chord c, int octaves)
         c.notes[i] = (note)(c.notes[i] + octaves * edo_of(c.edo));
     return c;
 }
+
+/* ------------------------------------------------------------------ */
+/*  just intonation: chords from frequency ratios                      */
+/* ------------------------------------------------------------------ */
+
+int ratio_steps(int num, int den, uint8_t edo)
+{
+    if (num <= 0 || den <= 0) return 0;
+    return (int)lround(edo_of(edo) * log2((double)num / den));
+}
+
+double ratio_error(int num, int den, uint8_t edo)
+{
+    if (num <= 0 || den <= 0) return 0;
+    return edo_cents(ratio_steps(num, den, edo), edo) - 1200.0 * log2((double)num / den);
+}
+
+/* "4:5:6:7" (or "4 5 6 7"): at most CHORD_MAX numbers. Returns how many. */
+static int read_ratios(const char *s, int *out)
+{
+    int n = 0;
+    while (s && *s && n < CHORD_MAX) {
+        while (*s == ':' || *s == ' ' || *s == ',') s++;
+        if (!isdigit((unsigned char)*s)) break;
+        int v = 0;
+        while (isdigit((unsigned char)*s)) v = v * 10 + (*s++ - '0');
+        if (v > 0) out[n++] = v;
+    }
+    return s && *s ? -1 : n;
+}
+
+chord chord_just(note root, const char *ratios, uint8_t edo)
+{
+    chord c = { .edo = edo };
+    int r[CHORD_MAX], n = read_ratios(ratios, r);
+    if (n <= 0) {
+        fprintf(stderr, "just_chord: can't read the ratios \"%s\" (like \"4:5:6:7\")\n", ratios ? ratios : "(null)");
+        return c;
+    }
+    for (int i = 0; i < n; i++) chord_add(&c, (note)(root + ratio_steps(r[i], r[0], edo)));
+    return c;
+}
+
+/* The chords of just intonation, by name: whole-number frequency ratios,
+ * which is why they sound settled (their partials line up). Each note is
+ * the tuning's nearest step to its ratio. */
+static const struct { const char *name, *ratios; } micro_chords[] = {
+    { "harm7",        "4:5:6:7" },          /* harmonic seventh: the barbershop 7th            */
+    { "harm9",        "4:5:6:7:9" },
+    { "harm11",       "4:5:6:7:9:11" },
+    { "harm13",       "4:5:6:7:9:11:13" },
+    { "otonal",       "4:5:6:7" },
+    { "utonal",       "60:70:84:105" },     /* 1/7:1/6:1/5:1/4, the harmonic 7th upside down   */
+    { "subminor",     "6:7:9" },            /* 7/6 third: darker than minor                    */
+    { "subminor7",    "12:14:18:21" },
+    { "supermajor",   "14:18:21" },         /* 9/7 third: brighter than major                  */
+    { "neutral",      "18:22:27" },         /* 11/9 third, between minor and major             */
+    { "neutral7",     "18:22:27:33" },
+    { "septimal_dim", "5:6:7" },
+    { "undecimal",    "8:11:12" },          /* 11/8: a fourth that leans up                    */
+    { "just",         "4:5:6" },            /* 5-limit major, beatless                         */
+    { "just_minor",   "10:12:15" },
+    { "just_maj7",    "8:10:12:15" },
+    { "just_m7",      "10:12:15:18" },
+    { "just_sus2",    "8:9:12" },
+    { "just_sus4",    "6:8:9" },
+};
+
+chord micro_chord(const char *name, uint8_t edo)
+{
+    chord c = { .edo = edo };
+    const char *s = name ? name : "";
+    while (*s == ' ') s++;
+    int fifths;
+    if (read_note_name(&s, &fifths) == 0) {
+        while (*s == ' ' || *s == '-') s++;
+        for (size_t i = 0; i < sizeof micro_chords / sizeof *micro_chords; i++)
+            if (!strcmp(s, micro_chords[i].name))
+                return chord_just(edo_note(edo, fifths, 4), micro_chords[i].ratios, edo);
+    }
+    fprintf(stderr, "micro_chord: can't read \"%s\": a root and one of", name ? name : "(null)");
+    for (size_t i = 0; i < sizeof micro_chords / sizeof *micro_chords; i++) fprintf(stderr, " %s", micro_chords[i].name);
+    fprintf(stderr, " (\"C harm7\")\n");
+    return c;
+}

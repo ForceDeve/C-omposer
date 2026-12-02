@@ -38,7 +38,7 @@ static inline float dl_read(const delay_line_t *d, float delay)
 /*  end + tail                                                         */
 /* ------------------------------------------------------------------ */
 
-enum { FX_REVERB, FX_DELAY, FX_CHORUS, FX_DRIVE, FX_EQ, FX_COMPRESS, FX_PUMP, FX_LIMIT, FX_DC };
+enum { FX_REVERB, FX_DELAY, FX_CHORUS, FX_DRIVE, FX_EQ, FX_COMPRESS, FX_PUMP, FX_LIMIT, FX_DC, FX_SHIMMER };
 
 typedef struct {
     int      kind;
@@ -132,47 +132,54 @@ static void reverb_stop(sinst *I, void *vst)
     for (int i = 0; i < 4; i++) dl_free(&st->diff[i]);
 }
 
+/* One sample through the network: in (mono) -> the wet left and right. */
+static inline void reverb_tick(reverb_st *st, float in, float *wl, float *wr)
+{
+    const float damp = st->damp;
+    dl_push(&st->pre, in);
+    float x = dl_read(&st->pre, st->pre.size - 2.0f);
+
+    /* input diffusion: 4 series all-passes */
+    for (int i = 0; i < 4; i++) {
+        float d = dl_read(&st->diff[i], st->diff[i].size - 2.0f);
+        float v = x + 0.62f * d;
+        dl_push(&st->diff[i], v);
+        x = d - 0.62f * v;
+    }
+
+    /* read lines (two are gently modulated to avoid metallic ringing) */
+    float o[8];
+    st->lfo += st->lfo_inc;
+    if (st->lfo > 2 * (float)M_PI) st->lfo -= 2 * (float)M_PI;
+    for (int i = 0; i < 8; i++) {
+        float mod = i == 1 ? sinf(st->lfo) * 6.0f : i == 6 ? cosf(st->lfo * 0.83f) * 5.0f : 0.0f;
+        float y = dl_read(&st->line[i], st->len[i] + mod);
+        st->lp[i] = y + damp * (st->lp[i] - y);                     /* damping */
+        o[i] = st->lp[i];
+    }
+    /* Hadamard mix (fast Walsh-Hadamard, normalised) */
+    for (int h = 1; h < 8; h <<= 1)
+        for (int i = 0; i < 8; i += h << 1)
+            for (int j = i; j < i + h; j++) {
+                float a = o[j], b = o[j + h];
+                o[j] = a + b; o[j + h] = a - b;
+            }
+    for (int i = 0; i < 8; i++)
+        dl_push(&st->line[i], o[i] * 0.35355339f * st->fb[i] + (i & 1 ? -x : x) * 0.5f);
+
+    const float *lp = st->lp;
+    *wl = lp[0] + lp[2] + lp[4] + lp[6];
+    *wr = lp[1] + lp[3] + lp[5] + lp[7];
+}
+
 static void reverb_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
 {
     reverb_st *st = vst;
     sinst_read(I, 0, I->pos, frames, L, R);
-    const float mix = st->mix, damp = st->damp;
+    const float mix = st->mix;
     for (uint32_t n = 0; n < frames; n++) {
-        float in = (L[n] + R[n]) * 0.5f;
-        dl_push(&st->pre, in);
-        float x = dl_read(&st->pre, st->pre.size - 2.0f);
-
-        /* input diffusion: 4 series all-passes */
-        for (int i = 0; i < 4; i++) {
-            float d = dl_read(&st->diff[i], st->diff[i].size - 2.0f);
-            float v = x + 0.62f * d;
-            dl_push(&st->diff[i], v);
-            x = d - 0.62f * v;
-        }
-
-        /* read lines (two are gently modulated to avoid metallic ringing) */
-        float o[8];
-        st->lfo += st->lfo_inc;
-        if (st->lfo > 2 * (float)M_PI) st->lfo -= 2 * (float)M_PI;
-        for (int i = 0; i < 8; i++) {
-            float mod = i == 1 ? sinf(st->lfo) * 6.0f : i == 6 ? cosf(st->lfo * 0.83f) * 5.0f : 0.0f;
-            float y = dl_read(&st->line[i], st->len[i] + mod);
-            st->lp[i] = y + damp * (st->lp[i] - y);                     /* damping */
-            o[i] = st->lp[i];
-        }
-        /* Hadamard mix (fast Walsh-Hadamard, normalised) */
-        for (int h = 1; h < 8; h <<= 1)
-            for (int i = 0; i < 8; i += h << 1)
-                for (int j = i; j < i + h; j++) {
-                    float a = o[j], b = o[j + h];
-                    o[j] = a + b; o[j + h] = a - b;
-                }
-        for (int i = 0; i < 8; i++)
-            dl_push(&st->line[i], o[i] * 0.35355339f * st->fb[i] + (i & 1 ? -x : x) * 0.5f);
-
-        const float *lp = st->lp;
-        float wl = lp[0] + lp[2] + lp[4] + lp[6];
-        float wr = lp[1] + lp[3] + lp[5] + lp[7];
+        float wl, wr;
+        reverb_tick(st, (L[n] + R[n]) * 0.5f, &wl, &wr);
         L[n] = L[n] * (1.0f - mix) + wl * 0.5f * mix;
         R[n] = R[n] * (1.0f - mix) + wr * 0.5f * mix;
     }
@@ -180,6 +187,88 @@ static void reverb_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
 }
 
 static const snode_ops reverb_ops = { "fx_reverb", sizeof(reverb_st), reverb_start, reverb_run, reverb_stop, fx_drop, 0, NULL };
+
+/* ------------------------------------------------------------------ */
+/*  Shimmer: a reverb whose tail climbs in octaves                     */
+/* ------------------------------------------------------------------ */
+
+/* The reverb's wet sound goes through an octave-up pitch shifter and back
+ * into the reverb, so every trip round adds the octave above: the halo of
+ * octaves of an ambient guitar or pad. The shifter reads a delay line
+ * twice as fast as it is written, with two read heads half a window apart
+ * crossfading (a sin^2 window each, summing to one). */
+#define SHIM_WIN 2048
+#define SHIM_BUF 4096
+
+typedef struct {
+    reverb_st rv;
+    float buf[SHIM_BUF];
+    uint32_t pos;
+    float phase, fb, lp, a;
+} shimmer_st;
+
+static bool shimmer_start(sinst *I, void *vst)
+{
+    shimmer_st *st = vst;
+    st->a = expf(-2.0f * (float)M_PI * 5000.0f / audio.rate);      /* the climbing octaves stay smooth */
+    return reverb_start(I, &st->rv);
+}
+
+static void shimmer_stop(sinst *I, void *vst) { reverb_stop(I, &((shimmer_st *)vst)->rv); }
+
+static void shimmer_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
+{
+    shimmer_st *st = vst;
+    const fx_par *p = I->n->par;
+    sinst_read(I, 0, I->pos, frames, L, R);
+    const float mix = st->rv.mix, amount = p->f[4];
+    for (uint32_t n = 0; n < frames; n++) {
+        float wl, wr;
+        reverb_tick(&st->rv, (L[n] + R[n]) * 0.5f + amount * st->fb, &wl, &wr);
+        /* the octave up of the wet sound, for next time round */
+        st->buf[st->pos] = (wl + wr) * 0.25f;
+        float sh = 0;
+        for (int h = 0; h < 2; h++) {
+            float q = st->phase + 0.5f * h;
+            if (q >= 1.0f) q -= 1.0f;
+            float delay = (1.0f - q) * SHIM_WIN + 1.0f;
+            float rp = (float)st->pos - delay;
+            if (rp < 0) rp += SHIM_BUF;
+            uint32_t i0 = (uint32_t)rp;
+            float f = rp - (float)i0;
+            float a = st->buf[i0 % SHIM_BUF], b = st->buf[(i0 + 1) % SHIM_BUF];
+            float w = sinf((float)M_PI * q);
+            sh += (a + f * (b - a)) * w * w;
+        }
+        st->pos = (st->pos + 1) % SHIM_BUF;
+        st->phase += 1.0f / SHIM_WIN;
+        if (st->phase >= 1.0f) st->phase -= 1.0f;
+        st->lp = sh + st->a * (st->lp - sh);
+        st->fb = tanhf(st->lp);                    /* what climbs back in stays bounded */
+        L[n] = L[n] * (1.0f - mix) + wl * 0.5f * mix;
+        R[n] = R[n] * (1.0f - mix) + wr * 0.5f * mix;
+    }
+    fx_end(I);
+}
+
+static const snode_ops shimmer_ops = { "fx_shimmer", sizeof(shimmer_st), shimmer_start, shimmer_run, shimmer_stop, fx_drop, 0, NULL };
+
+sound fx_shimmer(sound s, float size, float decay, float shimmer, float mix)
+{
+    audio_fp_setup();
+    if (empty(&s)) return s;
+    fx_par *p = par_new(FX_SHIMMER);
+    if (!p) return s;
+    p->f[0] = clampf(size, 0, 1);
+    p->f[1] = clampf(decay, 0.1f, 30.0f);
+    p->f[2] = 0.35f;                               /* damping */
+    p->f[3] = clampf(mix, 0, 1);
+    /* a longer reverb has more gain round the loop: less climbs back in */
+    p->f[4] = clampf(shimmer, 0, 0.85f) / (1.0f + 0.5f * p->f[1]);
+    /* octaves keep climbing back in: a longer tail than the plain reverb */
+    p->extra = (uint32_t)(p->f[1] * (1.1f + 2.0f * p->f[4]) * audio.rate);
+    return fx_node(s, &shimmer_ops, p);
+}
 
 sound fx_reverb(sound s, float size, float decay, float damping, float mix)
 {

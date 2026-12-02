@@ -318,3 +318,47 @@ bool  scale_has(const scale *s, note n);
 
 /* The nearest note of the scale (ties go up). snap(C#4, C major) = D4. */
 note  note_snap(note n, const scale *s);
+
+/* ---- chord qualities ----------------------------------------------- */
+
+/* Change a chord's quality, keeping its root, voicing, seventh and
+ * extensions: the third (and for aug/dim the fifth) move, each in its own
+ * octave, spelled on the chain of fifths of the chord's tuning (31-EDO's
+ * major third stays its pure-ish 10 steps). A chord without a third or a
+ * fifth gets one. C -> to_minor -> Cm; Cm7 -> to_dim -> Cm7b5; C7 ->
+ * to_sus4 -> C7sus4; Am -> to_aug -> A+. */
+chord chord_to_major(chord c);
+chord chord_to_minor(chord c);
+chord chord_to_sus2(chord c);
+chord chord_to_sus4(chord c);
+chord chord_to_aug(chord c);
+chord chord_to_dim(chord c);
+
+/* A shimmer voicing: the bass, the rest of the chord spread open over the
+ * octave and a half above it, and the bass's 3rd and 4th harmonics on top
+ * (an octave and a fifth, two octaves up). Bright and ringing, like a
+ * shimmer reverb's octaves; lovely with fx_shimmer(). */
+chord chord_shimmer(chord c);
+
+/* ---- just intonation and microtonal chords -------------------------- */
+
+/* Nearest step of a tuning to a frequency ratio (3/2 -> 7 in 12-EDO, 18
+ * in 31), and how far off it is in cents (12-EDO's 5/4: +13.7; 31-EDO's:
+ * +0.8). A tuning suits a chord when its ratios' errors are small. */
+int    ratio_steps(int num, int den, uint8_t edo);
+double ratio_error(int num, int den, uint8_t edo);
+
+/* A chord from frequency ratios above root: chord_just(C4, "4:5:6:7", 31)
+ * is the harmonic seventh in 31-EDO. Up to CHORD_MAX ratios. */
+chord chord_just(note root, const char *ratios, uint8_t edo);
+
+/* Microtonal chords by name, root in octave 4: micro_chord("C harm7", 31).
+ *   harm7 harm9 harm11 harm13 (otonal): the harmonic series, 4:5:6:7...
+ *   utonal: 1/4:1/5:1/6:1/7, the harmonic seventh upside down
+ *   subminor (6:7:9) subminor7, supermajor (14:18:21), neutral (18:22:27)
+ *   neutral7, septimal_dim (5:6:7), undecimal (8:11:12)
+ *   just (4:5:6) just_minor (10:12:15) just_maj7 just_m7 just_sus2 just_sus4
+ * Pick a tuning that has the ratios: 7ths want 31, 22, 41, 53 or 72-EDO;
+ * 11ths and neutral thirds want 24, 22, 41 or 72; 5-limit wants 31, 53, 72.
+ * An unknown name gives an empty chord and the list on stderr. */
+chord micro_chord(const char *name, uint8_t edo);

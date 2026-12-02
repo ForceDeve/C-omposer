@@ -64,6 +64,23 @@ extern chord chord_L(chord c);
 extern chord chord_R(chord c);
 extern "cm7l_chord_name" string chord_name(const chord *c);
 
+/* qualities: the third (and for aug/dim the fifth) change, in the chord's tuning */
+extern "chord_to_major" chord to_major(chord c);
+extern "chord_to_minor" chord to_minor(chord c);
+extern "chord_to_sus2" chord to_sus2(chord c);
+extern "chord_to_sus4" chord to_sus4(chord c);
+extern "chord_to_sus4" chord to_sus(chord c);
+extern "chord_to_aug" chord to_aug(chord c);
+extern "chord_to_dim" chord to_dim(chord c);
+/* open voicing + the bass's 3rd and 4th harmonics on top */
+extern "chord_shimmer" chord shimmer(chord c);
+
+/* just intonation and microtonal chords */
+extern int32_t ratio_steps(int32_t num, int32_t den, uint8_t edo = 0);
+extern float ratio_error(int32_t num, int32_t den, uint8_t edo = 0);
+extern "chord_just" chord just_chord(note root, string ratios, uint8_t edo = 0);
+extern chord micro_chord(string name, uint8_t edo = 0);
+
 extern int32_t wheel_size(wheel w, uint8_t edo);
 extern int32_t wheel_pos(note n, wheel w, uint8_t edo);
 extern note    wheel_note(int32_t pos, wheel w, uint8_t edo);
@@ -185,6 +202,7 @@ extern sound fx_eq(sound s, eq_kind kind, float32 freq, float32 gain_db, float32
 extern sound fx_compress(sound s, float32 threshold_db, float32 ratio, float32 attack_ms, float32 release_ms, float32 makeup_db);
 extern sound fx_pump(sound s, uint32_t every, float32 depth, float32 release);
 extern sound fx_limit(sound s, float32 ceiling_db);
+extern sound fx_shimmer(sound s, float32 size, float32 decay, float32 shimmer, float32 mix);
 
 /* ---- your own synths: voices ------------------------------------- */
 
