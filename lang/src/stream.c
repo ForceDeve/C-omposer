@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sched.h>
+#include <unistd.h>
 
 /* ------------------------------------------------------------------ */
 /*  Thread state                                                       */
@@ -149,7 +151,170 @@ typedef struct ssession {
     sinst  **all;                             /* in creation order, for teardown */
     int      nall, capall;
     atomic_bool failed;
+    char     err[600];                        /* the first failure's reason */
+    bool     parallel;                        /* children render ahead on the pool */
+    atomic_int inflight;                      /* pool tasks of this session not finished */
 } ssession;
+
+/* ------------------------------------------------------------------ */
+/*  The render pool: while an instance renders a run, its children     */
+/*  render their next frames on other cores. Readers that get there    */
+/*  first wait for them; the numbers are the same either way.          */
+/* ------------------------------------------------------------------ */
+
+#define AHEAD 8192                            /* frames a child may render ahead of its reader */
+
+__thread int audio_serial;                    /* > 0: render on this thread only */
+static __thread bool in_pool;                 /* a pool thread: never waits for a stream to grow */
+static __thread char last_error[600];         /* why the last render on this thread failed */
+
+/* fork-join work (pool_for): helpers take indexes until none are left */
+typedef struct pbatch {
+    atomic_int next, done, refs;
+    int n;
+    void (*fn)(void *ctx, int i);
+    void *ctx;
+    pthread_mutex_t m;
+    pthread_cond_t cv;
+} pbatch;
+
+typedef struct ptask { sinst *I; pbatch *b; struct ptask *next; } ptask;
+
+static void batch_work(pbatch *b)
+{
+    for (;;) {
+        int i = atomic_fetch_add(&b->next, 1);
+        if (i >= b->n) break;
+        b->fn(b->ctx, i);
+        if (atomic_fetch_add(&b->done, 1) + 1 == b->n) {
+            pthread_mutex_lock(&b->m);
+            pthread_cond_broadcast(&b->cv);
+            pthread_mutex_unlock(&b->m);
+        }
+    }
+}
+
+static void batch_unref(pbatch *b)
+{
+    if (atomic_fetch_sub(&b->refs, 1) != 1) return;
+    pthread_mutex_destroy(&b->m);
+    pthread_cond_destroy(&b->cv);
+    free(b);
+}
+
+static struct {
+    pthread_mutex_t m;
+    pthread_cond_t  cv;
+    ptask *head, *tail;
+    int    threads;
+} pool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, 0 };
+
+static void produce(sinst *I, int64_t upto);
+
+static void *pool_main(void *arg)
+{
+    (void)arg;
+    audio_fp_setup();
+    audio_in_render = 1;
+    in_pool = true;
+    for (;;) {
+        pthread_mutex_lock(&pool.m);
+        while (!pool.head) pthread_cond_wait(&pool.cv, &pool.m);
+        ptask *t = pool.head;
+        pool.head = t->next;
+        if (!pool.head) pool.tail = NULL;
+        pthread_mutex_unlock(&pool.m);
+        if (t->b) {                                  /* helping with a pool_for */
+            batch_work(t->b);
+            batch_unref(t->b);
+            free(t);
+            continue;
+        }
+        sinst *I = t->I;
+        free(t);
+        pthread_mutex_lock(&I->m);
+        int64_t want = I->want;
+        I->queued = false;
+        pthread_mutex_unlock(&I->m);
+        if (!atomic_load(&I->S->failed)) produce(I, want);
+        atomic_fetch_sub(&I->S->inflight, 1);
+    }
+    return NULL;
+}
+
+static pthread_once_t pool_once = PTHREAD_ONCE_INIT;
+static void pool_start(void)
+{
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    const char *env = getenv("CM7_THREADS");
+    if (env && atoi(env) > 0) n = atoi(env);
+    if (n > 64) n = 64;
+    for (long i = 0; i + 1 < n; i++) {               /* the reader's thread works too */
+        pthread_t th;
+        pthread_attr_t a;
+        pthread_attr_init(&a);
+        pthread_attr_setstacksize(&a, 16u << 20);      /* voices can nest calls deeply */
+        if (pthread_create(&th, &a, pool_main, NULL) == 0) { pthread_detach(th); pool.threads++; }
+        pthread_attr_destroy(&a);
+    }
+}
+
+/* Ask the pool to render I up to `upto` (if it isn't there yet). */
+static void prefetch(sinst *I, int64_t upto)
+{
+    pthread_mutex_lock(&I->m);
+    bool go = I->pos < upto && !(I->end >= 0 && I->pos >= I->end) && upto > I->want;
+    if (go) I->want = upto;
+    bool post = go && !I->queued && !I->busy;
+    if (post) I->queued = true;
+    pthread_mutex_unlock(&I->m);
+    if (!post) return;
+    ptask *t = malloc(sizeof *t);
+    if (!t) { pthread_mutex_lock(&I->m); I->queued = false; pthread_mutex_unlock(&I->m); return; }
+    t->I = I;
+    t->b = NULL;
+    t->next = NULL;
+    atomic_fetch_add(&I->S->inflight, 1);
+    pthread_mutex_lock(&pool.m);
+    if (pool.tail) pool.tail->next = t; else pool.head = t;
+    pool.tail = t;
+    pthread_cond_signal(&pool.cv);
+    pthread_mutex_unlock(&pool.m);
+}
+
+/* fn(ctx, i) for every i in [0, n), on this thread and the pool; returns
+ * when all have run. The calling thread works too, so it never waits for
+ * a pool that is busy elsewhere. */
+void pool_for(int n, void (*fn)(void *ctx, int i), void *ctx)
+{
+    pthread_once(&pool_once, pool_start);
+    if (n <= 1 || pool.threads == 0) { for (int i = 0; i < n; i++) fn(ctx, i); return; }
+    pbatch *b = calloc(1, sizeof *b);
+    if (!b) { for (int i = 0; i < n; i++) fn(ctx, i); return; }
+    b->n = n;
+    b->fn = fn;
+    b->ctx = ctx;
+    pthread_mutex_init(&b->m, NULL);
+    pthread_cond_init(&b->cv, NULL);
+    int helpers = n - 1 < pool.threads ? n - 1 : pool.threads;
+    atomic_init(&b->refs, 1 + helpers);
+    pthread_mutex_lock(&pool.m);
+    for (int h = 0; h < helpers; h++) {              /* at the front: someone is waiting on these */
+        ptask *t = calloc(1, sizeof *t);
+        if (!t) { atomic_fetch_sub(&b->refs, 1); continue; }
+        t->b = b;
+        t->next = pool.head;
+        pool.head = t;
+        if (!pool.tail) pool.tail = t;
+    }
+    pthread_cond_broadcast(&pool.cv);
+    pthread_mutex_unlock(&pool.m);
+    batch_work(b);
+    pthread_mutex_lock(&b->m);
+    while (atomic_load(&b->done) < n) pthread_cond_wait(&b->cv, &b->m);
+    pthread_mutex_unlock(&b->m);
+    batch_unref(b);
+}
 
 static ssession *session_new(void)
 {
@@ -159,6 +324,8 @@ static ssession *session_new(void)
     S->cap = 64;
     S->tab = calloc((size_t)S->cap, sizeof *S->tab);
     if (!S->tab) { free(S); return NULL; }
+    pthread_once(&pool_once, pool_start);
+    S->parallel = pool.threads > 0 && audio_serial == 0;
     return S;
 }
 
@@ -167,6 +334,8 @@ static void inst_free(sinst *I);
 static void session_free(ssession *S)
 {
     if (!S) return;
+    atomic_store(&S->failed, true);               /* queued work for it stops at once */
+    while (atomic_load(&S->inflight) > 0) sched_yield();
     for (int i = S->nall; i-- > 0;) inst_free(S->all[i]);
     free(S->all);
     free(S->tab);
@@ -174,22 +343,71 @@ static void session_free(ssession *S)
     free(S);
 }
 
+void sinst_fail(sinst *I, const char *why)
+{
+    ssession *S = I->S;
+    pthread_mutex_lock(&S->m);
+    if (!S->err[0] && why) snprintf(S->err, sizeof S->err, "%s", why);
+    pthread_mutex_unlock(&S->m);
+    atomic_store(&S->failed, true);
+}
+
 static bool same_hash(const snode *a, const snode *b) { return a->h[0] == b->h[0] && a->h[1] == b->h[1]; }
 
 static sinst *inst_new(ssession *S, snode *n);
 
-/* The session's instance of a node: one per distinct recipe. */
-static sinst *instantiate(ssession *S, snode *n)
+static sinst *table_find(ssession *S, const snode *n)
 {
-    pthread_mutex_lock(&S->m);
     uint32_t mask = (uint32_t)S->cap - 1, i = (uint32_t)n->h[0] & mask;
     while (S->tab[i]) {
-        if (same_hash(S->tab[i]->n, n)) { sinst *I = S->tab[i]; pthread_mutex_unlock(&S->m); return I; }
+        if (same_hash(S->tab[i]->n, n)) return S->tab[i];
         i = (i + 1) & mask;
     }
+    return NULL;
+}
+
+static void reader_add(sinst *C, sedge *e)      /* with C->m held */
+{
+    if (C->nreaders % 8 == 0) {
+        sedge **r = realloc(C->readers, (size_t)(C->nreaders + 8) * sizeof *r);
+        if (!r) return;
+        C->readers = r;
+    }
+    e->child = C;
+    e->cursor = 0;
+    C->readers[C->nreaders++] = e;
+}
+
+static void table_put(ssession *S, sinst *I);
+
+/* A reader (from frame 0) for node n: the session's instance of the same
+ * recipe if it still has frame 0, else a new one. One render per distinct
+ * recipe, so a sound used twice is computed once. */
+static sinst *attach(ssession *S, snode *n, sedge *e)
+{
+    pthread_mutex_lock(&S->m);
+    sinst *I = table_find(S, n);
     pthread_mutex_unlock(&S->m);
-    sinst *I = inst_new(S, n);                /* makes the children's instances first */
+    if (I) {
+        pthread_mutex_lock(&I->m);
+        bool ok = I->base_block == 0 && !I->dropped;
+        if (ok) reader_add(I, e);
+        pthread_mutex_unlock(&I->m);
+        if (ok) return I;
+    }
+    I = inst_new(S, n);                          /* makes the children's instances first */
     if (!I) return NULL;
+    pthread_mutex_lock(&I->m);
+    reader_add(I, e);
+    pthread_mutex_unlock(&I->m);
+    table_put(S, I);
+    return I;
+}
+
+/* The table's instance for I's recipe becomes I. */
+static void table_put(ssession *S, sinst *I)
+{
+    snode *n = I->n;
     pthread_mutex_lock(&S->m);
     if (S->count * 2 + 2 > S->cap) {
         int cap = S->cap * 2;
@@ -207,31 +425,11 @@ static sinst *instantiate(ssession *S, snode *n)
             S->cap = cap;
         }
     }
-    mask = (uint32_t)S->cap - 1;
-    i = (uint32_t)n->h[0] & mask;
-    while (S->tab[i]) {
-        if (same_hash(S->tab[i]->n, n)) {        /* made meanwhile by another thread */
-            sinst *other = S->tab[i];
-            pthread_mutex_unlock(&S->m);
-            return other;                        /* (ours stays in `all`, unused) */
-        }
-        i = (i + 1) & mask;
-    }
-    S->tab[i] = I;
-    S->count++;
+    uint32_t mask = (uint32_t)S->cap - 1, i = (uint32_t)n->h[0] & mask;
+    while (S->tab[i] && !same_hash(S->tab[i]->n, n)) i = (i + 1) & mask;
+    if (!S->tab[i]) S->count++;
+    S->tab[i] = I;                               /* (a replaced one lives on in `all`) */
     pthread_mutex_unlock(&S->m);
-    return I;
-}
-
-static void add_reader(sinst *C, sedge *e)
-{
-    pthread_mutex_lock(&C->m);
-    if (C->nreaders % 8 == 0) {
-        sedge **r = realloc(C->readers, (size_t)(C->nreaders + 8) * sizeof *r);
-        if (r) C->readers = r;
-    }
-    if (C->readers) C->readers[C->nreaders++] = e;
-    pthread_mutex_unlock(&C->m);
 }
 
 static sinst *inst_new(ssession *S, snode *n)
@@ -259,11 +457,8 @@ static sinst *inst_new(ssession *S, snode *n)
         I->kid = calloc((size_t)n->nkid, sizeof *I->kid);
         if (!I->kid) return NULL;
         I->nkid = n->nkid;
-        for (int k = 0; k < n->nkid; k++) {
-            I->kid[k].child = instantiate(S, n->kid[k]);
-            if (!I->kid[k].child) { atomic_store(&S->failed, true); continue; }
-            add_reader(I->kid[k].child, &I->kid[k]);
-        }
+        for (int k = 0; k < n->nkid; k++)
+            if (!attach(S, n->kid[k], &I->kid[k])) atomic_store(&S->failed, true);
     }
     return I;
 }
@@ -304,7 +499,7 @@ static float *block_for(sinst *I, int64_t b)
 /* Free blocks every reader is past. Called with I->m held. */
 static void trim(sinst *I)
 {
-    if (!I->nreaders) return;
+    if (!I->nreaders || I->keep) return;
     int64_t low = INT64_MAX;
     for (int i = 0; i < I->nreaders; i++) if (I->readers[i]->cursor < low) low = I->readers[i]->cursor;
     if (low > I->pos) low = I->pos;
@@ -327,15 +522,29 @@ static void produce(sinst *I, int64_t upto)
     for (;;) {
         if (I->pos >= upto || (I->end >= 0 && I->pos >= I->end) || atomic_load(&I->S->failed)) break;
         if (I->busy) { pthread_cond_wait(&I->cv, &I->m); continue; }
+        /* a stream's timeline: only frames nothing more can be added to */
+        int64_t lim = I->n->ops->avail && !I->n->mat_done ? I->n->ops->avail(I) : INT64_MAX;
+        if (I->pos >= lim) {
+            if (in_pool) break;                      /* prefetch: come back later */
+            pthread_cond_wait(&I->cv, &I->m);
+            continue;
+        }
         I->busy = true;
         int64_t from = I->pos;
         int64_t n = upto - from;
         if (n > CHUNK) n = CHUNK;
+        if (n > lim - from) n = lim - from;
         if (I->end >= 0 && n > I->end - from) n = I->end - from;
         int64_t room = SOUT_BLOCK - from % SOUT_BLOCK;   /* never across a storage block */
         if (n > room) n = room;
         float *mem = block_for(I, from / SOUT_BLOCK);
         pthread_mutex_unlock(&I->m);
+
+        /* the children's next frames, on other cores, while this run goes */
+        if (I->S->parallel && !I->n->mat_done)
+            for (int k = 0; k < I->nkid; k++)
+                if (I->kid[k].child)
+                    prefetch(I->kid[k].child, from + n + AHEAD + I->n->ops->lookahead - I->n->kid_off[k]);
 
         if (!mem) fail(I);
         else {
@@ -423,9 +632,25 @@ static bool copy_out(sinst *C, int64_t from, uint32_t n, float *l, float *r)
     return zero;
 }
 
+static bool edge_read(sedge *e, int64_t from, uint32_t n, float *l, float *r);
+
 bool sinst_read(sinst *I, int k, int64_t from, uint32_t n, float *l, float *r)
 {
-    sedge *e = &I->kid[k];
+    return edge_read(&I->kid[k], from, n, l, r);
+}
+
+static int64_t edge_end(sedge *e)
+{
+    sinst *C = e->child;
+    if (!C) return 0;
+    pthread_mutex_lock(&C->m);
+    int64_t end = C->end;
+    pthread_mutex_unlock(&C->m);
+    return end;
+}
+
+static bool edge_read(sedge *e, int64_t from, uint32_t n, float *l, float *r)
+{
     sinst *C = e->child;
     if (!C) { memset(l, 0, n * sizeof *l); memset(r, 0, n * sizeof *r); return true; }
     if (from + n > 0) produce(C, from + n);
@@ -450,14 +675,15 @@ bool snode_materialize(snode *n)
     if (n->mat_done) { pthread_mutex_unlock(&n->mat_lock); return true; }
     dsp_tables_init();
     audio_fp_setup();
+    /* the song's code waits here: it lets go of the globals meanwhile */
+    int token = audio_voice_hooks && audio_voice_hooks->yield ? audio_voice_hooks->yield() : 0;
     ssession *S = session_new();
-    sinst *root = S ? instantiate(S, n) : NULL;
+    sedge ext = { 0 };
+    sinst *root = S ? attach(S, n, &ext) : NULL;
     bool ok = root && !atomic_load(&S->failed);
-    sedge ext = { root, 0 };
     float *L = NULL, *R = NULL;
     int64_t cap = 0, got = 0;
     if (ok) {
-        add_reader(root, &ext);
         audio_in_render++;
         for (;;) {
             produce(root, got + SOUT_BLOCK);
@@ -497,11 +723,24 @@ bool snode_materialize(snode *n)
         n->mat_frames = (uint32_t)got;
         n->mat_done = ok;
     }
-    if (!ok) { free(L); free(R); if (n->mat_l == L) { n->mat_l = n->mat_r = NULL; } }
+    if (!ok) {
+        free(L); free(R);
+        if (n->mat_l == L) { n->mat_l = n->mat_r = NULL; }
+        snprintf(last_error, sizeof last_error, "%s", S && S->err[0] ? S->err : "out of memory");
+    }
+    if (getenv("CM7_STREAM_DEBUG")) {
+        int ninst = S ? S->nall : 0, nglob = 0;
+        for (int i = 0; i < ninst; i++) if (S->all[i]->n->flags & SNF_GLOBALS) nglob++;
+        fprintf(stderr, "render %-12s %8.2f s audio  %4d instances (%d with globals)  parallel %d\n", n->ops->name,
+                got / (double)audio.rate, ninst, nglob, S ? S->parallel : 0);
+    }
     session_free(S);
+    if (audio_voice_hooks && audio_voice_hooks->resume) audio_voice_hooks->resume(token);
     pthread_mutex_unlock(&n->mat_lock);
     return ok;
 }
+
+const char *audio_render_error(void) { return last_error; }
 
 /* ------------------------------------------------------------------ */
 /*  Sounds and nodes                                                   */
@@ -591,7 +830,7 @@ static void buf_run(sinst *I, void *st, float *l, float *r, uint32_t n)
     }
 }
 static void buf_drop(snode *n) { buf_par *b = n->par; if (b) { free(b->l); free(b->r); free(b); } }
-static const snode_ops buf_ops = { "buffer", 0, buf_start, buf_run, NULL, buf_drop, 0 };
+static const snode_ops buf_ops = { "buffer", 0, buf_start, buf_run, NULL, buf_drop, 0, NULL };
 
 snode *snode_buffer(float *l, float *r, uint32_t frames, uint32_t length)
 {
@@ -617,7 +856,7 @@ static void sil_run(sinst *I, void *st, float *l, float *r, uint32_t n)
     memset(r, 0, n * sizeof *r);
 }
 static void free_par(snode *n) { free(n->par); }
-static const snode_ops sil_ops = { "silence", 0, sil_start, sil_run, NULL, free_par, 0 };
+static const snode_ops sil_ops = { "silence", 0, sil_start, sil_run, NULL, free_par, 0, NULL };
 
 snode *snode_silence(uint32_t frames, uint32_t length)
 {
@@ -692,7 +931,7 @@ static bool sum_start(sinst *I, void *st)
     return true;
 }
 
-static const snode_ops sum_ops = { "sum", sizeof(sum_state), sum_start, sum_run, NULL, free_par, 0 };
+static const snode_ops sum_ops = { "sum", sizeof(sum_state), sum_start, sum_run, NULL, free_par, 0, NULL };
 
 snode *snode_sum(snode **parts, const int64_t *offsets, int n, bool first_acc,
                  uint32_t min_frames, uint32_t length)
@@ -735,7 +974,7 @@ static void scale_run(sinst *I, void *st, float *l, float *r, uint32_t n)
     if (e >= 0) I->end = e;
 }
 
-static const snode_ops scale_ops = { "scale", 0, NULL, scale_run, NULL, free_par, 0 };
+static const snode_ops scale_ops = { "scale", 0, NULL, scale_run, NULL, free_par, 0, NULL };
 
 snode *snode_scale(snode *in, float gl, float gr)
 {
@@ -751,4 +990,287 @@ snode *snode_scale(snode *in, float gl, float gr)
     shash_f32(&h, gr);
     shash_done(&h, s);
     return s;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Streams: a timeline that grows while it plays, then the master     */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The timeline is a sum from zero of its parts, added in order at their
+ * frames: the same arithmetic as a song's sum, so a song streamed part by
+ * part gives the same samples as the song rendered whole. Parts can be
+ * added while it renders, but never before its horizon: frames before the
+ * horizon are final, and that is as far as it renders until the song says
+ * more (commit) or that it is done (close).
+ */
+typedef struct { snode *n; int64_t at; } tl_part;
+
+typedef struct {
+    pthread_mutex_t m;
+    tl_part *part;
+    int      n, cap;
+    int64_t  horizon;
+    bool     closed;
+    bool     keep;            /* keep parts whole: a part added again replays */
+    sinst   *inst;
+} tl_par;
+
+typedef struct {
+    sedge  **e;               /* a reader per part taken so far */
+    int64_t *at;
+    int      ne, cap;
+    float    tl[CHUNK], tr[CHUNK];
+} tl_st;
+
+static int64_t tl_avail(sinst *I)
+{
+    tl_par *p = I->n->par;
+    pthread_mutex_lock(&p->m);
+    int64_t h = p->closed ? INT64_MAX : p->horizon;
+    pthread_mutex_unlock(&p->m);
+    return h;
+}
+
+static bool tl_start(sinst *I, void *st)
+{
+    (void)st;
+    tl_par *p = I->n->par;
+    pthread_mutex_lock(&p->m);
+    p->inst = I;
+    pthread_mutex_unlock(&p->m);
+    return true;
+}
+
+/* parts added since the last run: readers for them */
+static void tl_take(sinst *I, tl_st *st)
+{
+    tl_par *p = I->n->par;
+    pthread_mutex_lock(&p->m);
+    int total = p->n;
+    for (int k = st->ne; k < total; k++) {
+        if (st->ne == st->cap) {
+            int cap = st->cap ? st->cap * 2 : 16;
+            sedge **e = realloc(st->e, (size_t)cap * sizeof *e);
+            int64_t *at = e ? realloc(st->at, (size_t)cap * sizeof *at) : NULL;
+            if (e) st->e = e;
+            if (!e || !at) { fail(I); break; }
+            st->at = at;
+            st->cap = cap;
+        }
+        sedge *e = calloc(1, sizeof *e);
+        if (!e) { fail(I); break; }
+        st->e[st->ne] = e;
+        st->at[st->ne] = p->part[k].at;
+        st->ne++;
+        sinst *C = attach(I->S, p->part[k].n, e);
+        if (!C) { fail(I); break; }
+        if (p->keep) { pthread_mutex_lock(&C->m); C->keep = true; pthread_mutex_unlock(&C->m); }
+    }
+    pthread_mutex_unlock(&p->m);
+}
+
+static void tl_run(sinst *I, void *vst, float *l, float *r, uint32_t n)
+{
+    tl_st *st = vst;
+    tl_par *p = I->n->par;
+    tl_take(I, st);
+    const int64_t from = I->pos;
+    if (I->S->parallel)
+        for (int k = 0; k < st->ne; k++)
+            if (st->e[k]->child) prefetch(st->e[k]->child, from + n + AHEAD - st->at[k]);
+    memset(l, 0, n * sizeof *l);
+    memset(r, 0, n * sizeof *r);
+    for (int k = 0; k < st->ne; k++) {
+        int64_t off = st->at[k];
+        int64_t a = from - off, b = a + n;
+        if (b <= 0) continue;
+        int64_t e = edge_end(st->e[k]);
+        if (e >= 0 && a >= e) continue;
+        if (a < 0) a = 0;
+        edge_read(st->e[k], a, (uint32_t)(b - a), st->tl, st->tr);
+        e = edge_end(st->e[k]);
+        if (e >= 0 && b > e) b = e;
+        uint32_t at = (uint32_t)(a + off - from), cnt = b > a ? (uint32_t)(b - a) : 0;
+        for (uint32_t i = 0; i < cnt; i++) {
+            l[at + i] += st->tl[i];
+            r[at + i] += st->tr[i];
+        }
+    }
+    /* the end: closed, and every part has one */
+    pthread_mutex_lock(&p->m);
+    bool closed = p->closed && st->ne == p->n;
+    pthread_mutex_unlock(&p->m);
+    if (!closed) return;
+    int64_t end = 0;
+    for (int k = 0; k < st->ne; k++) {
+        int64_t e = edge_end(st->e[k]);
+        if (e < 0) return;
+        if (st->at[k] + e > end) end = st->at[k] + e;
+    }
+    I->end = end;
+}
+
+static void tl_stop(sinst *I, void *vst)
+{
+    (void)I;
+    tl_st *st = vst;
+    for (int k = 0; k < st->ne; k++) free(st->e[k]);
+    free(st->e);
+    free(st->at);
+}
+
+static void tl_drop(snode *n)
+{
+    tl_par *p = n->par;
+    if (!p) return;
+    for (int k = 0; k < p->n; k++) snode_unref(p->part[k].n);
+    free(p->part);
+    pthread_mutex_destroy(&p->m);
+    free(p);
+}
+
+static const snode_ops tl_ops = { "timeline", sizeof(tl_st), tl_start, tl_run, tl_stop, tl_drop, 0, tl_avail };
+
+snode *snode_limit(snode *in, float ceiling_db);   /* fx.c */
+
+struct audio_stream {
+    ssession *S;
+    snode    *tl;             /* the timeline */
+    snode    *root;           /* limiter(timeline), or the timeline */
+    sinst    *ri;
+    sedge     ext;
+    int64_t   got;
+    char      err[600];
+};
+
+audio_stream *audio_stream_new(bool master)
+{
+    dsp_tables_init();
+    audio_stream *st = calloc(1, sizeof *st);
+    tl_par *p = st ? calloc(1, sizeof *p) : NULL;
+    if (!p) { free(st); return NULL; }
+    pthread_mutex_init(&p->m, NULL);
+    st->tl = snode_new(&tl_ops, p, 0, 0);
+    if (!st->tl) { free(p); free(st); return NULL; }
+    shash h;
+    shash_init(&h, "timeline");
+    shash_u64(&h, (uint64_t)(uintptr_t)st);      /* its own: never shared */
+    shash_done(&h, st->tl);
+    st->root = master ? snode_limit(snode_ref(st->tl), -1.0f) : snode_ref(st->tl);
+    st->S = st->root ? session_new() : NULL;
+    st->ri = st->S ? attach(st->S, st->root, &st->ext) : NULL;
+    if (!st->ri) { audio_stream_free(st); return NULL; }
+    return st;
+}
+
+static void tl_wake(audio_stream *st)
+{
+    tl_par *p = st->tl->par;
+    pthread_mutex_lock(&p->m);
+    sinst *I = p->inst;
+    pthread_mutex_unlock(&p->m);
+    if (!I) return;
+    pthread_mutex_lock(&I->m);
+    pthread_cond_broadcast(&I->cv);
+    pthread_mutex_unlock(&I->m);
+}
+
+bool audio_stream_add(audio_stream *st, sound s, int64_t at)
+{
+    tl_par *p = st->tl->par;
+    if (!s.node && !s.frames) { sound_free(&s); return true; }    /* nothing to hear */
+    snode *n = sound_node(&s);
+    sound_free(&s);
+    if (!n) return false;
+    pthread_mutex_lock(&p->m);
+    bool ok = !p->closed && at >= p->horizon;
+    if (ok && p->n == p->cap) {
+        int cap = p->cap ? p->cap * 2 : 16;
+        tl_part *part = realloc(p->part, (size_t)cap * sizeof *part);
+        if (part) { p->part = part; p->cap = cap; } else ok = false;
+    }
+    if (ok) p->part[p->n++] = (tl_part){ n, at };
+    pthread_mutex_unlock(&p->m);
+    if (!ok) snode_unref(n);
+    return ok;
+}
+
+void audio_stream_commit(audio_stream *st, int64_t upto)
+{
+    tl_par *p = st->tl->par;
+    pthread_mutex_lock(&p->m);
+    if (upto > p->horizon) p->horizon = upto;
+    pthread_mutex_unlock(&p->m);
+    tl_wake(st);
+}
+
+void audio_stream_close(audio_stream *st)
+{
+    tl_par *p = st->tl->par;
+    pthread_mutex_lock(&p->m);
+    p->closed = true;
+    pthread_mutex_unlock(&p->m);
+    tl_wake(st);
+}
+
+void audio_stream_cache(audio_stream *st, bool keep_parts)
+{
+    tl_par *p = st->tl->par;
+    pthread_mutex_lock(&p->m);
+    p->keep = keep_parts;
+    pthread_mutex_unlock(&p->m);
+}
+
+uint32_t audio_stream_read(audio_stream *st, float *l, float *r, uint32_t frames)
+{
+    if (!st->ri || atomic_load(&st->S->failed)) return 0;
+    audio_fp_setup();
+    audio_in_render++;
+    uint32_t done = 0;
+    while (done < frames) {
+        uint32_t n = frames - done;
+        produce(st->ri, st->got + n);
+        if (atomic_load(&st->S->failed)) break;
+        pthread_mutex_lock(&st->ri->m);
+        int64_t end = st->ri->end, pos = st->ri->pos;
+        pthread_mutex_unlock(&st->ri->m);
+        int64_t have = end >= 0 && end < pos ? end : pos;
+        if (have <= st->got) break;                    /* ended */
+        uint32_t k = have - st->got < n ? (uint32_t)(have - st->got) : n;
+        copy_out(st->ri, st->got, k, l + done, r + done);
+        st->got += k;
+        done += k;
+        pthread_mutex_lock(&st->ri->m);
+        st->ext.cursor = st->got;
+        trim(st->ri);
+        pthread_mutex_unlock(&st->ri->m);
+    }
+    audio_in_render--;
+    if (atomic_load(&st->S->failed) && !st->err[0])
+        snprintf(st->err, sizeof st->err, "%s", st->S->err[0] ? st->S->err : "the song couldn't be rendered");
+    return done;
+}
+
+int64_t audio_stream_position(const audio_stream *st) { return st->got; }
+
+int64_t audio_stream_end(audio_stream *st)
+{
+    if (!st->ri) return 0;
+    pthread_mutex_lock(&st->ri->m);
+    int64_t e = st->ri->end;
+    pthread_mutex_unlock(&st->ri->m);
+    return e;
+}
+
+const char *audio_stream_error(const audio_stream *st) { return st->err[0] ? st->err : NULL; }
+
+void audio_stream_free(audio_stream *st)
+{
+    if (!st) return;
+    if (st->tl) audio_stream_close(st);
+    session_free(st->S);
+    snode_unref(st->root);
+    snode_unref(st->tl);
+    free(st);
 }

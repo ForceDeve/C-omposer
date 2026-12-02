@@ -539,15 +539,9 @@ static bool instr_voice_run(instr_voice *sv, const instr_par *p, const instr_not
     }
 }
 
-/* Frames [b0, b0 + IGRID) into st->bl, br. */
-static void instr_block(sinst *I, instr_st *st, int64_t b0)
+/* Notes whose first output frame is before F start sounding. */
+static void instr_start_notes(const instr_par *p, instr_st *st, int64_t F)
 {
-    const instr_par *p = I->n->par;
-    const int64_t F = b0 + IGRID;
-    memset(st->bl, 0, sizeof st->bl);
-    memset(st->br, 0, sizeof st->br);
-    st->b0 = b0;
-    if (!st->voice) return;
     while (st->next < p->count && (int64_t)p->n[st->next].at - HB_DELAY < F) {
         const instr_note_par *np = &p->n[st->next];
         instr_voice *sv = calloc(1, sizeof *sv);
@@ -569,25 +563,103 @@ static void instr_block(sinst *I, instr_st *st, int64_t b0)
         st->voice[st->next] = sv;
         st->active[st->nactive++] = st->next++;
     }
+}
+
+/* A note that has rung out: its end counts, its voice goes. */
+static void instr_note_done(instr_st *st, const instr_par *p, uint32_t idx)
+{
+    instr_voice *sv = st->voice[idx];
+    int64_t e = (int64_t)p->n[idx].at + sv->i / 2;
+    if (e > st->end) st->end = e;
+    voice_free(sv);
+    st->voice[idx] = NULL;
+}
+
+static void instr_check_end(sinst *I, instr_st *st, const instr_par *p)
+{
+    if (st->next == p->count && st->nactive == 0)
+        I->end = st->end > p->len ? st->end : (p->len ? p->len : 1);
+}
+
+/* Frames [b0, b0 + IGRID) into st->bl, br: every note in turn (serial voices). */
+static void instr_block(sinst *I, instr_st *st, int64_t b0)
+{
+    const instr_par *p = I->n->par;
+    const int64_t F = b0 + IGRID;
+    memset(st->bl, 0, sizeof st->bl);
+    memset(st->br, 0, sizeof st->br);
+    st->b0 = b0;
+    if (!st->voice) return;
+    instr_start_notes(p, st, F);
     uint32_t keep = 0;
     for (uint32_t k = 0; k < st->nactive; k++) {
         uint32_t idx = st->active[k];
-        instr_voice *sv = st->voice[idx];
-        if (instr_voice_run(sv, p, &p->n[idx], b0, F, st->bl, st->br)) { st->active[keep++] = idx; continue; }
-        int64_t e = (int64_t)p->n[idx].at + sv->i / 2;
-        if (e > st->end) st->end = e;
-        voice_free(sv);
-        st->voice[idx] = NULL;
+        if (instr_voice_run(st->voice[idx], p, &p->n[idx], b0, F, st->bl, st->br)) st->active[keep++] = idx;
+        else instr_note_done(st, p, idx);
     }
     st->nactive = keep;
-    if (st->next == p->count && st->nactive == 0)
-        I->end = st->end > p->len ? st->end : (p->len ? p->len : 1);
+    instr_check_end(I, st, p);
+}
+
+/* Notes that share nothing play at the same time on several cores, each
+ * into its own buffer; the buffers are then added in note order, which
+ * gives each frame the same sum as playing them one after another. */
+typedef struct {
+    sinst *I;
+    instr_st *st;
+    const instr_par *p;
+    int64_t pos, F;
+    uint32_t n;
+    float *buf;             /* per sounding note: n frames left, then n right */
+    bool  *alive;
+} instr_job;
+
+static void instr_note_job(void *ctx, int k)
+{
+    instr_job *j = ctx;
+    uint32_t idx = j->st->active[k];
+    float *L = j->buf + (size_t)k * 2 * j->n, *R = L + j->n;
+    memset(L, 0, 2 * j->n * sizeof *L);
+    if (j->p->cap && audio_voice_hooks) audio_voice_hooks->enter(j->I, j->p->cap);
+    j->alive[k] = instr_voice_run(j->st->voice[idx], j->p, &j->p->n[idx], j->pos, j->F, L, R);
+    if (j->p->cap && audio_voice_hooks) audio_voice_hooks->leave(j->I, j->p->cap);
+}
+
+static void instr_run_parallel(sinst *I, instr_st *st, float *L, float *R, uint32_t n)
+{
+    const instr_par *p = I->n->par;
+    const int64_t pos = I->pos, F = pos + n;
+    memset(L, 0, n * sizeof *L);
+    memset(R, 0, n * sizeof *R);
+    if (!st->voice) return;
+    instr_start_notes(p, st, F);
+    if (st->nactive) {
+        instr_job j = { I, st, p, pos, F, n, NULL, NULL };
+        j.buf = malloc((size_t)st->nactive * 2 * n * sizeof *j.buf);
+        j.alive = malloc(st->nactive * sizeof *j.alive);
+        if (!j.buf || !j.alive) { free(j.buf); free(j.alive); sinst_fail(I, "out of memory"); return; }
+        pool_for((int)st->nactive, instr_note_job, &j);
+        uint32_t keep = 0;
+        for (uint32_t k = 0; k < st->nactive; k++) {
+            const float *bl = j.buf + (size_t)k * 2 * n, *br = bl + n;
+            for (uint32_t i = 0; i < n; i++) { L[i] += bl[i]; R[i] += br[i]; }
+            uint32_t idx = st->active[k];
+            if (j.alive[k]) st->active[keep++] = idx;
+            else instr_note_done(st, p, idx);
+        }
+        st->nactive = keep;
+        free(j.buf);
+        free(j.alive);
+    }
+    instr_check_end(I, st, p);
 }
 
 static void instr_run(sinst *I, void *vst, float *L, float *R, uint32_t n)
 {
     instr_st *st = vst;
     const instr_par *p = I->n->par;
+    /* Cm7 voices that touch no globals and draw no random numbers: notes in parallel */
+    if (p->cap && !(I->n->flags & SNF_SERIAL)) { instr_run_parallel(I, st, L, R, n); return; }
     if (p->cap && audio_voice_hooks) audio_voice_hooks->enter(I, p->cap);
     for (uint32_t k = 0; k < n;) {
         int64_t f = I->pos + k;
@@ -610,7 +682,7 @@ static void instr_drop(snode *n)
     free(p);
 }
 
-static const snode_ops instr_ops = { "instrument", sizeof(instr_st), instr_start, instr_run, instr_stop, instr_drop, 0 };
+static const snode_ops instr_ops = { "instrument", sizeof(instr_st), instr_start, instr_run, instr_stop, instr_drop, 0, NULL };
 
 sound instrument_render(const instrument *ins, const part *notes)
 {

@@ -179,7 +179,7 @@ static void reverb_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
     fx_end(I);
 }
 
-static const snode_ops reverb_ops = { "fx_reverb", sizeof(reverb_st), reverb_start, reverb_run, reverb_stop, fx_drop, 0 };
+static const snode_ops reverb_ops = { "fx_reverb", sizeof(reverb_st), reverb_start, reverb_run, reverb_stop, fx_drop, 0, NULL };
 
 sound fx_reverb(sound s, float size, float decay, float damping, float mix)
 {
@@ -235,7 +235,7 @@ static void delay_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
     fx_end(I);
 }
 
-static const snode_ops delay_ops = { "fx_delay", sizeof(delay_st), delay_start, delay_run, delay_stop, fx_drop, 0 };
+static const snode_ops delay_ops = { "fx_delay", sizeof(delay_st), delay_start, delay_run, delay_stop, fx_drop, 0, NULL };
 
 sound fx_delay(sound s, uint32_t time_ticks, float feedback, float tone, float mix, bool ping_pong)
 {
@@ -297,7 +297,7 @@ static void chorus_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
     fx_end(I);
 }
 
-static const snode_ops chorus_ops = { "fx_chorus", sizeof(chorus_st), chorus_start, chorus_run, chorus_stop, fx_drop, 0 };
+static const snode_ops chorus_ops = { "fx_chorus", sizeof(chorus_st), chorus_start, chorus_run, chorus_stop, fx_drop, 0, NULL };
 
 sound fx_chorus(sound s, float rate_hz, float depth_ms, float mix)
 {
@@ -347,7 +347,7 @@ static void drive_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
     fx_end(I);
 }
 
-static const snode_ops drive_ops = { "fx_drive", sizeof(drive_st), NULL, drive_run, NULL, fx_drop, 0 };
+static const snode_ops drive_ops = { "fx_drive", sizeof(drive_st), NULL, drive_run, NULL, fx_drop, 0, NULL };
 
 sound fx_drive(sound s, float drive_db, float tone, float mix)
 {
@@ -390,7 +390,7 @@ static void eq_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
     fx_end(I);
 }
 
-static const snode_ops eq_ops = { "fx_eq", sizeof(eq_st), NULL, eq_run, NULL, fx_drop, 0 };
+static const snode_ops eq_ops = { "fx_eq", sizeof(eq_st), NULL, eq_run, NULL, fx_drop, 0, NULL };
 
 sound fx_eq(sound s, eq_kind kind, float freq, float gain_db, float q)
 {
@@ -456,7 +456,7 @@ static void compress_run(sinst *I, void *vst, float *L, float *R, uint32_t frame
     fx_end(I);
 }
 
-static const snode_ops compress_ops = { "fx_compress", sizeof(comp_st), NULL, compress_run, NULL, fx_drop, 0 };
+static const snode_ops compress_ops = { "fx_compress", sizeof(comp_st), NULL, compress_run, NULL, fx_drop, 0, NULL };
 
 sound fx_compress(sound s, float threshold_db, float ratio, float attack_ms,
                   float release_ms, float makeup_db)
@@ -490,7 +490,7 @@ static void pump_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
     fx_end(I);
 }
 
-static const snode_ops pump_ops = { "fx_pump", 0, NULL, pump_run, NULL, fx_drop, 0 };
+static const snode_ops pump_ops = { "fx_pump", 0, NULL, pump_run, NULL, fx_drop, 0, NULL };
 
 sound fx_pump(sound s, uint32_t every_ticks, float depth, float release)
 {
@@ -693,7 +693,7 @@ static void lim_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
     fx_end(I);
 }
 
-static const snode_ops limit_ops = { "fx_limit", sizeof(lim_st), lim_start, lim_run, lim_stop, fx_drop, 0 };
+static const snode_ops limit_ops = { "fx_limit", sizeof(lim_st), lim_start, lim_run, lim_stop, fx_drop, 1024, NULL };
 
 sound fx_limit(sound s, float ceiling_db)
 {
@@ -705,4 +705,23 @@ sound fx_limit(sound s, float ceiling_db)
     uint32_t la = audio.rate / 200;                 /* 5 ms look-ahead */
     p->u[0] = la < 1 ? 1 : la;
     return fx_node(s, &limit_ops, p);
+}
+
+/* The limiter over a node (a stream's master): takes `in`. */
+snode *snode_limit(snode *in, float ceiling_db)
+{
+    dsp_tables_init();
+    fx_par *p = in ? par_new(FX_LIMIT) : NULL;
+    if (!p) { snode_unref(in); return NULL; }
+    p->f[0] = db_to_gain(ceiling_db);
+    uint32_t la = audio.rate / 200;
+    p->u[0] = la < 1 ? 1 : la;
+    bool lazy = audio_lazy_on();
+    audio_lazy(true);                            /* a recipe, whatever this thread's mode */
+    sound out = fx_node(sound_of_node(in, NULL), &limit_ops, p);
+    audio_lazy(lazy);
+    snode *n = out.node;
+    out.node = NULL;
+    sound_free(&out);
+    return n;
 }

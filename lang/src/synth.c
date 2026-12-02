@@ -259,6 +259,24 @@ static bool synth_voice_run(synth_voice *sv, const synth_patch *patch, const syn
     }
 }
 
+typedef struct {
+    synth_st *st;
+    const synth_par *p;
+    int64_t pos, F;
+    uint32_t n;
+    float *buf;             /* per sounding note: n frames left, then n right */
+    bool  *alive;
+} synth_job;
+
+static void synth_note_job(void *ctx, int k)
+{
+    synth_job *j = ctx;
+    uint32_t idx = j->st->active[k];
+    float *L = j->buf + (size_t)k * 2 * j->n, *R = L + j->n;
+    memset(L, 0, 2 * j->n * sizeof *L);
+    j->alive[k] = synth_voice_run(j->st->voice[idx], &j->p->p, &j->p->n[idx], j->pos, j->F, L, R);
+}
+
 static void synth_run(sinst *I, void *vst, float *L, float *R, uint32_t n)
 {
     synth_st *st = vst;
@@ -276,23 +294,42 @@ static void synth_run(sinst *I, void *vst, float *L, float *R, uint32_t n)
         st->voice[st->next] = sv;
         st->active[st->nactive++] = st->next++;
     }
+    /* every sounding note on its own core, into its own buffer; then added
+     * in note order (the same sum per frame as one after another) */
+    synth_job j = { st, p, pos, F, n, NULL, NULL };
+    if (st->nactive > 1) {
+        j.buf = malloc((size_t)st->nactive * 2 * n * sizeof *j.buf);
+        j.alive = malloc(st->nactive * sizeof *j.alive);
+        if (!j.buf || !j.alive) { free(j.buf); free(j.alive); j.buf = NULL; j.alive = NULL; }
+    }
+    if (j.buf) pool_for((int)st->nactive, synth_note_job, &j);
     uint32_t keep = 0;
     for (uint32_t k = 0; k < st->nactive; k++) {
         uint32_t idx = st->active[k];
         synth_voice *sv = st->voice[idx];
-        if (synth_voice_run(sv, &p->p, &p->n[idx], pos, F, L, R)) { st->active[keep++] = idx; continue; }
+        bool alive;
+        if (j.buf) {
+            const float *bl = j.buf + (size_t)k * 2 * n, *br = bl + n;
+            for (uint32_t i = 0; i < n; i++) { L[i] += bl[i]; R[i] += br[i]; }
+            alive = j.alive[k];
+        } else {
+            alive = synth_voice_run(sv, &p->p, &p->n[idx], pos, F, L, R);
+        }
+        if (alive) { st->active[keep++] = idx; continue; }
         int64_t e = (int64_t)p->n[idx].at + sv->i / 2;
         if (e > st->end) st->end = e;
         free(sv);
         st->voice[idx] = NULL;
     }
     st->nactive = keep;
+    free(j.buf);
+    free(j.alive);
     if (st->next == p->count && st->nactive == 0)
         I->end = st->end > p->len ? st->end : p->frames_alloc;
 }
 
 static void synth_drop(snode *n) { synth_par *p = n->par; if (p) { free(p->n); free(p); } }
-static const snode_ops synth_ops = { "synth", sizeof(synth_st), synth_start, synth_run, synth_stop, synth_drop, 0 };
+static const snode_ops synth_ops = { "synth", sizeof(synth_st), synth_start, synth_run, synth_stop, synth_drop, 0, NULL };
 
 static void hash_env(shash *h, const envelope *e)
 {
@@ -705,7 +742,7 @@ static void drums_run(sinst *I, void *vst, float *L, float *R, uint32_t n)
 }
 
 static void drums_drop(snode *n) { drums_par *p = n->par; if (p) { free(p->h); free(p->by_at); free(p); } }
-static const snode_ops drums_ops = { "drums", sizeof(drums_st), drums_start, drums_run, drums_stop, drums_drop, 0 };
+static const snode_ops drums_ops = { "drums", sizeof(drums_st), drums_start, drums_run, drums_stop, drums_drop, 0, NULL };
 
 static const drum_hit_par *sort_hits;
 static int by_hit_start(const void *a, const void *b)

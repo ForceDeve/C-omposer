@@ -55,12 +55,20 @@ typedef struct snode_ops {
     void   (*drop)(snode *n);             /* free the parameters */
     /* How far past its own position an instance reads its children. */
     uint32_t lookahead;
+    /* Frames before this are final (NULL: all). A stream's timeline waits
+     * here for the song to add what comes next. Called with I->m held. */
+    int64_t (*avail)(sinst *I);
 } snode_ops;
 
 /* Node flags */
 enum {
     SNF_GLOBALS = 1,        /* runs Cm7 code that touches mutable globals: swaps a snapshot in */
+    SNF_SERIAL  = 2,        /* its notes share state (globals, random numbers): one at a time, in order */
 };
+
+/* fn(ctx, i) for every i in [0, n) on this thread and the render pool;
+ * returns when all have run. */
+void pool_for(int n, void (*fn)(void *ctx, int i), void *ctx);
 
 struct snode {
     const snode_ops *ops;
@@ -106,6 +114,10 @@ struct sinst {
     pthread_mutex_t m;
     pthread_cond_t  cv;
     bool     busy;          /* a thread is producing it */
+    bool     queued;        /* waiting in the render pool */
+    int64_t  want;          /* the pool should produce up to here */
+    bool     keep;          /* keep all its output (a live part that may play again) */
+    bool     dropped;       /* its output was let go: it can't take new readers */
     /* Cm7 voices: a private copy of the globals they touch, and their own
      * random numbers (see stream_globals_*) */
     void    *gsnap;
@@ -146,6 +158,10 @@ typedef struct voice_hooks {
     void  (*leave)(sinst *I, void *cap);
     /* A render of the node is over (release what enter() set up in I). */
     void  (*inst_done)(sinst *I, void *cap);
+    /* The song's code is about to wait for a render: let go of what it
+     * holds (returns a token for resume), and take it back after. */
+    int   (*yield)(void);
+    void  (*resume)(int token);
 } voice_hooks;
 extern const voice_hooks *audio_voice_hooks;
 
@@ -159,6 +175,8 @@ bool   sinst_read(sinst *I, int k, int64_t from, uint32_t n, float *l, float *r)
 int64_t sinst_kid_end(sinst *I, int k);
 /* Make sure child k has produced frames up to `upto` (or ended). */
 void   sinst_kid_ensure(sinst *I, int k, int64_t upto);
+/* The render can't go on (why: shown to the user). */
+void   sinst_fail(sinst *I, const char *why);
 
 /* ---- node kinds (audio_core.c, fx.c, synth.c, voice.c) ------------- */
 

@@ -41,8 +41,20 @@ static void glock_init(void)
     pthread_mutex_init(&glock, &a);
     pthread_mutexattr_destroy(&a);
 }
-void cm7_globals_lock(void) { pthread_once(&glock_once, glock_init); pthread_mutex_lock(&glock); }
-void cm7_globals_unlock(void) { pthread_mutex_unlock(&glock); }
+static __thread int glock_depth;
+void cm7_globals_lock(void) { pthread_once(&glock_once, glock_init); pthread_mutex_lock(&glock); glock_depth++; }
+void cm7_globals_unlock(void) { glock_depth--; pthread_mutex_unlock(&glock); }
+
+/* Song code waiting for a render (sound_peak, reading samples ...) lets go
+ * of the globals while it waits: it isn't running, so voices may swap
+ * their copies in on any thread, and the render uses every core. */
+static int yield(void)
+{
+    int d = glock_depth;
+    for (int i = 0; i < d; i++) cm7_globals_unlock();
+    return d;
+}
+static void resume(int d) { for (int i = 0; i < d; i++) cm7_globals_lock(); }
 
 /* ---- which globals a voice may touch -------------------------------- */
 
@@ -203,6 +215,7 @@ static void *capture(const instrument *ins, shash *h, int *flags)
     shash_u64(h, p->serial);
     shash_f64(h, k->bpm);
     if (f->vg_rand) {
+        *flags |= SNF_SERIAL;                        /* one random stream, drawn in note order */
         k->rand = true;
         k->seed = cm7_rand_split();
         shash_u64(h, k->seed);
@@ -228,7 +241,7 @@ static void *capture(const instrument *ins, shash *h, int *flags)
             shash_bytes(h, k->bytes + k->off[i], (size_t)p->gtype[g]->size);
         }
         retain_all(k, k->bytes);
-        *flags |= SNF_GLOBALS;
+        *flags |= SNF_GLOBALS | SNF_SERIAL;
     }
     cm7_globals_unlock();
     return k;
@@ -286,6 +299,12 @@ static void leave(sinst *I, void *cap)
     }
     cm7_rand_cur = NULL;
     audio_voice_bpm = 0;
+    /* a voice that failed on this thread stops the render, with its reason */
+    Ctx *x = ctx_current(k->p);
+    if (x->failed) {
+        sinst_fail(I, x->err[0] ? x->err : "a voice failed");
+        x->failed = false;
+    }
 }
 
 static void inst_done(sinst *I, void *cap)
@@ -298,6 +317,6 @@ static void inst_done(sinst *I, void *cap)
     }
 }
 
-static const voice_hooks hooks = { capture, release, enter, leave, inst_done };
+static const voice_hooks hooks = { capture, release, enter, leave, inst_done, yield, resume };
 
 void cm7_voices_install(void) { audio_voice_hooks = &hooks; }

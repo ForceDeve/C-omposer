@@ -282,7 +282,7 @@ static bool render_samples(cm7_program *p, sound *s)
     x->err[0] = 0;
     bool ok = sound_materialize(s);
     if (x->failed) ok = fail(p, x);
-    else if (!ok) snprintf(state_of(p)->err, sizeof state_of(p)->err, "the song couldn't be rendered (out of memory?)");
+    else if (!ok) snprintf(state_of(p)->err, sizeof state_of(p)->err, "%s", audio_render_error());
     if (!ok) sound_free(s);
     return ok;
 }

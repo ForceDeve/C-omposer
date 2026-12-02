@@ -103,6 +103,34 @@ uint32_t sound_frames(const sound *s);
 /* The tempo in effect: inside a voice, the song's tempo when its synth()
  * was made; elsewhere audio.bpm. */
 double audio_bpm_now(void);
+/* Why the last render on this thread failed (a voice's error, ...). */
+const char *audio_render_error(void);
+
+/* ---- streams: play a timeline while it renders ---------------------- *
+ * Sounds are added at frame positions and the mix is read from the start,
+ * in order; rendering runs ahead on every core. The samples are the same
+ * however much is read at a time, and the same as rendering it whole.
+ * master: through the -1 dBTP limiter, as songs are written to files. */
+typedef struct audio_stream audio_stream;
+audio_stream *audio_stream_new(bool master);
+/* Place s (consumed) at frame `at`. False if `at` is before the committed
+ * horizon (that part is final) or the stream is closed. */
+bool     audio_stream_add(audio_stream *st, sound s, int64_t at);
+/* Nothing more will be added before frame `upto`: it can render that far. */
+void     audio_stream_commit(audio_stream *st, int64_t upto);
+/* Nothing more will be added: it ends when everything has rung out. */
+void     audio_stream_close(audio_stream *st);
+/* Keep each part's audio whole, so a part added again (the next pass of
+ * a loop) plays back instead of rendering again. */
+void     audio_stream_cache(audio_stream *st, bool keep_parts);
+/* The next frames into l, r; waits until they are rendered (and, before
+ * the horizon, until it moves). Returns how many: fewer than asked only at
+ * the end, 0 when it has ended or failed. */
+uint32_t audio_stream_read(audio_stream *st, float *l, float *r, uint32_t frames);
+int64_t  audio_stream_position(const audio_stream *st);     /* frames read so far */
+int64_t  audio_stream_end(audio_stream *st);                /* total frames once known, else -1 */
+const char *audio_stream_error(const audio_stream *st);     /* NULL: fine */
+void     audio_stream_free(audio_stream *st);
 
 void sound_mark_add(sound *s, sound_mark m);
 /* Move src's marks into dst, `offset` frames later. */
