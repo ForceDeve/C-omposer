@@ -258,6 +258,142 @@ static bool render_impl(cm7_program *p, const char *function, sound *out)
     return true;
 }
 
+/* ---- playing into a stream: what compile and live both do ----------- */
+
+struct cm7_player {
+    cm7_program  *p;
+    audio_stream *st;
+    bool     song;          /* main(): loop() passes follow */
+    int      pass;          /* passes added */
+    int64_t  cursor;        /* where the next pass starts */
+    sound    marks;         /* what was played, for //midi */
+};
+
+static bool player_add(cm7_player *pl, sound s)
+{
+    sound_marks_take(&pl->marks, &s, pl->cursor);
+    uint32_t len = s.length;
+    bool ok = audio_stream_add(pl->st, s, pl->cursor);
+    pl->cursor += len;
+    audio_stream_commit(pl->st, pl->cursor);      /* nothing more goes before the next pass */
+    if (!ok) snprintf(state_of(pl->p)->err, sizeof state_of(pl->p)->err, "the stream didn't take the song");
+    return ok;
+}
+
+cm7_player *cm7_player_new(cm7_program *p, const char *function, audio_stream *st)
+{
+    cm7_player *pl = calloc(1, sizeof *pl);
+    if (!pl) return NULL;
+    pl->p = p;
+    pl->st = st;
+    locale_t old = uselocale(c_numbers());
+    song_code_begin();
+    bool ok;
+    sound first = { 0 };
+    Func *f = program_find(p, function);
+    bool is_main = !strcmp(function, "main");
+    if (!f && !(is_main && cm7_has_loop(p))) {
+        snprintf(state_of(p)->err, sizeof state_of(p)->err, "there is no %s()", function);
+        ok = false;
+    } else if (!is_main || (f && kind_of(f) == CM7_FN_VOICE)) {
+        ok = render_impl(p, function, &first);      /* one function: its sound */
+    } else {
+        reset_globals(p);
+        audio.bpm = 120;
+        cm7_loop_count = 0;
+        pl->song = cm7_has_loop(p);
+        ok = !f || run_to_sound(p, f, &first, 0);
+    }
+    song_code_end();
+    uselocale(old);
+    if (ok) ok = player_add(pl, first);
+    else sound_free(&first);
+    if (!ok) { cm7_player_free(pl); return NULL; }
+    return pl;
+}
+
+bool cm7_player_next(cm7_player *pl)
+{
+    if (!pl->song) return false;
+    locale_t old = uselocale(c_numbers());
+    song_code_begin();
+    sound pass;
+    bool ok = loop_pass_impl(pl->p, pl->pass, &pass);
+    song_code_end();
+    uselocale(old);
+    if (!ok) return false;
+    pl->pass++;
+    return player_add(pl, pass);
+}
+
+bool    cm7_player_loops(const cm7_player *pl) { return pl->song; }
+int     cm7_player_passes(const cm7_player *pl) { (void)pl; return loop_count_cli > 0 ? loop_count_cli : cm7_loop_count; }
+int     cm7_player_pass(const cm7_player *pl) { return pl->pass; }
+int64_t cm7_player_cursor(const cm7_player *pl) { return pl->cursor; }
+const sound *cm7_player_marks(const cm7_player *pl) { return &pl->marks; }
+
+void cm7_player_free(cm7_player *pl)
+{
+    if (!pl) return;
+    sound_free(&pl->marks);
+    free(pl);
+}
+
+/* The song as it is written to a file: main() then its loop() passes
+ * (loop_count, or once), through the master limiter, rendered by the same
+ * stream live play uses: the samples you hear are the samples you get. */
+bool cm7_master(cm7_program *p, const char *function, sound *out)
+{
+    *out = (sound){ 0 };
+    audio_stream *st = audio_stream_new(true);
+    if (!st) { snprintf(state_of(p)->err, sizeof state_of(p)->err, "out of memory"); return false; }
+    cm7_player *pl = cm7_player_new(p, function, st);
+    bool ok = pl != NULL;
+    if (ok && cm7_player_loops(pl)) {
+        int n = cm7_player_passes(pl);
+        if (n <= 0) {
+            n = 1;
+            fprintf(stderr, "loop() played once: say how many times with loop_count(n) in main(), or --loop-count n\n");
+        }
+        for (int i = 0; i < n && ok; i++) ok = cm7_player_next(pl);
+    }
+    audio_stream_close(st);
+    size_t cap = 0;
+    uint32_t got = 0;
+    float *L = NULL, *R = NULL;
+    while (ok) {
+        if (got + 65536 > cap) {
+            size_t nc = cap ? cap * 2 : 1 << 20;
+            float *nl = realloc(L, nc * sizeof *nl);
+            if (nl) L = nl;
+            float *nr = nl ? realloc(R, nc * sizeof *nr) : NULL;
+            if (!nl || !nr) { ok = false; snprintf(state_of(p)->err, sizeof state_of(p)->err, "out of memory"); break; }
+            R = nr;
+            cap = nc;
+        }
+        uint32_t k = audio_stream_read(st, L + got, R + got, 65536);
+        got += k;
+        if (k < 65536) break;
+    }
+    if (ok && audio_stream_error(st)) {
+        ok = false;
+        snprintf(state_of(p)->err, sizeof state_of(p)->err, "%s", audio_stream_error(st));
+    }
+    if (ok) {
+        out->l = L;
+        out->r = R;
+        out->frames = got;
+        out->length = (uint32_t)cm7_player_cursor(pl);
+        sound_marks_take(out, (sound *)cm7_player_marks(pl), 0);
+    } else {
+        free(L);
+        free(R);
+    }
+    cm7_player_free(pl);
+    audio_stream_free(st);
+    return ok;
+}
+
 static bool call_number_impl(cm7_program *p, const char *function, double *out)
 {
     reset_globals(p);

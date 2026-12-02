@@ -70,6 +70,11 @@ target_link_libraries(test_source PRIVATE cm7_runtime)
 target_compile_options(test_source PRIVATE -Wall -Wextra)
 add_test(NAME source COMMAND test_source)
 
+add_executable(test_stream tests/test_stream.c)
+target_link_libraries(test_stream PRIVATE cm7_lang)
+target_compile_options(test_stream PRIVATE -Wall -Wextra)
+add_test(NAME stream COMMAND test_stream)
+
 add_executable(test_cm7 tests/test_cm7.c)
 target_link_libraries(test_cm7 PRIVATE cm7_lang)
 target_compile_options(test_cm7 PRIVATE -Wall -Wextra)

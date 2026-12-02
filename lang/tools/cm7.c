@@ -123,18 +123,18 @@ int main(int argc, char **argv)
     }
     cm7_set_loop_count(loops);
     sound s;
-    if (!cm7_render(p, call, &s)) {
+    /* mastered (-1 dBTP), by the same renderer live play uses */
+    if (!cm7_master(p, call, &s)) {
         fprintf(stderr, "%s\n", cm7_last_error(p));
         cm7_free(p);
         return 3;
     }
-    if (!s.frames && !s.node) {
+    if (!s.frames) {
         fprintf(stderr, "cm7: %s() made no sound\n", call);
         sound_free(&s);
         cm7_free(p);
         return 3;
     }
-    s = fx_limit(s, -1.0f);                     /* master to -1 dBTP */
     double secs = (double)s.frames / audio.rate;
     int rc = sound_save(&s, out);
     sound_free(&s);

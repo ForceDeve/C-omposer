@@ -52,6 +52,25 @@ const char *cm7_last_error(const cm7_program *p);
 /* Passes of loop() for cm7_render("main"), overriding loop_count() (0 = the program's). */
 void        cm7_set_loop_count(int n);
 
+/* The song as it is written to a file: main() then its loop() passes
+ * (loop_count, or once), through the master limiter. Rendered by the same
+ * stream live play uses, so a file and a live play are the same samples. */
+bool        cm7_master(cm7_program *p, const char *function, sound *out);
+
+/* Playing into a stream (audio.h): the function (or main()) goes in at
+ * frame 0, and each cm7_player_next() adds the next pass of loop() right
+ * after what is there, committing the stream up to it. Live play calls
+ * next() while the stream plays; cm7_master() calls it loop_count times. */
+typedef struct cm7_player cm7_player;
+cm7_player *cm7_player_new(cm7_program *p, const char *function, audio_stream *st);  /* NULL: cm7_last_error() */
+bool        cm7_player_next(cm7_player *pl);          /* false: no loop(), or it failed */
+bool        cm7_player_loops(const cm7_player *pl);   /* main() with a loop() */
+int         cm7_player_passes(const cm7_player *pl);  /* loop_count() asked for (0: it didn't say) */
+int         cm7_player_pass(const cm7_player *pl);    /* passes added so far */
+int64_t     cm7_player_cursor(const cm7_player *pl);  /* frame where the next pass starts */
+const sound *cm7_player_marks(const cm7_player *pl);  /* the notes played so far, for //midi */
+void        cm7_player_free(cm7_player *pl);
+
 /* Run a function that takes nothing and returns a number. */
 bool cm7_call_number(cm7_program *p, const char *function, double *out);
 
