@@ -31,8 +31,9 @@
 
 static ffi_type *part_elems[] = { &ffi_type_pointer, &ffi_type_uint32, &ffi_type_uint32, &ffi_type_uint32, NULL };
 static ffi_type ffi_part = { 0, 0, FFI_TYPE_STRUCT, part_elems };
-static ffi_type *sound_elems[] = { &ffi_type_pointer, &ffi_type_pointer, &ffi_type_uint32, &ffi_type_uint32, &ffi_type_pointer, NULL };
+static ffi_type *sound_elems[] = { &ffi_type_pointer, &ffi_type_pointer, &ffi_type_uint32, &ffi_type_uint32, &ffi_type_pointer, &ffi_type_pointer, NULL };   /* l r frames length marks node */
 static ffi_type ffi_sound = { 0, 0, FFI_TYPE_STRUCT, sound_elems };
+_Static_assert(sizeof(sound) == 4 * sizeof(void *) + 2 * sizeof(uint32_t), "sound changed: update sound_elems for libffi");
 
 static int count_elems(Type *t)
 {

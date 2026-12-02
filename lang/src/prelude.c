@@ -26,16 +26,7 @@ void play(sound s)  { song_play(&the_song, s); }
 void layer(sound s) { song_layer(&the_song, s); }
 void rest(uint32_t ticks) { song_rest(&the_song, ticks); }
 
-sound cm7_take_song(void)
-{
-    sound s = the_song.mix;
-    if (the_song.cursor > s.length) {           /* trailing rest() counts */
-        sound_resize(&s, the_song.cursor);
-        s.length = the_song.cursor;
-    }
-    the_song = song_new();
-    return s;
-}
+sound cm7_take_song(void) { return song_take(&the_song); }   /* a trailing rest() counts */
 
 /* ---- sound makers ------------------------------------------------ */
 

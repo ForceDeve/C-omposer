@@ -4,6 +4,7 @@ add_library(cm7_runtime STATIC
         src/music.c
         src/music_math.c
         src/audio_core.c
+        src/stream.c
         src/synth.c
         src/voice.c
         src/sampler.c

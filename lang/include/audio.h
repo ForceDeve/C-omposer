@@ -28,6 +28,13 @@
  * after another uses `length`, so tails ring over the next section.
  *
  * Rendering is deterministic: the same code gives the same audio file.
+ *
+ * Lazy sounds (see stream.h): with audio_lazy(true) on a thread, the
+ * functions here build a recipe (`node`) instead of rendering, and the
+ * renderer plays it later, block by block. Such a sound has node != NULL,
+ * no samples (l, r NULL, frames 0) and its `length`. Anything that needs
+ * samples renders it first: sound_materialize(). The default is eager, as
+ * before: every function returns rendered audio.
  */
 #pragma once
 
@@ -75,12 +82,22 @@ typedef struct {
 
 typedef struct sound_marks { sound_mark *v; uint32_t count, cap; } sound_marks;
 
+struct snode;
+
 typedef struct {
     float   *l, *r;
     uint32_t frames;   /* allocated audio, including tails */
     uint32_t length;   /* musical length in frames         */
     sound_marks *marks;  /* what's in it (NULL = nothing known) */
+    struct snode *node;  /* lazy: the recipe (no samples until materialized) */
 } sound;
+
+/* Lazy sounds on this thread: functions build recipes instead of audio. */
+void  audio_lazy(bool on);
+/* Render a lazy sound into samples (no-op for rendered ones). False if it
+ * failed (out of memory, a voice failed). */
+bool  sound_materialize(sound *s);
+bool  sound_is_lazy(const sound *s);
 
 void sound_mark_add(sound *s, sound_mark m);
 /* Move src's marks into dst, `offset` frames later. */
@@ -294,6 +311,7 @@ sound fx_limit(sound s, float ceiling_db);                                 /* tr
 typedef struct {
     sound    mix;
     uint32_t cursor;   /* frames */
+    struct song_parts *parts;   /* lazy sections (recipes), placed at their cursors */
 } song;
 
 song song_new(void);
@@ -303,3 +321,5 @@ void song_rest(song *s, uint32_t ticks);
 /* Masters (DC filter + true-peak limiter at -1 dBTP) and saves. 0 on success. */
 int  song_export(song *s, const char *path);
 void song_free(song *s);
+/* The song so far as one sound (a trailing rest counts), and a fresh song. */
+sound song_take(song *s);

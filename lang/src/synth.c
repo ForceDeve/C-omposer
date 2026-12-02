@@ -12,6 +12,7 @@
  *   - unison voices start at random phases and slowly drift
  */
 #include "synth_dsp.h"
+#include "stream.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -175,69 +176,193 @@ void patch_voice_tick(patch_voice_state *v, const synth_patch *p, bool gate, flo
     *out_r = rr * g * v->pan_r;
 }
 
-/* Render one note into out at frame `at`. Returns the frames written. */
-static uint32_t render_voice(const synth_patch *p, const note_event *e, float from_hz,
-                             sound *out, uint32_t at, uint32_t seed)
-{
-    patch_voice_state v;
-    patch_voice_init(&v, p, e->pitch, e->edo, e->velocity, from_hz, at, seed);
-
-    uint32_t gate = 2 * ticks_to_frames(e->length);              /* internal samples */
-    if (gate < 2) gate = 2;
-    uint32_t max_frames = gate / 2 + (uint32_t)(p->amp_env.release * 1.5f * audio.rate) + 64;
-    if (at + max_frames > out->frames && !sound_resize(out, at + max_frames)) return 0;
-
-    halfband hb = { 0 };
-    uint32_t i, flush = 0;
-    for (i = 0; i < 2 * max_frames; i++) {
-        float l, r;
-        patch_voice_tick(&v, p, i < gate, &l, &r);
-        if (v.amp.stage == ENV_DONE && ++flush > HB_TAPS + 2) break;
-        hb_push(&hb, l, r);
-        if (i & 1) {                                /* every 2nd: one output frame */
-            long o = (long)at + (long)(i >> 1) - HB_DELAY;
-            if (o >= 0 && (uint32_t)o < out->frames) {
-                float yl, yr;
-                hb_out(&hb, &yl, &yr);
-                out->l[o] += yl;
-                out->r[o] += yr;
-            }
-        }
-    }
-    return i / 2;
-}
-
 static int by_start(const void *a, const void *b)
 {
     const note_event *x = a, *y = b;
     return (x->start > y->start) - (x->start < y->start);
 }
 
-sound synth_render(const synth_patch *p, const part *notes)
+/*
+ * The synth as a node of the sound graph. Each note is its own voice from
+ * its start to when it has rung out; a run of frames ticks every sounding
+ * note in note order, so each frame gets the same sum, in the same order,
+ * as rendering note after note into one buffer.
+ */
+typedef struct {
+    note_event e;
+    uint32_t at, gate, max_frames, seed;
+    float    from_hz;
+} synth_note_par;
+
+typedef struct {
+    synth_patch p;
+    uint32_t    count, len, frames_alloc;
+    synth_note_par *n;          /* by start */
+} synth_par;
+
+typedef struct {
+    patch_voice_state v;
+    halfband hb;
+    uint32_t i, flush;          /* internal samples ticked; samples since the envelope ended */
+} synth_voice;
+
+typedef struct {
+    synth_voice **voice;        /* by note; set while it sounds */
+    uint32_t *active, nactive;  /* sounding notes, in note order */
+    uint32_t next;              /* first note not started */
+    int64_t  end;               /* furthest frame written: at + frames of each note */
+} synth_st;
+
+static bool synth_start(sinst *I, void *vst)
+{
+    synth_st *st = vst;
+    const synth_par *p = I->n->par;
+    if (!p->count) { I->end = p->frames_alloc; return true; }
+    st->voice = calloc(p->count, sizeof *st->voice);
+    st->active = calloc(p->count, sizeof *st->active);
+    return st->voice && st->active;
+}
+
+static void synth_stop(sinst *I, void *vst)
+{
+    synth_st *st = vst;
+    const synth_par *p = I->n->par;
+    for (uint32_t i = 0; st->voice && i < p->count; i++) free(st->voice[i]);
+    free(st->voice);
+    free(st->active);
+}
+
+/* Tick a note until its next output frame would be >= F (or it ends).
+ * Returns false when it has ended. */
+static bool synth_voice_run(synth_voice *sv, const synth_patch *patch, const synth_note_par *np,
+                            int64_t pos, int64_t F, float *L, float *R)
+{
+    const uint32_t limit = 2 * np->max_frames;
+    for (;;) {
+        uint32_t i = sv->i;
+        if (i >= limit) return false;
+        if (!(i & 1) && (int64_t)np->at + (i >> 1) - HB_DELAY >= F) return true;
+        float l, r;
+        patch_voice_tick(&sv->v, patch, i < np->gate, &l, &r);
+        if (sv->v.amp.stage == ENV_DONE && ++sv->flush > HB_TAPS + 2) return false;
+        hb_push(&sv->hb, l, r);
+        if (i & 1) {                                /* every 2nd: one output frame */
+            int64_t o = (int64_t)np->at + (i >> 1) - HB_DELAY;
+            if (o >= 0) {
+                float yl, yr;
+                hb_out(&sv->hb, &yl, &yr);
+                L[o - pos] += yl;
+                R[o - pos] += yr;
+            }
+        }
+        sv->i = i + 1;
+    }
+}
+
+static void synth_run(sinst *I, void *vst, float *L, float *R, uint32_t n)
+{
+    synth_st *st = vst;
+    const synth_par *p = I->n->par;
+    const int64_t pos = I->pos, F = pos + n;
+    memset(L, 0, n * sizeof *L);
+    memset(R, 0, n * sizeof *R);
+    if (!p->count) return;
+    /* notes whose first output frame is in this run start sounding */
+    while (st->next < p->count && (int64_t)p->n[st->next].at - HB_DELAY < F) {
+        const synth_note_par *np = &p->n[st->next];
+        synth_voice *sv = calloc(1, sizeof *sv);
+        if (!sv) { st->next++; continue; }
+        patch_voice_init(&sv->v, &p->p, np->e.pitch, np->e.edo, np->e.velocity, np->from_hz, np->at, np->seed);
+        st->voice[st->next] = sv;
+        st->active[st->nactive++] = st->next++;
+    }
+    uint32_t keep = 0;
+    for (uint32_t k = 0; k < st->nactive; k++) {
+        uint32_t idx = st->active[k];
+        synth_voice *sv = st->voice[idx];
+        if (synth_voice_run(sv, &p->p, &p->n[idx], pos, F, L, R)) { st->active[keep++] = idx; continue; }
+        int64_t e = (int64_t)p->n[idx].at + sv->i / 2;
+        if (e > st->end) st->end = e;
+        free(sv);
+        st->voice[idx] = NULL;
+    }
+    st->nactive = keep;
+    if (st->next == p->count && st->nactive == 0)
+        I->end = st->end > p->len ? st->end : p->frames_alloc;
+}
+
+static void synth_drop(snode *n) { synth_par *p = n->par; if (p) { free(p->n); free(p); } }
+static const snode_ops synth_ops = { "synth", sizeof(synth_st), synth_start, synth_run, synth_stop, synth_drop, 0 };
+
+static void hash_env(shash *h, const envelope *e)
+{
+    shash_f32(h, e->attack); shash_f32(h, e->decay); shash_f32(h, e->sustain); shash_f32(h, e->release);
+}
+
+static void hash_patch(shash *h, const synth_patch *p)
+{
+    for (int o = 0; o < 2; o++) {
+        const osc_params *q = &p->osc[o];
+        shash_u64(h, q->wave); shash_f32(h, q->level); shash_f32(h, q->semitones); shash_f32(h, q->cents);
+        shash_f32(h, q->pulse_width); shash_u64(h, q->unison); shash_f32(h, q->unison_detune); shash_f32(h, q->unison_width);
+    }
+    shash_f32(h, p->sub); shash_f32(h, p->noise); shash_f32(h, p->fm); shash_f32(h, p->fm_env);
+    shash_u64(h, p->filter); shash_f32(h, p->cutoff); shash_f32(h, p->resonance); shash_f32(h, p->drive);
+    shash_f32(h, p->key_track); shash_f32(h, p->filter_env_amount); shash_f32(h, p->velocity_to_filter);
+    hash_env(h, &p->amp_env); hash_env(h, &p->filter_env);
+    shash_f32(h, p->lfo_rate); shash_f32(h, p->lfo_pitch); shash_f32(h, p->lfo_filter); shash_f32(h, p->lfo_pulse_width);
+    shash_f32(h, p->glide); shash_f32(h, p->drift); shash_f32(h, p->velocity_to_amp); shash_f32(h, p->gain); shash_f32(h, p->pan);
+}
+
+sound synth_render(const synth_patch *patch, const part *notes)
 {
     audio_fp_setup();
-    uint32_t len = ticks_to_frames(notes->length);
-    sound out = sound_new(len ? len : 1);
-    out.length = len;
-    if (!notes->count) return out;
-
-    note_event *ev = malloc(notes->count * sizeof *ev);
-    if (!ev) return out;
-    memcpy(ev, notes->events, notes->count * sizeof *ev);
-    qsort(ev, notes->count, sizeof *ev, by_start);
-
-    float prev_hz = 0;
-    uint32_t end = 0;
-    for (uint32_t i = 0; i < notes->count; i++) {
-        uint32_t at = ticks_to_frames(ev[i].start);
-        uint32_t n = render_voice(p, &ev[i], prev_hz, &out, at, i + ev[i].pitch * 977u + ev[i].start);
-        if (at + n > end) end = at + n;
-        prev_hz = note_hz(ev[i].pitch, ev[i].edo);
+    dsp_tables_init();
+    synth_par *p = calloc(1, sizeof *p);
+    if (!p) return (sound){ 0 };
+    p->p = *patch;
+    p->len = ticks_to_frames(notes->length);
+    p->frames_alloc = p->len ? p->len : 1;
+    p->count = notes->count;
+    if (notes->count) {
+        note_event *ev = malloc(notes->count * sizeof *ev);
+        p->n = calloc(notes->count, sizeof *p->n);
+        if (!ev || !p->n) { free(ev); free(p->n); free(p); return (sound){ 0 }; }
+        memcpy(ev, notes->events, notes->count * sizeof *ev);
+        qsort(ev, notes->count, sizeof *ev, by_start);
+        float prev_hz = 0;
+        for (uint32_t i = 0; i < notes->count; i++) {
+            synth_note_par *np = &p->n[i];
+            np->e = ev[i];
+            np->at = ticks_to_frames(ev[i].start);
+            np->seed = i + ev[i].pitch * 977u + ev[i].start;
+            np->from_hz = prev_hz;
+            np->gate = 2 * ticks_to_frames(ev[i].length);              /* internal samples */
+            if (np->gate < 2) np->gate = 2;
+            np->max_frames = np->gate / 2 + (uint32_t)(patch->amp_env.release * 1.5f * audio.rate) + 64;
+            if (np->at + np->max_frames > p->frames_alloc) p->frames_alloc = np->at + np->max_frames;
+            prev_hz = note_hz(ev[i].pitch, ev[i].edo);
+        }
+        free(ev);
     }
-    free(ev);
-    if (end > out.length) out.frames = end;
+    snode *n = snode_new(&synth_ops, p, p->len, 0);
+    if (!n) { synth_drop(&(snode){ .par = p }); return (sound){ 0 }; }
+    shash h;
+    shash_init(&h, "synth");
+    hash_patch(&h, &p->p);
+    shash_u64(&h, p->len);
+    shash_u64(&h, p->frames_alloc);
+    shash_u64(&h, audio.rate);
+    for (uint32_t i = 0; i < p->count; i++) {
+        const synth_note_par *np = &p->n[i];
+        shash_u64(&h, np->at); shash_u64(&h, np->gate); shash_u64(&h, np->max_frames); shash_u64(&h, np->seed);
+        shash_f32(&h, np->from_hz);
+        shash_u64(&h, (uint64_t)np->e.pitch << 16 | (uint64_t)np->e.velocity << 8 | np->e.edo);
+    }
+    shash_done(&h, n);
+    sound out = sound_of_node(n, NULL);
     marks_from_part(&out, notes, MARK_NOTE);
-    return out;
+    return sound_finish(out);
 }
 
 /* ------------------------------------------------------------------ */
@@ -372,11 +497,10 @@ static float metal(double t, const float *hz, float scale)
     return s / 6.0f;
 }
 
-/* Render one drum hit. Returns frames written. */
-static uint32_t render_hit(const drum_kit *k, int which, float vel, sound *out, uint32_t at, uint32_t seed)
+/* One drum hit's length in frames (0: not a drum). */
+static uint32_t hit_frames(const drum_kit *k, int which)
 {
     const float rate = (float)audio.rate;
-    rng r = { seed * 2246822519u + 7 };
     float len_s;
     switch (which) {
     case KICK: case TOM_LOW: case TOM_HIGH: len_s = (which == KICK ? k->kick_decay : 0.45f) * 1.2f + 0.05f; break;
@@ -388,21 +512,47 @@ static uint32_t render_hit(const drum_kit *k, int which, float vel, sound *out, 
     case RIM:   len_s = 0.06f; break;
     default: return 0;
     }
-    uint32_t n = (uint32_t)(len_s * rate);
-    if (at + n > out->frames && !sound_resize(out, at + n)) return 0;
+    return (uint32_t)(len_s * rate);
+}
 
-    float gain = db_to_gain(k->gain) * powf(vel, 1.3f);
-    svf_state f1 = { 0 }, f2 = { 0 };
-    double phase = 0;
-    float g_hp = tanf((float)M_PI * clampf(1500.0f + 5000.0f * k->tone, 20, rate * 0.45f) / rate);
-    float g_hat = tanf((float)M_PI * 7500.0f / rate);
-    float g_hat_bp = tanf((float)M_PI * clampf(9000.0f + 3000.0f * k->tone, 20, rate * 0.45f) / rate);
-    float g_clap = tanf((float)M_PI * 1150.0f / rate);
-    float g_rim = tanf((float)M_PI * 1700.0f / rate);
-    float g_crash = tanf((float)M_PI * 4500.0f / rate);
-    float kick_drive = 1.0f + 5.0f * k->kick_drive;
+/* One drum hit, sounding: its state from one run to the next. */
+typedef struct {
+    int which;
+    rng r;
+    svf_state f1, f2;
+    double phase;
+    uint32_t i, n;          /* frames made, of n */
+    float gain, g_hp, g_hat, g_hat_bp, g_clap, g_rim, g_crash, kick_drive;
+} drum_hit;
 
-    for (uint32_t i = 0; i < n; i++) {
+static void hit_init(drum_hit *h, const drum_kit *k, int which, float vel, uint32_t seed, uint32_t n)
+{
+    const float rate = (float)audio.rate;
+    memset(h, 0, sizeof *h);
+    h->which = which;
+    h->n = n;
+    h->r = (rng){ seed * 2246822519u + 7 };
+    h->gain = db_to_gain(k->gain) * powf(vel, 1.3f);
+    h->g_hp = tanf((float)M_PI * clampf(1500.0f + 5000.0f * k->tone, 20, rate * 0.45f) / rate);
+    h->g_hat = tanf((float)M_PI * 7500.0f / rate);
+    h->g_hat_bp = tanf((float)M_PI * clampf(9000.0f + 3000.0f * k->tone, 20, rate * 0.45f) / rate);
+    h->g_clap = tanf((float)M_PI * 1150.0f / rate);
+    h->g_rim = tanf((float)M_PI * 1700.0f / rate);
+    h->g_crash = tanf((float)M_PI * 4500.0f / rate);
+    h->kick_drive = 1.0f + 5.0f * k->kick_drive;
+}
+
+/* Frames [h->i, upto) of the hit, added at L[at + i - pos]. */
+static void hit_run(drum_hit *h, const drum_kit *k, uint32_t upto, float *L, float *R, int64_t base)
+{
+    const float rate = (float)audio.rate;
+    const int which = h->which;
+    rng r = h->r;
+    svf_state f1 = h->f1, f2 = h->f2;
+    double phase = h->phase;
+    const float gain = h->gain, g_hp = h->g_hp, g_hat = h->g_hat, g_hat_bp = h->g_hat_bp, g_clap = h->g_clap,
+                g_rim = h->g_rim, g_crash = h->g_crash, kick_drive = h->kick_drive;
+    for (uint32_t i = h->i; i < upto; i++) {
         float t = i / rate, s = 0;
         switch (which) {
         case KICK: case TOM_LOW: case TOM_HIGH: {
@@ -457,36 +607,163 @@ static uint32_t render_hit(const drum_kit *k, int which, float vel, sound *out, 
         /* tiny stereo placement so the kit isn't a mono point */
         float pan = which == HAT || which == OPEN_HAT ? 0.25f : which == TOM_HIGH ? -0.3f
                   : which == TOM_LOW ? 0.3f : which == CRASH ? -0.2f : 0.0f;
-        out->l[at + i] += s * (pan > 0 ? 1.0f - pan : 1.0f);
-        out->r[at + i] += s * (pan < 0 ? 1.0f + pan : 1.0f);
+        L[i - base] += s * (pan > 0 ? 1.0f - pan : 1.0f);
+        R[i - base] += s * (pan < 0 ? 1.0f + pan : 1.0f);
     }
-    return n;
+    h->i = upto;
+    h->r = r;
+    h->f1 = f1;
+    h->f2 = f2;
+    h->phase = phase;
+}
+
+/*
+ * The drum machine as a node: hits sound from their start for their
+ * length, added in the part's order (as rendering hit after hit into one
+ * buffer does), then the kit's tone filter runs over everything.
+ */
+typedef struct { int which; float vel; uint32_t at, n, seed; } drum_hit_par;
+
+typedef struct {
+    drum_kit k;
+    uint32_t count, len, frames;     /* frames: the whole length, known up front */
+    float    a;                      /* tone filter */
+    drum_hit_par *h;                 /* in the part's order */
+    uint32_t *by_at;                 /* hit indexes by start */
+} drums_par;
+
+typedef struct {
+    drum_hit **hit;                  /* by hit index, while sounding */
+    uint32_t *active, nactive;       /* sounding hits, in hit order */
+    uint32_t next;                   /* in by_at */
+    float yl, yr;
+} drums_st;
+
+static bool drums_start(sinst *I, void *vst)
+{
+    drums_st *st = vst;
+    const drums_par *p = I->n->par;
+    I->end = p->frames;
+    if (!p->count) return true;
+    st->hit = calloc(p->count, sizeof *st->hit);
+    st->active = calloc(p->count, sizeof *st->active);
+    return st->hit && st->active;
+}
+
+static void drums_stop(sinst *I, void *vst)
+{
+    drums_st *st = vst;
+    const drums_par *p = I->n->par;
+    for (uint32_t i = 0; st->hit && i < p->count; i++) free(st->hit[i]);
+    free(st->hit);
+    free(st->active);
+}
+
+static void drums_run(sinst *I, void *vst, float *L, float *R, uint32_t n)
+{
+    drums_st *st = vst;
+    const drums_par *p = I->n->par;
+    const int64_t pos = I->pos, F = pos + n;
+    memset(L, 0, n * sizeof *L);
+    memset(R, 0, n * sizeof *R);
+    /* hits starting in this run join the sounding ones, kept in hit order */
+    while (st->next < p->count && p->h[p->by_at[st->next]].at < F) {
+        uint32_t idx = p->by_at[st->next++];
+        const drum_hit_par *hp = &p->h[idx];
+        if (!hp->n) continue;
+        drum_hit *h = malloc(sizeof *h);
+        if (!h) continue;
+        hit_init(h, &p->k, hp->which, hp->vel, hp->seed, hp->n);
+        st->hit[idx] = h;
+        uint32_t k = st->nactive++;
+        while (k > 0 && st->active[k - 1] > idx) { st->active[k] = st->active[k - 1]; k--; }
+        st->active[k] = idx;
+    }
+    uint32_t keep = 0;
+    for (uint32_t k = 0; k < st->nactive; k++) {
+        uint32_t idx = st->active[k];
+        const drum_hit_par *hp = &p->h[idx];
+        drum_hit *h = st->hit[idx];
+        int64_t upto = F - hp->at;                           /* hit frames before the run's end */
+        if (upto > hp->n) upto = hp->n;
+        hit_run(h, &p->k, (uint32_t)upto, L, R, pos - hp->at);
+        if (h->i < hp->n) { st->active[keep++] = idx; continue; }
+        free(h);
+        st->hit[idx] = NULL;
+    }
+    st->nactive = keep;
+    /* overall tone: gentle one-pole low-pass */
+    const float a = p->a;
+    float yl = st->yl, yr = st->yr;
+    for (uint32_t i = 0; i < n; i++) {
+        yl = L[i] + a * (yl - L[i]);
+        yr = R[i] + a * (yr - R[i]);
+        L[i] = yl; R[i] = yr;
+    }
+    st->yl = yl;
+    st->yr = yr;
+}
+
+static void drums_drop(snode *n) { drums_par *p = n->par; if (p) { free(p->h); free(p->by_at); free(p); } }
+static const snode_ops drums_ops = { "drums", sizeof(drums_st), drums_start, drums_run, drums_stop, drums_drop, 0 };
+
+static const drum_hit_par *sort_hits;
+static int by_hit_start(const void *a, const void *b)
+{
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    if (sort_hits[x].at != sort_hits[y].at) return sort_hits[x].at < sort_hits[y].at ? -1 : 1;
+    return x < y ? -1 : x > y;
 }
 
 sound drums_render(const drum_kit *k, const part *hits)
 {
     audio_fp_setup();
-    uint32_t len = ticks_to_frames(hits->length);
-    sound out = sound_new(len ? len : 1);
-    out.length = len;
-    uint32_t end = 0;
+    drums_par *p = calloc(1, sizeof *p);
+    if (!p) return (sound){ 0 };
+    p->k = *k;
+    p->len = ticks_to_frames(hits->length);
+    p->frames = p->len ? p->len : 1;
+    p->count = hits->count;
+    float fc = 3000.0f + 17000.0f * k->tone;
+    p->a = expf(-2.0f * (float)M_PI * fc / audio.rate);
+    if (hits->count) {
+        p->h = calloc(hits->count, sizeof *p->h);
+        p->by_at = malloc(hits->count * sizeof *p->by_at);
+        if (!p->h || !p->by_at) { drums_drop(&(snode){ .par = p }); return (sound){ 0 }; }
+    }
     for (uint32_t i = 0; i < hits->count; i++) {
         const note_event *e = &hits->events[i];
-        uint32_t at = ticks_to_frames(e->start);
-        uint32_t n = render_hit(k, e->pitch, e->velocity / 127.0f, &out, at, i * 31u + e->start);
-        if (at + n > end) end = at + n;
+        drum_hit_par *hp = &p->h[i];
+        hp->which = e->pitch;
+        hp->vel = e->velocity / 127.0f;
+        hp->at = ticks_to_frames(e->start);
+        hp->n = hit_frames(k, e->pitch);
+        hp->seed = i * 31u + e->start;
+        if (hp->n && hp->at + hp->n > p->frames) p->frames = hp->at + hp->n;
+        p->by_at[i] = i;
     }
-    if (end > out.length) out.frames = end;
-
-    /* overall tone: gentle one-pole low-pass */
-    float fc = 3000.0f + 17000.0f * k->tone;
-    float a = expf(-2.0f * (float)M_PI * fc / audio.rate);
-    float yl = 0, yr = 0;
-    for (uint32_t i = 0; i < out.frames; i++) {
-        yl = out.l[i] + a * (yl - out.l[i]);
-        yr = out.r[i] + a * (yr - out.r[i]);
-        out.l[i] = yl; out.r[i] = yr;
+    if (hits->count) {
+        static pthread_mutex_t sort_lock = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutex_lock(&sort_lock);
+        sort_hits = p->h;
+        qsort(p->by_at, hits->count, sizeof *p->by_at, by_hit_start);
+        pthread_mutex_unlock(&sort_lock);
     }
+    snode *n = snode_new(&drums_ops, p, p->len, 0);
+    if (!n) { drums_drop(&(snode){ .par = p }); return (sound){ 0 }; }
+    shash h;
+    shash_init(&h, "drums");
+    shash_f32(&h, k->kick_tune); shash_f32(&h, k->kick_punch); shash_f32(&h, k->kick_decay); shash_f32(&h, k->kick_drive);
+    shash_f32(&h, k->snare_tune); shash_f32(&h, k->snare_snap); shash_f32(&h, k->snare_decay); shash_f32(&h, k->hat_decay);
+    shash_f32(&h, k->tone); shash_f32(&h, k->gain);
+    shash_u64(&h, p->len); shash_u64(&h, p->frames); shash_u64(&h, audio.rate);
+    for (uint32_t i = 0; i < p->count; i++) {
+        const drum_hit_par *hp = &p->h[i];
+        shash_u64(&h, (uint64_t)(uint32_t)hp->which); shash_f32(&h, hp->vel);
+        shash_u64(&h, hp->at); shash_u64(&h, hp->n); shash_u64(&h, hp->seed);
+    }
+    shash_done(&h, n);
+    sound out = sound_of_node(n, NULL);
     marks_from_part(&out, hits, MARK_DRUM);
-    return out;
+    return sound_finish(out);
 }
