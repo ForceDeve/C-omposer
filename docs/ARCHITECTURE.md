@@ -14,6 +14,9 @@ editor/    C-omposer: the GTK editor (links cm7_runtime for scanning/building)
 |---|---|
 | Music types (`note`, `scale`, `chord`, EDO tunings) | Done, tested (`test_music`). |
 | Sound engine (synth, drums, sampler/chopper, effects, export) | Done, tested (`test_audio`). |
+| Your own synths (voice functions, `synth(organ, notes)`) | Done, tested (`test_audio`, `test_source`); template "Make a synth". |
+| Cm7 compiler + interpreter (own front end, no gcc) | `lang/src/cm7/` + `lang/lib/prelude.cm7`; tested (`test_cm7`); templates render bit-identical to the old gcc route. Spec: `docs/LANGUAGE.md`. |
+| Guitar tech demo | `lang/demo/guitars.cm7`: modelled acoustic + electric guitars in Cm7 (`cm7 lang/demo/guitars.cm7 -o guitars.mp3`). |
 | Prelude (`play`, `beep`, `synth`, `pattern`, …) | Done: `lang/include/cm7.h` + `lang/src/prelude.c`. |
 | "Compiler" | **Not a real compiler yet.** Cm7 source is translated to C line-for-line (note literals and units only) and built with gcc against `cm7_runtime`. Anything that is valid C (plus those extras) works; anything else is a gcc error. |
 | Interpreter | **Not started.** Editor "interpreter mode" is the same gcc build, re-run on every edit (cached by text hash). |
@@ -27,9 +30,9 @@ The editor's word list (`editor/src/language.c`) was written before the runtime,
 highlight/complete but **don't exist** when you build:
 
 - types `duration`, `tempo`, `time_sig`, `instrument`, `track`, `melody`
-- keywords `repeat { }`, `parallel { }`, `section { }` (the translator doesn't know them; `repeat(sound, n)` the *function* does exist)
+- keyword `repeat { }` (the translator doesn't know it; `repeat(sound, n)` the *function* does exist). The placeholder keywords `section` and `parallel` are gone: they stopped you naming your own things `section`.
 - constants `MAJ MIN DIM AUG SUS2 SUS4 DOM7 MAJ7 MIN7`, `WHOLE HALF QUARTER EIGHTH SIXTEENTH`
-- units `hz`, `st`, `ct` are coloured but not translated; `bar`/`bars` *are* translated but not coloured
+- units `hz`, `st`, `ct` are coloured but not translated
 
 Either implement them in `lang/` or delete them from the table; that's a design call.
 
@@ -53,6 +56,8 @@ The CLI (`lang/tools/cm7.c`) and the editor (`editor/src/runner.c`) both drive e
 editor just does it in a background thread and caches the build. Each function render is its own
 process, so a crashing song can't take the editor down.
 
+`--info <prefix>` (the editor always passes it, `cm7` never does) also writes `<prefix>.notes` (every note/drum hit/sample in the result, from the `marks` each `sound` carries through mix/then/repeat/trim/play) and `<prefix>.show` (the `//show` values with the song position they were taken at). `editor/src/runinfo.c` reads them for the `//midi` panels and `//show` labels. `//show` works by the translator appending `cm7_show_(line, "x", (x));` to the line; `_Generic` in `cm7.h` picks how each type is printed (`cm7_show_*` in `prelude.c`: add a type there).
+
 A function is **playable** (gets a ▶ / can be `--call`ed) if it has no parameters or only `note`/`chord`
 ones (filled with C4 / C major). What its return value turns into: `sound` as is, `part` → beep,
 `note`/`chord` → beep, `void`/other → whatever it `play()`ed.
@@ -68,9 +73,11 @@ There are **two layers**, and adding something to the language usually touches b
 
 | Thing | Declared | Implemented |
 |---|---|---|
-| `note` (uint8_t), `scale`, `chord`, EDO functions, chord naming | `lang/include/music.h` (`note` :31, `scale` :122, `chord` :152) | `lang/src/music.c` |
+| `note` (uint8_t), `scale`, `chord`, EDO functions, chord naming, chords from names (`chord_make`) and between tunings (`chord_to_edo`) | `lang/include/music.h` (`note` :32, `scale` :118, `chord` :149) | `lang/src/music.c` |
+| Wheels (chromatic / fifths), `distance`, `turn`, `mirror`, intervals, voice leading, P/L/R, `note_snap` | `lang/include/music.h` (`wheel` :235) + generic macros in `cm7.h` | `lang/src/music_math.c` |
 | `sound`, `part`, `synth_patch`, `drum_kit`, `sampler`, `song`, presets, effects | `lang/include/audio.h` (`sound` :66, `part` :107, `synth_patch` :172, `song` :275) | `audio_core.c` (sound/part/song/files), `synth.c`, `sampler.c`, `fx.c` |
-| Prelude: `play layer rest tempo beep beep_chord synth drum_machine load_sample pattern one_note one_chord chord_of mix then repeat` | `lang/include/cm7.h` | `lang/src/prelude.c` |
+| Synths written in a song: `voice`, `instrument`, `stereo`, blocks (`saw adsr ladder comb unison patch_voice …`) | `lang/include/voice.h` | `lang/src/voice.c` (engine + blocks); DSP shared with the stock synth in `lang/src/synth_dsp.h` |
+| Prelude: `play layer rest tempo beep beep_chord synth patch instrument_of drum_machine load_sample pattern one_note one_chord chord_of make_chord mix then repeat` | `lang/include/cm7.h` | `lang/src/prelude.c` |
 | Note literals & units (`C4`, `2b`, `120bpm`) | — | `lang/src/source.c`: `note_literal()` :85, unit table :170 |
 | Playability rules, `//viz` | `lang/include/source.h` | `lang/src/source.c` |
 
@@ -119,15 +126,18 @@ need either translator rules or, eventually, the real parser/interpreter.
 | `tokens.h` | Token categories (`TOK_KEYWORD`, `TOK_NOTE`, …). Add one here + a style in `theme.c`. |
 | `language.c` | ★ The syntax tables (above). |
 | `symbols.c` | Finds your typedefs/structs/enums/#defines/variables/functions for colouring & completion. |
-| `completion.c` | Completion popup, incl. `a.b->c` member chains. |
+| `completion.c` | Completion popup, incl. `a.b->c` member chains. A name resolves to the declaration *in scope at the cursor* (`symbols_lookup_at`), so `c` in one function isn't another function's `c`. Array fields insert `[]`. The fields come from the `LangMember` tables in `language.c`: keep them in step with the structs. |
 | `sighelp.c` | Parameter-hint popup inside `( )`. |
-| `runner.c` | Background build (thread + hash cache), render (subprocess `runner call fn out.wav`), playback. |
+| `runner.c` | Background build (thread + hash cache), render (subprocess `runner call fn out.wav --info …`), playback. |
+| `runinfo.c` | Reads a render's `.notes` / `.show` side files for `//midi` and `//show`. |
 | `theme.c` / `theme.h` | ★ Colours & fonts: built-in defaults (`default_styles` :24) + INI theme loader (format in `theme.h`). |
 | `themes/*.ini` | Bundled themes; yours go in `~/.config/c-omposer/themes/`. |
 | `settings.c`, `prefs.c` | `~/.config/c-omposer/settings.ini` and the Preferences dialog. |
 | `sidebar.c` | Projects sidebar (folders, samples, snippets, drag & drop). |
 | `visuals.c` | Optional background image / audio visualizers (off = zero cost). |
 | `templates/*.cm7` | "New from template"; embedded at build time (list them in `editor/CMakeLists.txt` `TEMPLATE_NAMES`). |
+| `icons/hicolor/…` | App icon (`apps/dev.composer.CComposer.svg`, the logo) and the hammer button icon. |
+| `data/*.desktop` | Menu/dock entry; `cmake --install` puts it, the icon and the binary in place. |
 
 **Run modes** (`main.c`): *Compiler* (🔨, Ctrl+B) builds, renders `main()` to your chosen file and plays it.
 *Interpreter* (▶, F5) builds and plays `main()`; while this mode is on, each edit (50 ms debounce)
@@ -139,7 +149,9 @@ rebuilds and re-renders every `//viz` function so the panels stay live.
 cmake -B build -G Ninja && cmake --build build
 (cd build && ctest)                     # test_music, test_audio, test_source
 xvfb-run -a ./build/editor/test_tabs    # the window code: tabs, prompts, closing
+xvfb-run -a ./build/editor/test_completion  # what the "." popup offers
 xvfb-run -a ./build/editor/bench_editor # timings: open, type, move the cursor
+xvfb-run -a ./build/editor/screenshot song.cm7 out.png --at main 1.5   # what the editor shows, 1.5 s into main()
 ./build/editor/C_omposer
 ./build/lang/cm7 song.cm7 -o song.mp3
 ```

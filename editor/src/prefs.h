@@ -1,5 +1,5 @@
 /*
- * prefs.h — the Preferences window: theme, Interpreter-mode background
+ * prefs.h — the Preferences window: theme, live-mode background
  * picture and audio visualizer. Changes apply immediately and are saved.
  */
 #pragma once

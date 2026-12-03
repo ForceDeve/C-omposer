@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=C-omposer
+Comment=Write music in Cm7
+Exec=C_omposer %F
+Icon=dev.composer.CComposer
+StartupWMClass=C_omposer
+Terminal=false
+Categories=AudioVideo;Audio;Music;Development;IDE;

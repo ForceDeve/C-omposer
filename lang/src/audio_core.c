@@ -3,6 +3,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include "audio_internal.h"
+#include "stream.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -44,19 +45,113 @@ sound sound_new(uint32_t frames)
 sound sound_silence(uint32_t ticks)
 {
     uint32_t n = ticks_to_frames(ticks);
+    if (audio_lazy_on()) return sound_of_node(snode_silence(n ? n : 1, n), NULL);
     sound s = sound_new(n ? n : 1);
     s.length = n;
     return s;
 }
 
+/* Lazy mode: inputs become recipes. Eager mode: inputs become samples. */
+static bool use_nodes(sound *a, sound *b)
+{
+    if (audio_lazy_on()) return true;
+    if (a && a->node) sound_materialize(a);
+    if (b && b->node) sound_materialize(b);
+    return false;
+}
+
+static bool is_empty(const sound *s) { return !s->frames && !s->node; }
+
+/* ---- marks: what a sound is made of ------------------------------- */
+
+#define MARKS_MAX 50000          /* plenty for a piano roll; repeats stop adding past it */
+
+static void marks_free(sound_marks *m)
+{
+    if (!m) return;
+    free(m->v);
+    free(m);
+}
+
+void sound_mark_add(sound *s, sound_mark m)
+{
+    if (!s->marks && !(s->marks = calloc(1, sizeof *s->marks))) return;
+    sound_marks *k = s->marks;
+    if (k->count >= MARKS_MAX) return;
+    if (k->count == k->cap) {
+        uint32_t cap = k->cap ? k->cap * 2 : 16;
+        sound_mark *v = realloc(k->v, cap * sizeof *v);
+        if (!v) return;
+        k->v = v; k->cap = cap;
+    }
+    k->v[k->count++] = m;
+}
+
+/* Copy src's marks into dst, shifted; marks moved before frame 0 are dropped. */
+static void marks_copy(sound *dst, const sound_marks *src, int64_t offset)
+{
+    if (!src) return;
+    for (uint32_t i = 0; i < src->count; i++) {
+        sound_mark m = src->v[i];
+        int64_t at = (int64_t)m.start + offset;
+        if (at < 0 || at > UINT32_MAX) continue;
+        m.start = (uint32_t)at;
+        sound_mark_add(dst, m);
+    }
+}
+
+void sound_marks_take(sound *dst, sound *src, int64_t offset)
+{
+    if (!src->marks) return;
+    if (!dst->marks && offset == 0) { dst->marks = src->marks; src->marks = NULL; return; }
+    marks_copy(dst, src->marks, offset);
+    marks_free(src->marks);
+    src->marks = NULL;
+}
+
+void marks_from_part(sound *out, const part *p, mark_kind kind)
+{
+    for (uint32_t i = 0; i < p->count; i++) {
+        const note_event *e = &p->events[i];
+        sound_mark_add(out, (sound_mark){ .start = ticks_to_frames(e->start),
+            .length = ticks_to_frames(e->length), .pitch = e->pitch,
+            .velocity = e->velocity, .edo = e->edo, .kind = (uint8_t)kind });
+    }
+}
+
+sound sound_copy(const sound *s)
+{
+    sound c = { 0 };
+    if (s->node) {                                /* a recipe: share it */
+        c.node = snode_ref(s->node);
+        c.length = s->length;
+        if (s->marks) marks_copy(&c, s->marks, 0);
+        return c;
+    }
+    if (s->frames) {
+        c.l = malloc(s->frames * sizeof(float));
+        c.r = malloc(s->frames * sizeof(float));
+        if (!c.l || !c.r) { free(c.l); free(c.r); return (sound){ 0 }; }
+        memcpy(c.l, s->l, s->frames * sizeof(float));
+        memcpy(c.r, s->r, s->frames * sizeof(float));
+        c.frames = s->frames;
+    }
+    c.length = s->length;
+    if (s->marks) marks_copy(&c, s->marks, 0);
+    return c;
+}
+
 void sound_free(sound *s)
 {
     free(s->l); free(s->r);
+    marks_free(s->marks);
+    snode_unref(s->node);
     *s = (sound){ 0 };
 }
 
 bool sound_resize(sound *s, uint32_t frames)
 {
+    if (s->node && !sound_materialize(s)) return false;
     if (frames <= s->frames) { s->frames = frames ? frames : s->frames; return true; }
     float *l = realloc(s->l, frames * sizeof(float));
     if (!l) return false;
@@ -72,6 +167,11 @@ bool sound_resize(sound *s, uint32_t frames)
 
 float sound_peak(const sound *s)
 {
+    if (s->node) {                                /* render the recipe (kept on it) */
+        if (!snode_materialize(s->node)) return 0;
+        sound v = { s->node->mat_l, s->node->mat_r, s->node->mat_frames, s->length, NULL, NULL };
+        return sound_peak(&v);
+    }
     float p = 0;
     for (uint32_t i = 0; i < s->frames; i++) {
         float a = fabsf(s->l[i]), b = fabsf(s->r[i]);
@@ -92,11 +192,27 @@ static void mix_into(sound *a, const sound *b, uint32_t at)
     }
 }
 
+/* a + b (b at `at`) as a recipe: a starts the sum, like mix_into does */
+static sound lazy_pair(sound a, sound b, uint32_t at, uint32_t len)
+{
+    sound_marks_take(&a, &b, at);
+    sound_marks *m = a.marks;
+    a.marks = NULL;
+    snode *parts[2] = { sound_node(&a), sound_node(&b) };
+    int64_t offs[2] = { 0, at };
+    sound_free(&a);
+    sound_free(&b);
+    if (!parts[0] || !parts[1]) { snode_unref(parts[0]); snode_unref(parts[1]); marks_free(m); return (sound){ 0 }; }
+    return sound_of_node(snode_sum(parts, offs, 2, true, 0, len), m);
+}
+
 sound sound_mix(sound a, sound b)
 {
-    if (!a.frames) return b;
+    if (is_empty(&a)) { sound_free(&a); return b; }
     uint32_t len = a.length > b.length ? a.length : b.length;
+    if (use_nodes(&a, &b)) return lazy_pair(a, b, 0, len);
     mix_into(&a, &b, 0);
+    sound_marks_take(&a, &b, 0);
     a.length = len;
     sound_free(&b);
     return a;
@@ -104,9 +220,11 @@ sound sound_mix(sound a, sound b)
 
 sound sound_then(sound a, sound b)
 {
-    if (!a.frames && !a.length) return b;
+    if (is_empty(&a) && !a.length) { sound_free(&a); return b; }
     uint32_t at = a.length;
+    if (use_nodes(&a, &b)) return lazy_pair(a, b, at, at + b.length);
     mix_into(&a, &b, at);
+    sound_marks_take(&a, &b, at);
     a.length = at + b.length;
     sound_free(&b);
     return a;
@@ -115,21 +233,56 @@ sound sound_then(sound a, sound b)
 sound sound_repeat(sound s, int times)
 {
     if (times <= 1) return s;
+    if (use_nodes(&s, NULL)) {
+        if (is_empty(&s)) return s;                 /* (eager: nothing to repeat) */
+        uint32_t L = s.length;
+        sound out = { 0 };
+        for (int i = 0; i < times; i++) marks_copy(&out, s.marks, (int64_t)L * i);
+        snode *n = sound_node(&s);
+        sound_free(&s);
+        if (!n) { marks_free(out.marks); return (sound){ 0 }; }
+        snode **parts = malloc((size_t)times * sizeof *parts);
+        int64_t *offs = malloc((size_t)times * sizeof *offs);
+        if (!parts || !offs) { free(parts); free(offs); snode_unref(n); marks_free(out.marks); return (sound){ 0 }; }
+        for (int i = 0; i < times; i++) { parts[i] = snode_ref(n); offs[i] = (int64_t)L * i; }
+        snode_unref(n);
+        /* eager: sound_new(L * times + tail), grown by the last copy: L * times at least */
+        out.node = snode_sum(parts, offs, times, false, L * (uint32_t)times, L * (uint32_t)times);
+        out.length = L * (uint32_t)times;
+        free(parts);
+        free(offs);
+        return out;
+    }
     uint32_t tail = s.frames > s.length ? s.frames - s.length : 0;
     sound out = sound_new(s.length * (uint32_t)times + tail);
     if (!out.frames) return s;
     out.length = 0;
     for (int i = 0; i < times; i++) {
         mix_into(&out, &s, out.length);
+        marks_copy(&out, s.marks, out.length);
         out.length += s.length;
     }
     sound_free(&s);
     return out;
 }
 
+/* a per-channel gain, as a recipe */
+static sound lazy_scale(sound s, float gl, float gr)
+{
+    sound_marks *m = s.marks;
+    s.marks = NULL;
+    uint32_t len = s.length;
+    snode *n = sound_node(&s);
+    sound_free(&s);
+    sound out = sound_of_node(snode_scale(n, gl, gr), m);
+    out.length = len;
+    return out;
+}
+
 sound sound_gain(sound s, float db)
 {
     float g = db_to_gain(db);
+    if (use_nodes(&s, NULL)) return is_empty(&s) ? s : lazy_scale(s, g, g);
     for (uint32_t i = 0; i < s.frames; i++) { s.l[i] *= g; s.r[i] *= g; }
     return s;
 }
@@ -140,39 +293,71 @@ sound sound_pan(sound s, float pan)
     pan = clampf(pan, -1, 1);
     float gl = pan > 0 ? cosf(pan * (float)M_PI / 2) : 1.0f;
     float gr = pan < 0 ? cosf(-pan * (float)M_PI / 2) : 1.0f;
+    if (use_nodes(&s, NULL)) return is_empty(&s) ? s : lazy_scale(s, gl, gr);
     for (uint32_t i = 0; i < s.frames; i++) { s.l[i] *= gl; s.r[i] *= gr; }
     return s;
 }
 
+/* The operations below need the whole sound: a recipe is rendered first. */
+
 sound sound_reverse(sound s)
 {
+    if (s.node && !sound_materialize(&s)) return s;
     for (uint32_t i = 0, j = s.frames ? s.frames - 1 : 0; i < j; i++, j--) {
         float t = s.l[i]; s.l[i] = s.l[j]; s.l[j] = t;
         t = s.r[i]; s.r[i] = s.r[j]; s.r[j] = t;
     }
     s.length = s.frames;
+    if (s.marks)                                  /* the notes run backwards too */
+        for (uint32_t i = 0; i < s.marks->count; i++) {
+            sound_mark *m = &s.marks->v[i];
+            uint32_t end = m->start + m->length;
+            m->start = end < s.frames ? s.frames - end : 0;
+        }
     return s;
 }
 
 sound sound_pitch(sound s, float semitones)
 {
+    if (s.node && !sound_materialize(&s)) return s;
     double speed = pow(2.0, semitones / 12.0);
     uint32_t nl, nr;
     float *l = resample_channel(s.l, s.frames, speed, &nl);
     float *r = resample_channel(s.r, s.frames, speed, &nr);
     if (!l || !r) { free(l); free(r); return s; }
-    sound out = { l, r, nl < nr ? nl : nr, (uint32_t)(s.length / speed) };
+    sound out = { l, r, nl < nr ? nl : nr, (uint32_t)(s.length / speed), NULL, NULL };
+    if (s.marks) {                                /* faster and higher (or slower and lower) */
+        for (uint32_t i = 0; i < s.marks->count; i++) {
+            sound_mark m = s.marks->v[i];
+            m.start = (uint32_t)(m.start / speed);
+            m.length = (uint32_t)(m.length / speed);
+            m.pitch = (note)(m.pitch + lround(semitones * edo_of(m.edo) / 12.0));
+            sound_mark_add(&out, m);
+        }
+    }
     sound_free(&s);
     return out;
 }
 
 sound sound_trim(sound s, uint32_t start, uint32_t frames)
 {
+    if (s.node && !sound_materialize(&s)) return s;
     if (start >= s.frames) { sound_free(&s); return sound_new(1); }
     if (frames == 0 || start + frames > s.frames) frames = s.frames - start;
     sound out = sound_new(frames);
     memcpy(out.l, s.l + start, frames * sizeof(float));
     memcpy(out.r, s.r + start, frames * sizeof(float));
+    if (s.marks)                                  /* what's left of each note */
+        for (uint32_t i = 0; i < s.marks->count; i++) {
+            sound_mark m = s.marks->v[i];
+            uint32_t a = m.start, b = m.start + m.length;
+            if (b <= start || a >= start + frames) continue;
+            if (a < start) a = start;
+            if (b > start + frames) b = start + frames;
+            m.start = a - start;
+            m.length = b - a;
+            sound_mark_add(&out, m);
+        }
     sound_free(&s);
     return out;
 }
@@ -277,9 +462,57 @@ part part_transpose(part p, int steps)
 
 song song_new(void) { return (song){ 0 }; }
 
+/* Lazy songs keep their sections as recipes at their cursors, and become
+ * one sum when taken (a sum from zero, as mix_into into an empty song). */
+struct song_parts { snode **n; int64_t *at; int count, cap; };
+
+static void parts_free(struct song_parts *p)
+{
+    if (!p) return;
+    for (int i = 0; i < p->count; i++) snode_unref(p->n[i]);
+    free(p->n);
+    free(p->at);
+    free(p);
+}
+
+static bool parts_add(song *s, snode *n, int64_t at)
+{
+    if (!s->parts && !(s->parts = calloc(1, sizeof *s->parts))) { snode_unref(n); return false; }
+    struct song_parts *p = s->parts;
+    if (p->count == p->cap) {
+        int cap = p->cap ? p->cap * 2 : 16;
+        snode **nn = realloc(p->n, (size_t)cap * sizeof *nn);
+        if (!nn) { snode_unref(n); return false; }
+        p->n = nn;
+        int64_t *aa = realloc(p->at, (size_t)cap * sizeof *aa);
+        if (!aa) { snode_unref(n); return false; }
+        p->at = aa;
+        p->cap = cap;
+    }
+    p->n[p->count] = n;
+    p->at[p->count++] = at;
+    return true;
+}
+
 void song_layer(song *s, sound section)
 {
+    if (audio_lazy_on() || section.node || s->parts) {
+        if (!s->parts && s->mix.frames) {         /* what was mixed eagerly so far: the first part */
+            sound m = s->mix;
+            s->mix = (sound){ .length = m.length, .marks = m.marks };
+            m.marks = NULL;
+            parts_add(s, sound_node(&m), 0);
+            sound_free(&m);
+        }
+        sound_marks_take(&s->mix, &section, s->cursor);
+        if (s->cursor + section.length > s->mix.length)
+            s->mix.length = s->cursor + section.length;
+        if (!is_empty(&section)) parts_add(s, sound_node(&section), s->cursor);
+        sound_free(&section);
+        return;
+    }
     mix_into(&s->mix, &section, s->cursor);
+    sound_marks_take(&s->mix, &section, s->cursor);
     if (s->cursor + section.length > s->mix.length)
         s->mix.length = s->cursor + section.length;
     sound_free(&section);
@@ -294,8 +527,43 @@ void song_play(song *s, sound section)
 
 void song_rest(song *s, uint32_t ticks) { s->cursor += ticks_to_frames(ticks); }
 
+sound song_take(song *s)
+{
+    sound m = s->mix;
+    s->mix = (sound){ 0 };
+    if (s->parts) {
+        struct song_parts *p = s->parts;
+        s->parts = NULL;
+        /* a trailing rest sets the length, and the end: frames = cursor, as
+         * sound_resize(mix, cursor) does (it cuts as well as pads) */
+        int64_t exact = -1;
+        if (s->cursor > m.length) { exact = s->cursor; m.length = s->cursor; }
+        snode *n = snode_sum_exact(p->n, p->at, p->count, false, 0, exact, m.length);
+        p->count = 0;
+        parts_free(p);
+        m.node = n;
+        m.frames = 0;
+        if (!n) { sound_free(&m); m = (sound){ 0 }; }
+    } else if (s->cursor > m.length) {           /* trailing rest() counts */
+        if (audio_lazy_on() && !m.frames) {
+            m.node = snode_silence(s->cursor, s->cursor);
+        } else {
+            sound_resize(&m, s->cursor);
+        }
+        m.length = s->cursor;
+    }
+    s->cursor = 0;
+    return m;
+}
+
 int song_export(song *s, const char *path)
 {
+    if (s->parts) {                              /* render the recipes first */
+        uint32_t cursor = s->cursor;
+        s->mix = song_take(s);
+        s->cursor = cursor;
+        if (!sound_materialize(&s->mix)) return -1;
+    }
     if (!s->mix.frames) return -1;
     sound m = s->mix;
     s->mix = (sound){ 0 };
@@ -313,7 +581,7 @@ int song_export(song *s, const char *path)
     return rc;
 }
 
-void song_free(song *s) { sound_free(&s->mix); s->cursor = 0; }
+void song_free(song *s) { sound_free(&s->mix); parts_free(s->parts); s->parts = NULL; s->cursor = 0; }
 
 /* ------------------------------------------------------------------ */
 /*  WAV files                                                          */
@@ -330,7 +598,7 @@ static sound to_engine_rate(sound s, uint32_t file_rate)
     float *l = resample_channel(s.l, s.frames, speed, &nl);
     float *r = resample_channel(s.r, s.frames, speed, &nr);
     if (!l || !r) { free(l); free(r); return s; }
-    sound out = { l, r, nl < nr ? nl : nr, nl < nr ? nl : nr };
+    sound out = { l, r, nl < nr ? nl : nr, nl < nr ? nl : nr, NULL, NULL };
     sound_free(&s);
     return out;
 }
@@ -561,11 +829,22 @@ sound sound_load(const char *path)
     sound s = load_wav(path);
     if (!s.frames && strcasecmp(extension(path), "wav") != 0)
         s = load_ffmpeg(path);
+    if (s.frames) {                               /* for //midi: "this is a sample" */
+        sound_mark m = { .start = 0, .length = s.length ? s.length : s.frames, .kind = MARK_SAMPLE };
+        const char *base = strrchr(path, '/');
+        snprintf(m.label, sizeof m.label, "%s", base ? base + 1 : path);
+        sound_mark_add(&s, m);
+    }
     return s;
 }
 
 int sound_save(const sound *s, const char *path)
 {
+    if (s->node) {                                /* render the recipe (kept on it) */
+        if (!snode_materialize(s->node)) return -1;
+        sound v = { s->node->mat_l, s->node->mat_r, s->node->mat_frames, s->length, NULL, NULL };
+        return sound_save(&v, path);
+    }
     const char *ext = extension(path);
     if (!strcasecmp(ext, "wav")) return save_wav24(s, path);
     return save_ffmpeg(s, path, ext);

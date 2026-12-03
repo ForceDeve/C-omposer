@@ -30,11 +30,20 @@ struct Symbol {
 };
 
 typedef struct {
-    GHashTable *by_name;    /* char* -> Symbol* (owned) */
+    GHashTable *by_name;    /* char* -> Symbol* (owned): the first declaration of each name */
+    GArray     *vars;       /* every variable declaration with where it's visible (VarScope) */
 } SymbolTable;
+
+typedef struct {
+    Symbol *sym;            /* owned */
+    int     start, end;     /* visible from its declaration to the end of its block (chars) */
+} VarScope;
 
 /* Scans the tokens and re-categorises identifiers that turn out to be user
  * types (TOK_USER_TYPE) or user constants (TOK_CONSTANT). */
 SymbolTable  *symbols_scan(const Language *lang, const char *text, GArray *tokens);
 void          symbols_free(SymbolTable *table);
 const Symbol *symbols_lookup(const SymbolTable *table, const char *name);
+/* The declaration of `name` visible at character `offset`: the nearest one in
+ * scope (so `c` in one function isn't the `c` of another), else the global one. */
+const Symbol *symbols_lookup_at(const SymbolTable *table, const char *name, int offset);

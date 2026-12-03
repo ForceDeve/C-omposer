@@ -18,6 +18,9 @@ typedef struct {
     guint           nsig;
     SymbolTable    *table;
     gboolean       *in_body; /* per sig index: inside a struct/union body */
+    int            *match;   /* per sig index: the matching bracket, or -1 */
+    int            *brace;   /* per sig index: innermost enclosing '{', or -1 */
+    int            *paren;   /* per sig index: innermost enclosing '(', or -1 */
 } Scan;
 
 #define TOK(sc, i) (&(sc)->toks[(sc)->sig[(i)]])
@@ -300,6 +303,29 @@ static void parse_define(Scan *sc, const Token *t)
 /*  Pass 2: declarations                                                */
 /* ------------------------------------------------------------------ */
 
+/* Where a variable declared at sig index k stops being visible: the end of
+ * its block, or for a parameter / for-loop variable the end of the block
+ * after its parentheses. G_MAXINT when unbalanced (still being typed). */
+static int scope_end(Scan *sc, guint k)
+{
+    int b = sc->brace[k], p = sc->paren[k];
+    if (p > b) {                                         /* inside ( ): f(chord c) / for (int i...) */
+        int close = sc->match[p];
+        if (close < 0) return G_MAXINT;
+        if (is_text(sc, close + 1, "{"))
+            return sc->match[close + 1] >= 0 ? TOK(sc, sc->match[close + 1])->char_start : G_MAXINT;
+    }
+    if (b < 0) return G_MAXINT;                          /* global */
+    return sc->match[b] >= 0 ? TOK(sc, sc->match[b])->char_start : G_MAXINT;
+}
+
+static void add_var(Scan *sc, guint k, const char *type)
+{
+    VarScope v = { symbol_new(tok_dup(sc, k), SYM_VARIABLE, g_strdup(type), NULL),
+                   TOK(sc, k)->char_start, scope_end(sc, k) };
+    g_array_append_val(sc->table->vars, v);
+}
+
 static gboolean is_decl_type(Scan *sc, guint i)
 {
     return has_cat(sc, i, TOK_TYPE) || has_cat(sc, i, TOK_MUSIC_TYPE) || has_cat(sc, i, TOK_USER_TYPE);
@@ -323,7 +349,9 @@ static void parse_declarations(Scan *sc)
             g_free(base);
             continue;   /* parameters are found by later iterations */
         }
-        add_symbol(sc, tok_dup(sc, k), SYM_VARIABLE, with_stars(base, stars), NULL);
+        char *type = with_stars(base, stars);
+        add_var(sc, k, type);
+        add_symbol(sc, tok_dup(sc, k), SYM_VARIABLE, type, NULL);
 
         /* more declarators: note a, *b, c = x; */
         int depth = 0;
@@ -345,7 +373,9 @@ static void parse_declarations(Scan *sc)
                 while (is_text(sc, n, "*")) { s2++; n++; }
                 if (!is_name(sc, n) || is_text(sc, n + 1, "("))
                     break;
-                add_symbol(sc, tok_dup(sc, n), SYM_VARIABLE, with_stars(base, s2), NULL);
+                char *t2 = with_stars(base, s2);
+                add_var(sc, n, t2);
+                add_symbol(sc, tok_dup(sc, n), SYM_VARIABLE, t2, NULL);
                 m = n;
             }
         }
@@ -369,6 +399,7 @@ SymbolTable *symbols_scan(const Language *lang, const char *text, GArray *tokens
 {
     SymbolTable *table = g_new0(SymbolTable, 1);
     table->by_name = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, symbol_free);
+    table->vars = g_array_new(FALSE, FALSE, sizeof(VarScope));
 
     Token *toks = (Token *)tokens->data;
     guint *sig = g_new(guint, tokens->len + 1);
@@ -377,7 +408,33 @@ SymbolTable *symbols_scan(const Language *lang, const char *text, GArray *tokens
         if (toks[i].category != TOK_COMMENT)
             sig[nsig++] = i;
 
-    Scan sc = { lang, text, toks, sig, nsig, table, g_new0(gboolean, nsig + 1) };
+    Scan sc = { lang, text, toks, sig, nsig, table, g_new0(gboolean, nsig + 1),
+                g_new(int, nsig + 1), g_new(int, nsig + 1), g_new(int, nsig + 1) };
+
+    /* brackets: which ones match, and what encloses each token */
+    {
+        GArray *braces = g_array_new(FALSE, FALSE, sizeof(int)), *parens = g_array_new(FALSE, FALSE, sizeof(int));
+        for (guint i = 0; i < nsig; i++) {
+            sc.match[i] = -1;
+            sc.brace[i] = braces->len ? g_array_index(braces, int, braces->len - 1) : -1;
+            sc.paren[i] = parens->len ? g_array_index(parens, int, parens->len - 1) : -1;
+            int ii = (int)i;
+            if (is_text(&sc, i, "{")) g_array_append_val(braces, ii);
+            else if (is_text(&sc, i, "(")) g_array_append_val(parens, ii);
+            else if (is_text(&sc, i, "}") && braces->len) {
+                int o = g_array_index(braces, int, braces->len - 1);
+                g_array_set_size(braces, braces->len - 1);
+                sc.match[o] = ii; sc.match[i] = o;
+                g_array_set_size(parens, 0);               /* a stray '(' doesn't outlive its block */
+            } else if (is_text(&sc, i, ")") && parens->len) {
+                int o = g_array_index(parens, int, parens->len - 1);
+                g_array_set_size(parens, parens->len - 1);
+                sc.match[o] = ii; sc.match[i] = o;
+            }
+        }
+        g_array_unref(braces);
+        g_array_unref(parens);
+    }
 
     /* pass 1 */
     for (guint i = 0; i < nsig; i++) {
@@ -412,6 +469,7 @@ SymbolTable *symbols_scan(const Language *lang, const char *text, GArray *tokens
     parse_declarations(&sc);
 
     g_free(sc.in_body);
+    g_free(sc.match); g_free(sc.brace); g_free(sc.paren);
     g_free(sig);
     return table;
 }
@@ -421,7 +479,26 @@ void symbols_free(SymbolTable *table)
     if (!table)
         return;
     g_hash_table_destroy(table->by_name);
+    for (guint i = 0; i < table->vars->len; i++)
+        symbol_free(g_array_index(table->vars, VarScope, i).sym);
+    g_array_unref(table->vars);
     g_free(table);
+}
+
+const Symbol *symbols_lookup_at(const SymbolTable *table, const char *name, int offset)
+{
+    if (!table) return NULL;
+    const VarScope *best = NULL;
+    for (guint i = 0; i < table->vars->len; i++) {
+        const VarScope *v = &g_array_index(table->vars, VarScope, i);
+        if (v->start <= offset && offset <= v->end && !strcmp(v->sym->name, name)
+            && (!best || v->start > best->start))
+            best = v;
+    }
+    if (best) return best->sym;
+    const Symbol *s = symbols_lookup(table, name);
+    /* a variable that exists, but not here, is no help */
+    return s && s->kind == SYM_VARIABLE ? NULL : s;
 }
 
 const Symbol *symbols_lookup(const SymbolTable *table, const char *name)

@@ -1,25 +1,29 @@
 /*
  * fx.c — effects. Each takes a sound, consumes it, and returns the result.
  * Effects with tails (reverb, delay) extend `frames` but not `length`.
+ *
+ * Every effect is a node of the sound graph (stream.h): its state lives in
+ * a render, and it processes its input in order, a run of frames at a time.
+ * Eager calls (the C API) build the node and render it at once.
  */
-#include "audio_internal.h"
+#include "stream.h"
 
 #include <stdlib.h>
 #include <string.h>
 
 /* Fractional delay line. */
-typedef struct { float *buf; uint32_t size, pos; } delay_line;
+typedef struct { float *buf; uint32_t size, pos; } delay_line_t;
 
-static bool dl_init(delay_line *d, uint32_t size)
+static bool dl_init(delay_line_t *d, uint32_t size)
 {
     d->buf = calloc(size, sizeof(float));
     d->size = size; d->pos = 0;
     return d->buf != NULL;
 }
-static void dl_free(delay_line *d) { free(d->buf); d->buf = NULL; }
-static inline void dl_push(delay_line *d, float x) { d->buf[d->pos] = x; d->pos = (d->pos + 1) % d->size; }
+static void dl_free(delay_line_t *d) { free(d->buf); d->buf = NULL; }
+static inline void dl_push(delay_line_t *d, float x) { d->buf[d->pos] = x; d->pos = (d->pos + 1) % d->size; }
 /* Read `delay` samples back (fractional, linear). */
-static inline float dl_read(const delay_line *d, float delay)
+static inline float dl_read(const delay_line_t *d, float delay)
 {
     float rp = (float)d->pos - 1.0f - delay;
     while (rp < 0) rp += d->size;
@@ -29,158 +33,372 @@ static inline float dl_read(const delay_line *d, float delay)
     return a + f * (b - a);
 }
 
-static sound extend(sound s, float seconds)
+/* ------------------------------------------------------------------ */
+/*  The node frame: read the input, process it in place, end = input   */
+/*  end + tail                                                         */
+/* ------------------------------------------------------------------ */
+
+enum { FX_REVERB, FX_DELAY, FX_CHORUS, FX_DRIVE, FX_EQ, FX_COMPRESS, FX_PUMP, FX_LIMIT, FX_DC, FX_SHIMMER };
+
+typedef struct {
+    int      kind;
+    uint32_t extra;          /* tail frames past the input's end */
+    float    f[8];
+    double   d[5];
+    uint32_t u[2];
+    bool     b;
+} fx_par;
+
+static void fx_end(sinst *I)
 {
-    uint32_t extra = (uint32_t)(seconds * audio.rate);
-    sound_resize(&s, s.frames + extra);
-    return s;
+    int64_t e = sinst_kid_end(I, 0);
+    if (e >= 0) I->end = e + ((const fx_par *)I->n->par)->extra;
 }
+
+static void fx_drop(snode *n) { free(n->par); }
+
+/* Build an effect node over s (consumed); eager mode renders it. */
+static sound fx_node(sound s, const snode_ops *ops, fx_par *p)
+{
+    sound_marks *m = s.marks;
+    s.marks = NULL;
+    uint32_t len = s.length;
+    snode *in = sound_node(&s);
+    sound_free(&s);
+    snode *n = in ? snode_new(ops, p, len, 1) : NULL;
+    if (!n) { free(p); snode_unref(in); sound out = { 0 }; out.marks = m; return out; }
+    n->kid[0] = in;
+    shash h;
+    shash_init(&h, ops->name);
+    shash_u64(&h, (uint64_t)p->kind);
+    shash_u64(&h, p->extra);
+    for (int i = 0; i < 8; i++) shash_f32(&h, p->f[i]);
+    for (int i = 0; i < 5; i++) shash_f64(&h, p->d[i]);
+    shash_u64(&h, p->u[0]);
+    shash_u64(&h, p->u[1]);
+    shash_u64(&h, p->b);
+    shash_done(&h, n);
+    return sound_finish(sound_of_node(n, m));
+}
+
+static fx_par *par_new(int kind)
+{
+    fx_par *p = calloc(1, sizeof *p);
+    if (p) p->kind = kind;
+    return p;
+}
+
+static bool empty(const sound *s) { return !s->frames && !s->node; }
 
 /* ------------------------------------------------------------------ */
 /*  Reverb: 8-line feedback delay network                              */
 /* ------------------------------------------------------------------ */
 
+static const float rv_base_ms[8] = { 29.7f, 37.1f, 41.1f, 43.7f, 53.0f, 59.9f, 67.1f, 73.3f };
+static const float rv_diff_ms[4] = { 4.7f, 3.6f, 12.7f, 9.3f };
+
+typedef struct {
+    delay_line_t line[8], diff[4], pre;
+    float len[8], fb[8], lp[8];
+    float damp, mix, lfo, lfo_inc;
+} reverb_st;
+
+static bool reverb_start(sinst *I, void *vst)
+{
+    reverb_st *st = vst;
+    const fx_par *p = I->n->par;
+    float size = p->f[0], decay = p->f[1];
+    const float rate = (float)audio.rate;
+    bool ok = dl_init(&st->pre, (uint32_t)(0.03f * rate) + 2);
+    for (int i = 0; i < 8; i++) {
+        st->len[i] = rv_base_ms[i] * (0.45f + 1.1f * size) * 0.001f * rate;
+        ok &= dl_init(&st->line[i], (uint32_t)st->len[i] + 16);
+        st->fb[i] = powf(10.0f, -3.0f * st->len[i] / (decay * rate));    /* -60 dB after `decay` */
+    }
+    for (int i = 0; i < 4; i++) ok &= dl_init(&st->diff[i], (uint32_t)(rv_diff_ms[i] * 0.001f * rate * (0.5f + size)) + 2);
+    st->damp = clampf(p->f[2], 0, 0.95f);
+    st->mix = p->f[3];
+    st->lfo = 0;
+    st->lfo_inc = 2.0f * (float)M_PI * 0.7f / rate;
+    return ok;
+}
+
+static void reverb_stop(sinst *I, void *vst)
+{
+    (void)I;
+    reverb_st *st = vst;
+    dl_free(&st->pre);
+    for (int i = 0; i < 8; i++) dl_free(&st->line[i]);
+    for (int i = 0; i < 4; i++) dl_free(&st->diff[i]);
+}
+
+/* One sample through the network: in (mono) -> the wet left and right. */
+static inline void reverb_tick(reverb_st *st, float in, float *wl, float *wr)
+{
+    const float damp = st->damp;
+    dl_push(&st->pre, in);
+    float x = dl_read(&st->pre, st->pre.size - 2.0f);
+
+    /* input diffusion: 4 series all-passes */
+    for (int i = 0; i < 4; i++) {
+        float d = dl_read(&st->diff[i], st->diff[i].size - 2.0f);
+        float v = x + 0.62f * d;
+        dl_push(&st->diff[i], v);
+        x = d - 0.62f * v;
+    }
+
+    /* read lines (two are gently modulated to avoid metallic ringing) */
+    float o[8];
+    st->lfo += st->lfo_inc;
+    if (st->lfo > 2 * (float)M_PI) st->lfo -= 2 * (float)M_PI;
+    for (int i = 0; i < 8; i++) {
+        float mod = i == 1 ? sinf(st->lfo) * 6.0f : i == 6 ? cosf(st->lfo * 0.83f) * 5.0f : 0.0f;
+        float y = dl_read(&st->line[i], st->len[i] + mod);
+        st->lp[i] = y + damp * (st->lp[i] - y);                     /* damping */
+        o[i] = st->lp[i];
+    }
+    /* Hadamard mix (fast Walsh-Hadamard, normalised) */
+    for (int h = 1; h < 8; h <<= 1)
+        for (int i = 0; i < 8; i += h << 1)
+            for (int j = i; j < i + h; j++) {
+                float a = o[j], b = o[j + h];
+                o[j] = a + b; o[j + h] = a - b;
+            }
+    for (int i = 0; i < 8; i++)
+        dl_push(&st->line[i], o[i] * 0.35355339f * st->fb[i] + (i & 1 ? -x : x) * 0.5f);
+
+    const float *lp = st->lp;
+    *wl = lp[0] + lp[2] + lp[4] + lp[6];
+    *wr = lp[1] + lp[3] + lp[5] + lp[7];
+}
+
+static void reverb_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
+{
+    reverb_st *st = vst;
+    sinst_read(I, 0, I->pos, frames, L, R);
+    const float mix = st->mix;
+    for (uint32_t n = 0; n < frames; n++) {
+        float wl, wr;
+        reverb_tick(st, (L[n] + R[n]) * 0.5f, &wl, &wr);
+        L[n] = L[n] * (1.0f - mix) + wl * 0.5f * mix;
+        R[n] = R[n] * (1.0f - mix) + wr * 0.5f * mix;
+    }
+    fx_end(I);
+}
+
+static const snode_ops reverb_ops = { "fx_reverb", sizeof(reverb_st), reverb_start, reverb_run, reverb_stop, fx_drop, 0, NULL };
+
+/* ------------------------------------------------------------------ */
+/*  Shimmer: a reverb whose tail climbs in octaves                     */
+/* ------------------------------------------------------------------ */
+
+/* The reverb's wet sound goes through an octave-up pitch shifter and back
+ * into the reverb, so every trip round adds the octave above: the halo of
+ * octaves of an ambient guitar or pad. The shifter reads a delay line
+ * twice as fast as it is written, with two read heads half a window apart
+ * crossfading (a sin^2 window each, summing to one). */
+#define SHIM_WIN 2048
+#define SHIM_BUF 4096
+
+typedef struct {
+    reverb_st rv;
+    float buf[SHIM_BUF];
+    uint32_t pos;
+    float phase, fb, lp, a;
+} shimmer_st;
+
+static bool shimmer_start(sinst *I, void *vst)
+{
+    shimmer_st *st = vst;
+    st->a = expf(-2.0f * (float)M_PI * 5000.0f / audio.rate);      /* the climbing octaves stay smooth */
+    return reverb_start(I, &st->rv);
+}
+
+static void shimmer_stop(sinst *I, void *vst) { reverb_stop(I, &((shimmer_st *)vst)->rv); }
+
+static void shimmer_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
+{
+    shimmer_st *st = vst;
+    const fx_par *p = I->n->par;
+    sinst_read(I, 0, I->pos, frames, L, R);
+    const float mix = st->rv.mix, amount = p->f[4];
+    for (uint32_t n = 0; n < frames; n++) {
+        float wl, wr;
+        reverb_tick(&st->rv, (L[n] + R[n]) * 0.5f + amount * st->fb, &wl, &wr);
+        /* the octave up of the wet sound, for next time round */
+        st->buf[st->pos] = (wl + wr) * 0.25f;
+        float sh = 0;
+        for (int h = 0; h < 2; h++) {
+            float q = st->phase + 0.5f * h;
+            if (q >= 1.0f) q -= 1.0f;
+            float delay = (1.0f - q) * SHIM_WIN + 1.0f;
+            float rp = (float)st->pos - delay;
+            if (rp < 0) rp += SHIM_BUF;
+            uint32_t i0 = (uint32_t)rp;
+            float f = rp - (float)i0;
+            float a = st->buf[i0 % SHIM_BUF], b = st->buf[(i0 + 1) % SHIM_BUF];
+            float w = sinf((float)M_PI * q);
+            sh += (a + f * (b - a)) * w * w;
+        }
+        st->pos = (st->pos + 1) % SHIM_BUF;
+        st->phase += 1.0f / SHIM_WIN;
+        if (st->phase >= 1.0f) st->phase -= 1.0f;
+        st->lp = sh + st->a * (st->lp - sh);
+        st->fb = tanhf(st->lp);                    /* what climbs back in stays bounded */
+        L[n] = L[n] * (1.0f - mix) + wl * 0.5f * mix;
+        R[n] = R[n] * (1.0f - mix) + wr * 0.5f * mix;
+    }
+    fx_end(I);
+}
+
+static const snode_ops shimmer_ops = { "fx_shimmer", sizeof(shimmer_st), shimmer_start, shimmer_run, shimmer_stop, fx_drop, 0, NULL };
+
+sound fx_shimmer(sound s, float size, float decay, float shimmer, float mix)
+{
+    audio_fp_setup();
+    if (empty(&s)) return s;
+    fx_par *p = par_new(FX_SHIMMER);
+    if (!p) return s;
+    p->f[0] = clampf(size, 0, 1);
+    p->f[1] = clampf(decay, 0.1f, 30.0f);
+    p->f[2] = 0.35f;                               /* damping */
+    p->f[3] = clampf(mix, 0, 1);
+    /* a longer reverb has more gain round the loop: less climbs back in */
+    p->f[4] = clampf(shimmer, 0, 0.85f) / (1.0f + 0.5f * p->f[1]);
+    /* octaves keep climbing back in: a longer tail than the plain reverb */
+    p->extra = (uint32_t)(p->f[1] * (1.1f + 2.0f * p->f[4]) * audio.rate);
+    return fx_node(s, &shimmer_ops, p);
+}
+
 sound fx_reverb(sound s, float size, float decay, float damping, float mix)
 {
     audio_fp_setup();
-    if (!s.frames) return s;
-    size = clampf(size, 0, 1);
-    decay = clampf(decay, 0.1f, 30.0f);
-    mix = clampf(mix, 0, 1);
-    s = extend(s, decay * 1.1f);
-    const float rate = (float)audio.rate;
-
-    static const float base_ms[8] = { 29.7f, 37.1f, 41.1f, 43.7f, 53.0f, 59.9f, 67.1f, 73.3f };
-    static const float diff_ms[4] = { 4.7f, 3.6f, 12.7f, 9.3f };
-    delay_line line[8], diff[4], pre;
-    float len[8], fb[8], lp[8] = { 0 };
-    bool ok = dl_init(&pre, (uint32_t)(0.03f * rate) + 2);
-    for (int i = 0; i < 8; i++) {
-        len[i] = base_ms[i] * (0.45f + 1.1f * size) * 0.001f * rate;
-        ok &= dl_init(&line[i], (uint32_t)len[i] + 16);
-        fb[i] = powf(10.0f, -3.0f * len[i] / (decay * rate));    /* -60 dB after `decay` */
-    }
-    for (int i = 0; i < 4; i++) ok &= dl_init(&diff[i], (uint32_t)(diff_ms[i] * 0.001f * rate * (0.5f + size)) + 2);
-    if (!ok) goto cleanup;
-
-    float damp = clampf(damping, 0, 0.95f);
-    float lfo = 0, lfo_inc = 2.0f * (float)M_PI * 0.7f / rate;
-    for (uint32_t n = 0; n < s.frames; n++) {
-        float in = (s.l[n] + s.r[n]) * 0.5f;
-        dl_push(&pre, in);
-        float x = dl_read(&pre, pre.size - 2.0f);
-
-        /* input diffusion: 4 series all-passes */
-        for (int i = 0; i < 4; i++) {
-            float d = dl_read(&diff[i], diff[i].size - 2.0f);
-            float v = x + 0.62f * d;
-            dl_push(&diff[i], v);
-            x = d - 0.62f * v;
-        }
-
-        /* read lines (two are gently modulated to avoid metallic ringing) */
-        float o[8];
-        lfo += lfo_inc;
-        if (lfo > 2 * (float)M_PI) lfo -= 2 * (float)M_PI;
-        for (int i = 0; i < 8; i++) {
-            float mod = i == 1 ? sinf(lfo) * 6.0f : i == 6 ? cosf(lfo * 0.83f) * 5.0f : 0.0f;
-            float y = dl_read(&line[i], len[i] + mod);
-            lp[i] = y + damp * (lp[i] - y);                     /* damping */
-            o[i] = lp[i];
-        }
-        /* Hadamard mix (fast Walsh-Hadamard, normalised) */
-        for (int h = 1; h < 8; h <<= 1)
-            for (int i = 0; i < 8; i += h << 1)
-                for (int j = i; j < i + h; j++) {
-                    float a = o[j], b = o[j + h];
-                    o[j] = a + b; o[j + h] = a - b;
-                }
-        for (int i = 0; i < 8; i++)
-            dl_push(&line[i], o[i] * 0.35355339f * fb[i] + (i & 1 ? -x : x) * 0.5f);
-
-        float wl = lp[0] + lp[2] + lp[4] + lp[6];
-        float wr = lp[1] + lp[3] + lp[5] + lp[7];
-        s.l[n] = s.l[n] * (1.0f - mix) + wl * 0.5f * mix;
-        s.r[n] = s.r[n] * (1.0f - mix) + wr * 0.5f * mix;
-    }
-cleanup:
-    dl_free(&pre);
-    for (int i = 0; i < 8; i++) dl_free(&line[i]);
-    for (int i = 0; i < 4; i++) dl_free(&diff[i]);
-    return s;
+    if (empty(&s)) return s;
+    fx_par *p = par_new(FX_REVERB);
+    if (!p) return s;
+    p->f[0] = clampf(size, 0, 1);
+    p->f[1] = clampf(decay, 0.1f, 30.0f);
+    p->f[2] = damping;
+    p->f[3] = clampf(mix, 0, 1);
+    p->extra = (uint32_t)(p->f[1] * 1.1f * audio.rate);
+    return fx_node(s, &reverb_ops, p);
 }
 
 /* ------------------------------------------------------------------ */
 /*  Delay                                                              */
 /* ------------------------------------------------------------------ */
 
+typedef struct { delay_line_t dl, dr; float zl, zr; } delay_st;
+
+static bool delay_start(sinst *I, void *vst)
+{
+    delay_st *st = vst;
+    const fx_par *p = I->n->par;
+    return dl_init(&st->dl, p->u[0] + 2) && dl_init(&st->dr, p->u[0] + 2);
+}
+
+static void delay_stop(sinst *I, void *vst) { (void)I; delay_st *st = vst; dl_free(&st->dl); dl_free(&st->dr); }
+
+static void delay_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
+{
+    delay_st *st = vst;
+    const fx_par *p = I->n->par;
+    sinst_read(I, 0, I->pos, frames, L, R);
+    const float d = (float)p->u[0], feedback = p->f[0], mix = p->f[1], a = p->f[2];
+    const bool ping_pong = p->b;
+    for (uint32_t n = 0; n < frames; n++) {
+        float yl = dl_read(&st->dl, d - 1.0f), yr = dl_read(&st->dr, d - 1.0f);
+        st->zl = yl + a * (st->zl - yl);
+        st->zr = yr + a * (st->zr - yr);
+        float inl = L[n], inr = R[n];
+        if (ping_pong) {
+            dl_push(&st->dl, (inl + inr) * 0.5f + st->zr * feedback);
+            dl_push(&st->dr, st->zl * feedback);
+        } else {
+            dl_push(&st->dl, inl + st->zl * feedback);
+            dl_push(&st->dr, inr + st->zr * feedback);
+        }
+        L[n] = inl + st->zl * mix;
+        R[n] = inr + st->zr * mix;
+    }
+    fx_end(I);
+}
+
+static const snode_ops delay_ops = { "fx_delay", sizeof(delay_st), delay_start, delay_run, delay_stop, fx_drop, 0, NULL };
+
 sound fx_delay(sound s, uint32_t time_ticks, float feedback, float tone, float mix, bool ping_pong)
 {
     audio_fp_setup();
-    if (!s.frames) return s;
+    if (empty(&s)) return s;
     feedback = clampf(feedback, 0, 0.95f);
     mix = clampf(mix, 0, 1);
     float t = (float)ticks_to_seconds(time_ticks);
     if (t < 0.001f) return s;
     float repeats = feedback > 0.001f ? logf(0.001f) / logf(feedback) : 1.0f;
-    s = extend(s, fminf(t * (repeats + 1), 20.0f));
-
-    uint32_t d = (uint32_t)(t * audio.rate);
-    delay_line dl, dr;
-    if (!dl_init(&dl, d + 2) || !dl_init(&dr, d + 2)) { dl_free(&dl); dl_free(&dr); return s; }
+    fx_par *p = par_new(FX_DELAY);
+    if (!p) return s;
+    p->extra = (uint32_t)(fminf(t * (repeats + 1), 20.0f) * audio.rate);
+    p->u[0] = (uint32_t)(t * audio.rate);
     float fc = 800.0f + 14000.0f * clampf(tone, 0, 1);
-    float a = expf(-2.0f * (float)M_PI * fc / audio.rate);
-    float zl = 0, zr = 0;
-    for (uint32_t n = 0; n < s.frames; n++) {
-        float yl = dl_read(&dl, (float)d - 1.0f), yr = dl_read(&dr, (float)d - 1.0f);
-        zl = yl + a * (zl - yl);
-        zr = yr + a * (zr - yr);
-        float inl = s.l[n], inr = s.r[n];
-        if (ping_pong) {
-            dl_push(&dl, (inl + inr) * 0.5f + zr * feedback);
-            dl_push(&dr, zl * feedback);
-        } else {
-            dl_push(&dl, inl + zl * feedback);
-            dl_push(&dr, inr + zr * feedback);
-        }
-        s.l[n] = inl + zl * mix;
-        s.r[n] = inr + zr * mix;
-    }
-    dl_free(&dl); dl_free(&dr);
-    return s;
+    p->f[0] = feedback;
+    p->f[1] = mix;
+    p->f[2] = expf(-2.0f * (float)M_PI * fc / audio.rate);
+    p->b = ping_pong;
+    return fx_node(s, &delay_ops, p);
 }
 
 /* ------------------------------------------------------------------ */
 /*  Chorus                                                             */
 /* ------------------------------------------------------------------ */
 
-sound fx_chorus(sound s, float rate_hz, float depth_ms, float mix)
+typedef struct { delay_line_t dl, dr; float ph; } chorus_st;
+
+static bool chorus_start(sinst *I, void *vst)
 {
-    if (!s.frames) return s;
-    const float rate = (float)audio.rate;
-    float base = 0.012f * rate, depth = clampf(depth_ms, 0, 10) * 0.001f * rate;
-    delay_line dl, dr;
-    if (!dl_init(&dl, (uint32_t)(base + depth) + 4) || !dl_init(&dr, (uint32_t)(base + depth) + 4)) {
-        dl_free(&dl); dl_free(&dr); return s;
-    }
-    float ph = 0, inc = 2.0f * (float)M_PI * rate_hz / rate;
-    mix = clampf(mix, 0, 1);
-    for (uint32_t n = 0; n < s.frames; n++) {
-        dl_push(&dl, s.l[n]);
-        dl_push(&dr, s.r[n]);
+    chorus_st *st = vst;
+    const fx_par *p = I->n->par;
+    uint32_t size = (uint32_t)(p->f[0] + p->f[1]) + 4;
+    return dl_init(&st->dl, size) && dl_init(&st->dr, size);
+}
+
+static void chorus_stop(sinst *I, void *vst) { (void)I; chorus_st *st = vst; dl_free(&st->dl); dl_free(&st->dr); }
+
+static void chorus_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
+{
+    chorus_st *st = vst;
+    const fx_par *p = I->n->par;
+    sinst_read(I, 0, I->pos, frames, L, R);
+    const float base = p->f[0], depth = p->f[1], inc = p->f[2], mix = p->f[3];
+    for (uint32_t n = 0; n < frames; n++) {
+        dl_push(&st->dl, L[n]);
+        dl_push(&st->dr, R[n]);
         float wl = 0, wr = 0;
         for (int v = 0; v < 2; v++) {   /* two voices per side, quadrature across sides */
             float o = v * (float)M_PI;
-            wl += dl_read(&dl, base + depth * 0.5f * (1 + sinf(ph + o)));
-            wr += dl_read(&dr, base + depth * 0.5f * (1 + sinf(ph + o + (float)M_PI / 2)));
+            wl += dl_read(&st->dl, base + depth * 0.5f * (1 + sinf(st->ph + o)));
+            wr += dl_read(&st->dr, base + depth * 0.5f * (1 + sinf(st->ph + o + (float)M_PI / 2)));
         }
-        ph += inc;
-        if (ph > 2 * (float)M_PI) ph -= 2 * (float)M_PI;
-        s.l[n] = s.l[n] * (1 - mix * 0.5f) + wl * 0.5f * mix;
-        s.r[n] = s.r[n] * (1 - mix * 0.5f) + wr * 0.5f * mix;
+        st->ph += inc;
+        if (st->ph > 2 * (float)M_PI) st->ph -= 2 * (float)M_PI;
+        L[n] = L[n] * (1 - mix * 0.5f) + wl * 0.5f * mix;
+        R[n] = R[n] * (1 - mix * 0.5f) + wr * 0.5f * mix;
     }
-    dl_free(&dl); dl_free(&dr);
-    return s;
+    fx_end(I);
+}
+
+static const snode_ops chorus_ops = { "fx_chorus", sizeof(chorus_st), chorus_start, chorus_run, chorus_stop, fx_drop, 0, NULL };
+
+sound fx_chorus(sound s, float rate_hz, float depth_ms, float mix)
+{
+    if (empty(&s)) return s;
+    const float rate = (float)audio.rate;
+    fx_par *p = par_new(FX_CHORUS);
+    if (!p) return s;
+    p->f[0] = 0.012f * rate;
+    p->f[1] = clampf(depth_ms, 0, 10) * 0.001f * rate;
+    p->f[2] = 2.0f * (float)M_PI * rate_hz / rate;
+    p->f[3] = clampf(mix, 0, 1);
+    return fx_node(s, &chorus_ops, p);
 }
 
 /* ------------------------------------------------------------------ */
@@ -193,19 +411,19 @@ static inline double log_cosh(double x)
     return a > 20 ? a - 0.69314718055994531 : log(cosh(x));
 }
 
-sound fx_drive(sound s, float drive_db, float tone, float mix)
+typedef struct { double x1[2], F1[2]; float z[2]; } drive_st;
+
+static void drive_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
 {
-    if (!s.frames) return s;
-    float g = db_to_gain(drive_db);
-    float comp = 1.0f / sqrtf(g);
-    float fc = 1500.0f + 16000.0f * clampf(tone, 0, 1);
-    float a = expf(-2.0f * (float)M_PI * fc / audio.rate);
-    mix = clampf(mix, 0, 1);
-    float *ch[2] = { s.l, s.r };
+    drive_st *st = vst;
+    const fx_par *p = I->n->par;
+    sinst_read(I, 0, I->pos, frames, L, R);
+    const float g = p->f[0], comp = p->f[1], a = p->f[2], mix = p->f[3];
+    float *ch[2] = { L, R };
     for (int c = 0; c < 2; c++) {
-        double x1 = 0, F1 = 0;
-        float z = 0;
-        for (uint32_t n = 0; n < s.frames; n++) {
+        double x1 = st->x1[c], F1 = st->F1[c];
+        float z = st->z[c];
+        for (uint32_t n = 0; n < frames; n++) {
             double x = ch[c][n] * g;
             double F = log_cosh(x);
             double y = fabs(x - x1) > 1e-5 ? (F - F1) / (x - x1) : tanh(0.5 * (x + x1));
@@ -213,17 +431,59 @@ sound fx_drive(sound s, float drive_db, float tone, float mix)
             z = (float)y + a * (z - (float)y);
             ch[c][n] = ch[c][n] * (1 - mix) + z * comp * mix;
         }
+        st->x1[c] = x1; st->F1[c] = F1; st->z[c] = z;
     }
-    return s;
+    fx_end(I);
+}
+
+static const snode_ops drive_ops = { "fx_drive", sizeof(drive_st), NULL, drive_run, NULL, fx_drop, 0, NULL };
+
+sound fx_drive(sound s, float drive_db, float tone, float mix)
+{
+    if (empty(&s)) return s;
+    fx_par *p = par_new(FX_DRIVE);
+    if (!p) return s;
+    float g = db_to_gain(drive_db);
+    p->f[0] = g;
+    p->f[1] = 1.0f / sqrtf(g);
+    float fc = 1500.0f + 16000.0f * clampf(tone, 0, 1);
+    p->f[2] = expf(-2.0f * (float)M_PI * fc / audio.rate);
+    p->f[3] = clampf(mix, 0, 1);
+    return fx_node(s, &drive_ops, p);
 }
 
 /* ------------------------------------------------------------------ */
 /*  EQ: RBJ biquads                                                    */
 /* ------------------------------------------------------------------ */
 
+typedef struct { double z1[2], z2[2]; } eq_st;
+
+static void eq_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
+{
+    eq_st *st = vst;
+    const fx_par *p = I->n->par;
+    sinst_read(I, 0, I->pos, frames, L, R);
+    const double b0 = p->d[0], b1 = p->d[1], b2 = p->d[2], a1 = p->d[3], a2 = p->d[4];
+    float *ch[2] = { L, R };
+    for (int c = 0; c < 2; c++) {
+        double z1 = st->z1[c], z2 = st->z2[c];      /* transposed direct form II */
+        for (uint32_t n = 0; n < frames; n++) {
+            double x = ch[c][n];
+            double y = b0 * x + z1;
+            z1 = b1 * x - a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+            ch[c][n] = (float)y;
+        }
+        st->z1[c] = z1; st->z2[c] = z2;
+    }
+    fx_end(I);
+}
+
+static const snode_ops eq_ops = { "fx_eq", sizeof(eq_st), NULL, eq_run, NULL, fx_drop, 0, NULL };
+
 sound fx_eq(sound s, eq_kind kind, float freq, float gain_db, float q)
 {
-    if (!s.frames) return s;
+    if (empty(&s)) return s;
     double w = 2 * M_PI * clampf(freq, 10, audio.rate * 0.49f) / audio.rate;
     double cw = cos(w), sw = sin(w);
     if (q <= 0) q = 0.707f;
@@ -251,36 +511,27 @@ sound fx_eq(sound s, eq_kind kind, float freq, float gain_db, float q)
     case EQ_LOWPASS:
     default:          b0 = (1 - cw) / 2; b1 = 1 - cw; b2 = b0; a0 = 1 + alpha; a1 = -2 * cw; a2 = 1 - alpha; break;
     }
-    b0 /= a0; b1 /= a0; b2 /= a0; a1 /= a0; a2 /= a0;
-    float *ch[2] = { s.l, s.r };
-    for (int c = 0; c < 2; c++) {
-        double z1 = 0, z2 = 0;                      /* transposed direct form II */
-        for (uint32_t n = 0; n < s.frames; n++) {
-            double x = ch[c][n];
-            double y = b0 * x + z1;
-            z1 = b1 * x - a1 * y + z2;
-            z2 = b2 * x - a2 * y;
-            ch[c][n] = (float)y;
-        }
-    }
-    return s;
+    fx_par *p = par_new(FX_EQ);
+    if (!p) return s;
+    p->d[0] = b0 / a0; p->d[1] = b1 / a0; p->d[2] = b2 / a0; p->d[3] = a1 / a0; p->d[4] = a2 / a0;
+    return fx_node(s, &eq_ops, p);
 }
 
 /* ------------------------------------------------------------------ */
 /*  Dynamics                                                           */
 /* ------------------------------------------------------------------ */
 
-sound fx_compress(sound s, float threshold_db, float ratio, float attack_ms,
-                  float release_ms, float makeup_db)
+typedef struct { float gr; } comp_st;
+
+static void compress_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
 {
-    if (!s.frames) return s;
-    if (ratio < 1) ratio = 1;
-    float ca = env_coef(fmaxf(attack_ms, 0.05f) * 0.001f, (float)audio.rate);
-    float cr = env_coef(fmaxf(release_ms, 1.0f) * 0.001f, (float)audio.rate);
-    float makeup = db_to_gain(makeup_db), knee = 6.0f;
-    float gr = 0;                                   /* gain reduction in dB (>= 0) */
-    for (uint32_t n = 0; n < s.frames; n++) {
-        float peak = fmaxf(fabsf(s.l[n]), fabsf(s.r[n]));
+    comp_st *st = vst;
+    const fx_par *p = I->n->par;
+    sinst_read(I, 0, I->pos, frames, L, R);
+    const float threshold_db = p->f[0], ratio = p->f[1], ca = p->f[2], cr = p->f[3], makeup = p->f[4], knee = 6.0f;
+    float gr = st->gr;                              /* gain reduction in dB (>= 0) */
+    for (uint32_t n = 0; n < frames; n++) {
+        float peak = fmaxf(fabsf(L[n]), fabsf(R[n]));
         float lvl = 20.0f * log10f(peak + 1e-9f);
         float over = lvl - threshold_db, want;
         if (over <= -knee / 2)     want = 0;
@@ -288,36 +539,73 @@ sound fx_compress(sound s, float threshold_db, float ratio, float attack_ms,
         else { float x = over + knee / 2; want = (1 - 1 / ratio) * x * x / (2 * knee); }
         gr = want > gr ? want + (gr - want) * ca : want + (gr - want) * cr;
         float g = db_to_gain(-gr) * makeup;
-        s.l[n] *= g; s.r[n] *= g;
+        L[n] *= g; R[n] *= g;
     }
-    return s;
+    st->gr = gr;
+    fx_end(I);
 }
+
+static const snode_ops compress_ops = { "fx_compress", sizeof(comp_st), NULL, compress_run, NULL, fx_drop, 0, NULL };
+
+sound fx_compress(sound s, float threshold_db, float ratio, float attack_ms,
+                  float release_ms, float makeup_db)
+{
+    if (empty(&s)) return s;
+    if (ratio < 1) ratio = 1;
+    fx_par *p = par_new(FX_COMPRESS);
+    if (!p) return s;
+    p->f[0] = threshold_db;
+    p->f[1] = ratio;
+    p->f[2] = env_coef(fmaxf(attack_ms, 0.05f) * 0.001f, (float)audio.rate);
+    p->f[3] = env_coef(fmaxf(release_ms, 1.0f) * 0.001f, (float)audio.rate);
+    p->f[4] = db_to_gain(makeup_db);
+    return fx_node(s, &compress_ops, p);
+}
+
+static void pump_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
+{
+    (void)vst;
+    const fx_par *p = I->n->par;
+    sinst_read(I, 0, I->pos, frames, L, R);
+    const uint32_t period = p->u[0];
+    const float depth = p->f[0], rel = p->f[1], dip = p->f[2];
+    for (uint32_t i = 0; i < frames; i++) {
+        uint64_t n = (uint64_t)I->pos + i;
+        float t = (float)(uint32_t)(n % period);
+        float g = t < dip ? 1.0f - depth * (t / dip)
+                          : 1.0f - depth * expf(-4.0f * (t - dip) / rel);
+        L[i] *= g; R[i] *= g;
+    }
+    fx_end(I);
+}
+
+static const snode_ops pump_ops = { "fx_pump", 0, NULL, pump_run, NULL, fx_drop, 0, NULL };
 
 sound fx_pump(sound s, uint32_t every_ticks, float depth, float release)
 {
-    if (!s.frames || !every_ticks) return s;
-    uint32_t period = ticks_to_frames(every_ticks);
-    depth = clampf(depth, 0, 1);
-    float rel = fmaxf(release, 0.01f) * audio.rate;
-    float dip = 0.004f * audio.rate;                /* 4 ms fade down */
-    for (uint32_t n = 0; n < s.frames; n++) {
-        float t = (float)(n % period);
-        float g = t < dip ? 1.0f - depth * (t / dip)
-                          : 1.0f - depth * expf(-4.0f * (t - dip) / rel);
-        s.l[n] *= g; s.r[n] *= g;
-    }
-    return s;
+    if (empty(&s) || !every_ticks) return s;
+    fx_par *p = par_new(FX_PUMP);
+    if (!p) return s;
+    p->u[0] = ticks_to_frames(every_ticks);
+    if (!p->u[0]) { free(p); return s; }               /* (eager: n % 0) */
+    p->f[0] = clampf(depth, 0, 1);
+    p->f[1] = fmaxf(release, 0.01f) * audio.rate;
+    p->f[2] = 0.004f * audio.rate;                      /* 4 ms fade down */
+    return fx_node(s, &pump_ops, p);
 }
+
+/* ------------------------------------------------------------------ */
+/*  Limiter                                                            */
+/* ------------------------------------------------------------------ */
 
 /* Inter-sample ("true") peak between x[i] and x[i+1]: the waveform a DAC or
  * mp3 decoder reconstructs can overshoot the samples. Checked at 1/4, 1/2,
  * 3/4 with an 8-tap windowed sinc, like a 4x oversampled meter. */
 static float tp_coef[3][8];
-static int   tp_ready;
+static float tp_bound;          /* largest sum of |taps| (>= 1) */
 
-static void tp_init(void)
+void fx_tables_init(void)
 {
-    if (tp_ready) return;
     for (int ph = 0; ph < 3; ph++) {
         double fr = (ph + 1) / 4.0, sum = 0;
         for (int k = 0; k < 8; k++) {
@@ -329,73 +617,200 @@ static void tp_init(void)
         }
         for (int k = 0; k < 8; k++) tp_coef[ph][k] = (float)(tp_coef[ph][k] / sum);
     }
-    tp_ready = 1;
+    /* An interpolated peak can't exceed (largest nearby sample) x (sum of
+     * |taps|): blocks that stay under the ceiling by that bound need no
+     * gain change, and skip the 4x interpolation (same result, faster). */
+    float bound = 1.0f;
+    for (int ph = 0; ph < 3; ph++) {
+        float b = 0;
+        for (int k = 0; k < 8; k++) b += fabsf(tp_coef[ph][k]);
+        if (b > bound) bound = b;
+    }
+    tp_bound = bound;
 }
 
-static float true_peak_at(const float *x, uint32_t n, uint32_t i)
+/*
+ * The limiter needs to see a little ahead: the gain at frame i is the
+ * smallest gain needed anywhere in [i, i + la] (5 ms), smoothed. It reads
+ * its input in order and keeps a short history in rings, and gives the
+ * same numbers the whole-buffer version would (that one clamps its windows
+ * at the end of the sound; reading silence there instead changes nothing:
+ * silence needs no gain change and can't raise a peak). The 64-frame peak
+ * check stays on a grid from frame 0.
+ */
+#define LIM_GRID 64
+#define LIM_READ 1024
+
+typedef struct {
+    float   *xl, *xr;      /* input ring (by frame & mask) */
+    float   *need;         /* raw need ring */
+    float   *need2;        /* need, also limited by the left neighbour (a peak between them) */
+    float   *gs;           /* smoothed gain ring */
+    int64_t *dq;           /* window-minimum deque of frames (ring of size mask+1) */
+    uint32_t mask;
+    uint32_t la;
+    float    ceil_g, cr;
+    int64_t  in_pos;       /* input read: frames [0, in_pos) */
+    int64_t  need_pos;     /* raw need known for [0, need_pos) (grid multiples) */
+    int64_t  pushed;       /* need2 entered into the deque: [0, pushed) */
+    uint64_t dqh, dqt;     /* deque head / tail counters */
+    float    g;
+    double   acc;
+    float    tl[LIM_READ], tr[LIM_READ];
+} lim_st;
+
+static inline float ring(const float *x, uint32_t mask, int64_t f) { return f < 0 ? 0.0f : x[f & mask]; }
+
+static float tp_at(const float *x, uint32_t mask, int64_t i)
 {
-    float p = fabsf(x[i]);
+    float p = fabsf(ring(x, mask, i));
     for (int ph = 0; ph < 3; ph++) {
         float acc = 0;
         for (int k = 0; k < 8; k++) {
-            long j = (long)i + k - 3;
-            if (j >= 0 && j < (long)n) acc += tp_coef[ph][k] * x[j];
+            int64_t j = i + k - 3;
+            if (j >= 0) acc += tp_coef[ph][k] * x[j & mask];
         }
         if (fabsf(acc) > p) p = fabsf(acc);
     }
     return p;
 }
 
+static bool lim_start(sinst *I, void *vst)
+{
+    lim_st *st = vst;
+    const fx_par *p = I->n->par;
+    st->ceil_g = p->f[0];
+    st->la = p->u[0];
+    st->cr = env_coef(0.08f, (float)audio.rate);
+    st->g = 1.0f;
+    uint32_t need = 2 * (st->la + 2 * LIM_GRID + 16) + LIM_READ, size = 1024;
+    while (size < need) size *= 2;
+    st->mask = size - 1;
+    st->xl = calloc(size, sizeof(float));
+    st->xr = calloc(size, sizeof(float));
+    st->need = calloc(size, sizeof(float));
+    st->need2 = calloc(size, sizeof(float));
+    st->gs = calloc(size, sizeof(float));
+    st->dq = calloc(size, sizeof(int64_t));
+    return st->xl && st->xr && st->need && st->need2 && st->gs && st->dq;
+}
+
+static void lim_stop(sinst *I, void *vst)
+{
+    (void)I;
+    lim_st *st = vst;
+    free(st->xl); free(st->xr); free(st->need); free(st->need2); free(st->gs); free(st->dq);
+}
+
+/* Read input until frames [0, upto) are in the rings. */
+static void lim_read(sinst *I, lim_st *st, int64_t upto)
+{
+    while (st->in_pos < upto) {
+        uint32_t n = (uint32_t)(upto - st->in_pos);
+        if (n > LIM_READ) n = LIM_READ;
+        sinst_read(I, 0, st->in_pos, n, st->tl, st->tr);
+        for (uint32_t i = 0; i < n; i++) {
+            st->xl[(st->in_pos + i) & st->mask] = st->tl[i];
+            st->xr[(st->in_pos + i) & st->mask] = st->tr[i];
+        }
+        st->in_pos += n;
+    }
+}
+
+/* The raw need of the next grid block (reads up to 4 frames past it). */
+static void lim_block(sinst *I, lim_st *st)
+{
+    int64_t b0 = st->need_pos, b1 = b0 + LIM_GRID;
+    lim_read(I, st, b1 + 4);
+    int64_t w0 = b0 >= 3 ? b0 - 3 : 0, w1 = b1 + 4;
+    float m = 0;
+    for (int64_t j = w0; j < w1; j++) {
+        float a = fabsf(st->xl[j & st->mask]), c = fabsf(st->xr[j & st->mask]);
+        if (a > m) m = a;
+        if (c > m) m = c;
+    }
+    if (m * tp_bound <= st->ceil_g) {
+        for (int64_t i = b0; i < b1; i++) st->need[i & st->mask] = 1.0f;
+    } else {
+        for (int64_t i = b0; i < b1; i++) {
+            float p = fmaxf(tp_at(st->xl, st->mask, i), tp_at(st->xr, st->mask, i));
+            st->need[i & st->mask] = p > st->ceil_g ? st->ceil_g / p : 1.0f;
+        }
+    }
+    st->need_pos = b1;
+}
+
+static void lim_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
+{
+    lim_st *st = vst;
+    const uint32_t mask = st->mask, la = st->la;
+    for (uint32_t k = 0; k < frames; k++) {
+        int64_t i = I->pos + k;
+        /* the window [i, i + la] of need2 in the deque */
+        while (st->pushed <= i + la) {
+            int64_t j = st->pushed;
+            while (st->need_pos <= j) lim_block(I, st);
+            st->pushed++;
+            /* past the input's end there is nothing to limit (and once a
+             * frame past it has been read, the end is known) */
+            int64_t e = sinst_kid_end(I, 0);
+            if (e >= 0 && j >= e) continue;
+            float nj = st->need[j & mask];
+            if (j > 0) { float left = st->need[(j - 1) & mask]; if (left < nj) nj = left; }   /* a peak between j-1 and j */
+            st->need2[j & mask] = nj;
+            while (st->dqt > st->dqh && st->need2[st->dq[(st->dqt - 1) & mask] & mask] >= nj) st->dqt--;
+            st->dq[st->dqt++ & mask] = j;
+        }
+        while (st->dqt > st->dqh && st->dq[st->dqh & mask] < i) st->dqh++;
+        float gmin = st->dqt > st->dqh ? st->need2[st->dq[st->dqh & mask] & mask] : 1.0f;
+
+        /* release smoothing (gain recovers slowly, falls instantly) */
+        float g = st->g;
+        g = gmin < g ? gmin : gmin + (g - gmin) * st->cr;
+        st->g = g;
+        st->gs[i & mask] = g;
+        /* box-average over the look-ahead */
+        st->acc += g;
+        if (i >= la) st->acc -= st->gs[(i - la) & mask];
+        float gain = (float)(st->acc / (i + 1 < la ? i + 1 : la));
+        float gg = fminf(gain, 1.0f);
+        float xl = st->xl[i & mask] * gg, xr = st->xr[i & mask] * gg;
+        /* safety: true ceiling even with rounding */
+        L[k] = clampf(xl, -st->ceil_g, st->ceil_g);
+        R[k] = clampf(xr, -st->ceil_g, st->ceil_g);
+    }
+    fx_end(I);
+}
+
+static const snode_ops limit_ops = { "fx_limit", sizeof(lim_st), lim_start, lim_run, lim_stop, fx_drop, 1024, NULL };
+
 sound fx_limit(sound s, float ceiling_db)
 {
-    tp_init();
-    if (!s.frames) return s;
-    float ceil_g = db_to_gain(ceiling_db);
+    dsp_tables_init();
+    if (empty(&s)) return s;
+    fx_par *p = par_new(FX_LIMIT);
+    if (!p) return s;
+    p->f[0] = db_to_gain(ceiling_db);
     uint32_t la = audio.rate / 200;                 /* 5 ms look-ahead */
-    if (la < 1) la = 1;
-    uint32_t n = s.frames;
-    float *need = malloc(n * sizeof(float)), *gmin = malloc(n * sizeof(float));
-    if (!need || !gmin) { free(need); free(gmin); return s; }
+    p->u[0] = la < 1 ? 1 : la;
+    return fx_node(s, &limit_ops, p);
+}
 
-    for (uint32_t i = 0; i < n; i++) {
-        float p = fmaxf(true_peak_at(s.l, n, i), true_peak_at(s.r, n, i));
-        need[i] = p > ceil_g ? ceil_g / p : 1.0f;
-    }
-    /* a peak between i and i+1 also constrains i+1 */
-    for (uint32_t i = n - 1; i > 0; i--)
-        need[i] = fminf(need[i], need[i - 1]);   /* backwards: uses the unmodified left neighbour */
-    /* smallest gain needed anywhere in the next `la` samples (monotonic deque) */
-    uint32_t *dq = malloc((n + 1) * sizeof(uint32_t));
-    if (!dq) { free(need); free(gmin); return s; }
-    uint32_t head = 0, tail = 0;
-    for (uint32_t i = n; i-- > 0;) {
-        while (tail > head && need[dq[tail - 1]] >= need[i]) tail--;
-        dq[tail++] = i;
-        while (dq[head] > i + la) head++;
-        gmin[i] = need[dq[head]];
-    }
-    free(dq);
-    /* release smoothing (gain recovers slowly, falls instantly) */
-    float cr = env_coef(0.08f, (float)audio.rate), g = 1.0f;
-    for (uint32_t i = 0; i < n; i++) {
-        g = gmin[i] < g ? gmin[i] : gmin[i] + (g - gmin[i]) * cr;
-        gmin[i] = g;
-    }
-    /* box-average over the look-ahead: smooth, and never above what's needed
-     * at a peak because every sample in the window already saw that peak */
-    double acc = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        acc += gmin[i];
-        if (i >= la) acc -= gmin[i - la];
-        need[i] = (float)(acc / (i + 1 < la ? i + 1 : la));
-    }
-    for (uint32_t i = 0; i < n; i++) {
-        float gg = fminf(need[i], 1.0f);
-        s.l[i] *= gg; s.r[i] *= gg;
-        /* safety: true ceiling even with rounding */
-        s.l[i] = clampf(s.l[i], -ceil_g, ceil_g);
-        s.r[i] = clampf(s.r[i], -ceil_g, ceil_g);
-    }
-    free(need); free(gmin);
-    return s;
+/* The limiter over a node (a stream's master): takes `in`. */
+snode *snode_limit(snode *in, float ceiling_db)
+{
+    dsp_tables_init();
+    fx_par *p = in ? par_new(FX_LIMIT) : NULL;
+    if (!p) { snode_unref(in); return NULL; }
+    p->f[0] = db_to_gain(ceiling_db);
+    uint32_t la = audio.rate / 200;
+    p->u[0] = la < 1 ? 1 : la;
+    bool lazy = audio_lazy_on();
+    audio_lazy(true);                            /* a recipe, whatever this thread's mode */
+    sound out = fx_node(sound_of_node(in, NULL), &limit_ops, p);
+    audio_lazy(lazy);
+    snode *n = out.node;
+    out.node = NULL;
+    sound_free(&out);
+    return n;
 }

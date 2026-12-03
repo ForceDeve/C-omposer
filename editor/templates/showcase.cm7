@@ -1,0 +1,178 @@
+/*
+ * Cm7 showcase — a short piece in A minor that uses every part of the language.
+ *
+ * ▶ in the margin plays any function on its own; ▶ on main plays it all.
+ * //show at the end of a line shows a value as it's made, //viz shows the
+ * sound under a function, //midi its notes. Read it top to bottom.
+ */
+
+/* ---- 1. notes, durations, tempo ---------------------------------------
+ * C4 F#3 Bb2 are notes. 1b is a beat, 2bars two bars, 250ms clock time.
+ * Durations add up across kinds: 1b + 250ms. */
+
+note root = A2;
+
+sound hello(void) {
+    note n = C4 + 7;                   //show      (a fifth up: G4)
+    int fifth = G4 - C4;               //show      (an interval: 7 steps)
+    duration swing = 0.5b + 30ms;      //show
+    return beep(n, swing);
+} //viz
+
+/* ---- 2. scales and chords --------------------------------------------- */
+
+scale key = { .root = A3, .mode = AEOLIAN, .kind = SCALE_MAJOR };   /* A natural minor */
+
+chord degree(int d) {
+    chord c = chord_from_scale(&key, d, 4);   /* stack thirds: sevenths */
+    return c;
+}
+
+chord colours(void) {
+    chord am = make_chord("Am9");      //show      (chords by name)
+    chord up = am + 2;                 //show      (chord + int transposes)
+    chord led = chord_lead(am, make_chord("Fmaj7"));   //show   (voiced closest to am)
+    chord dark = mirror(make_chord("C"), C4, G4);      //show   (negative harmony: C -> Cm)
+    int moves = distance(am, led);     //show      (voice-leading steps)
+    return led;
+}
+
+/* the same chord in 31 equal steps per octave: real 7th, real major third */
+chord thirty_one(void) {
+    chord c = chord_to_edo(make_chord("C7"), 31);   //show
+    return c;
+}
+
+/* ---- 3. parts: notes over time ---------------------------------------- */
+
+/* i - VI - III - VII, one bar each, as voice-led seventh chords */
+part progression(void) {
+    int degrees[] = { 0, 5, 2, 6 };
+    part p = part_new(4bars);
+    chord prev = degree(0);
+    for (int i = 0; i < len(degrees); i++) {
+        chord c = chord_lead(prev, degree(degrees[i]));
+        part_chord(&p, i * 1bar, 1bar, &c, 80);
+        prev = c;
+    }
+    return p; //show
+} //midi
+
+/* a melody from scale degrees, with a rest (-1) and an accent pattern */
+part melody(void) {
+    int line[16] = { 4, 3, 2, 4, 7, -1, 6, 4,  5, 4, 2, 0, 1, -1, 2, 4 };
+    part p = part_new(4bars);
+    for (int i = 0; i < 16; i++) {
+        if (line[i] < 0) continue;
+        int vel = i % 4 == 0 ? 112 : 84;
+        part_note(&p, i * 1b, 0.9b, scale_degree(&key, line[i] + 7), vel);
+    }
+    return p;
+} //midi
+
+/* ---- 4. your own synth: a voice --------------------------------------- */
+
+/* A soft lead: two detuned saws through a ladder filter, vibrato that
+ * fades in, and a 'keep' variable that lasts the whole note. */
+float lead(voice v) {
+    keep float wobble = 0;
+    wobble = wobble + 1.0 / v->rate;                 /* seconds into the note */
+    float vib = lfo(5.5) * 8 * (wobble > 0.3 ? 1.0 : wobble / 0.3);
+    float hz = v->hz * exp2(vib / 1200);
+    float s = saw(hz) + saw(hz * 1.004);
+    s = ladder(s, 600 + 3000 * adsr(5ms, 300ms, 0.3, 200ms) * v->vel, 0.35);
+    return s * adsr(10ms, 100ms, 0.8, 250ms) * 0.18;
+}
+
+/* A stock patch with its settings changed: a slower, darker pad whose
+ * filter breathes (its own LFO), and no attack click. */
+synth_patch breathing_pad(void) {
+    synth_patch p = patch(PATCH_WARM_PAD);
+    p.cutoff = 520;
+    p.lfo_rate = 0.25;                 /* a breath every 4 seconds */
+    p.lfo_filter = 0.7;                /* octaves the filter moves */
+    p.amp_env.attack = 0.6;
+    p.gain = -15;
+    return p; //show
+}
+
+/* ---- 5. structs, pointers, your own operators ------------------------- */
+
+/* a drum lane: which drum, where it hits, how hard */
+struct lane { note drum; string steps; int vel; };
+
+/* adding two lanes' patterns into one part: an operator of your own */
+part operator+(part p, lane l) {
+    part_pattern(&p, l.steps, l.drum, 0.25b, l.vel);
+    return p;
+}
+
+/* fill a part through a pointer: changes the caller's part */
+void add_fill(part *p, int bar) {
+    for (int i = 0; i < 4; i++)
+        part_note(p, bar * 1bar + 3b + i * 0.25b, 0.25b, TOM_HIGH - i * 2, 80 + i * 10);
+}
+
+sound groove(int bars) {
+    lane kit[] = {
+        { KICK,  "x..x..x...x..x..", 120 },
+        { CLAP,  "....x.......x...", 110 },
+        { HAT,   "x.x.x.x.x.x.x.xX", 70 },
+    };
+    part p = part_new(1bar);
+    for (int i = 0; i < len(kit); i++) p = p + kit[i];
+    part all = part_repeat(p, bars);
+    add_fill(&all, bars - 1);           /* &: the function changes `all` */
+    return drum_machine(KIT_PUNCHY, all);
+}
+
+sound drums(void) { return groove(4); } //viz
+
+/* ---- 6. sections: synths, effects, mixing ----------------------------- */
+
+sound pads(void) {
+    return fx_reverb(synth(breathing_pad(), progression()), 0.7, 3.0, 0.5, 0.3);
+} //viz
+
+sound bass(void) {
+    synth_patch acid = patch(PATCH_ACID_BASS);
+    acid.resonance = 0.75;
+    acid.cutoff = 240;
+    part p = part_new(4bars);
+    int riff[8] = { 0, 0, 12, 0, 7, 0, 10, 12 };
+    int roots[4] = { 0, 8, 3, 10 };                  /* A F C G, as steps from A */
+    for (int bar = 0; bar < 4; bar++)
+        for (int i = 0; i < 8; i++)
+            part_note(&p, bar * 1bar + i * 0.5b, 0.4b, root + roots[bar] + riff[i], i % 2 ? 90 : 120);
+    return fx_delay(synth(acid, p), 0.75b, 0.25, 0.4, 0.15, true);
+} //viz //midi
+
+sound lead_line(void) {
+    instrument ins = instrument_of(lead);
+    return fx_reverb(synth(ins, melody()), 0.5, 2.0, 0.6, 0.25);
+} //viz
+
+/* the whole band for four bars, mixed with sound arithmetic */
+sound band(void) {
+    sound rhythm = mix(sound_gain(groove(4), -8), sound_gain(bass(), 2));
+    sound harmony = mix(sound_gain(pads(), -1), sound_gain(lead_line(), 3));
+    return mix(rhythm, harmony);
+} //viz
+
+/* ---- 7. the song: main() once, then loop() again and again ------------
+ * Compiled to a file, loop() plays loop_count() times; live, forever. */
+
+void main() {
+    tempo(110bpm);
+    loop_count(2);
+    printf("Cm7 showcase in %v, %d bpm\n", key, 110);
+    play(sound_gain(pads(), -2));      /* intro: just the pads */
+}
+
+void loop(int pass) {
+    printf("pass %d\n", pass);
+    switch (pass % 2) {
+    case 0:  play(band()); break;
+    default: play(mix(band(), sound_gain(groove(4), -14))); break;   /* busier second time */
+    }
+}

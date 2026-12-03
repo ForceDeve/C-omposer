@@ -12,3 +12,6 @@ build/
 *.wav
 *.flac
 *.ogg
+
+# Local session handoff notes
+handoff.md

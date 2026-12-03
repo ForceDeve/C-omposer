@@ -17,9 +17,12 @@
 #include "settings.h"
 
 #include "runner.h"
+#include "runinfo.h"
 #include "sidebar.h"
 #include "prefs.h"
 #include "audio.h"
+
+#define COMPOSER_APP_ID "dev.composer.CComposer"   /* also the icon and .desktop name */
 
 typedef enum { MODE_INTERPRETER, MODE_COMPILER } RunMode;
 
@@ -51,7 +54,7 @@ struct Window {
     gboolean        destroying;      /* tearing down: ignore tab switches */
 
     RunMode         mode;
-    GtkWidget      *play_button;     /* ▶ run in the interpreter               */
+    GtkWidget      *play_button;     /* ▶ play live                             */
     GtkWidget      *build_button;    /* 🔨 compile to an audio file and play it */
     GMenu          *template_menu;   /* rebuilt when templates change          */
     GtkTextBuffer  *output;
@@ -66,10 +69,14 @@ static GList *all_windows;          /* Window*: settings apply to every window *
 /* Templates, generated at build time from the .cm7 files in editor/templates. */
 extern const char TEMPLATE_basic[];
 extern const char TEMPLATE_test_functions[];
+extern const char TEMPLATE_synths[];
+extern const char TEMPLATE_showcase[];
 
 static const struct { const char *id, *label; const char *text; } templates[] = {
     { "basic",          "Basic C program", TEMPLATE_basic },
     { "test-functions", "Test functions",  TEMPLATE_test_functions },
+    { "synths",         "Make a synth",    TEMPLATE_synths },
+    { "showcase",       "Cm7 showcase",    TEMPLATE_showcase },
 };
 
 static Window *window_new(GtkApplication *app);
@@ -841,6 +848,26 @@ static double show_render(Doc *d, const char *function, const char *path, gboole
     return seconds;
 }
 
+/* What a render reported besides audio: its notes (//midi) and //show values.
+ * Read even when the render failed or was silent: //show still has values. */
+static void load_info(Doc *d, const char *function, const char *path, gboolean replace)
+{
+    char *prefix = runner_info_prefix(d->runner, path);
+    EditorNote *notes;
+    int n;
+    double seconds;
+    if (runinfo_notes(prefix, &notes, &n, &seconds)) {
+        composer_editor_set_midi(d->editor, function, notes, n, seconds);
+        g_free(notes);
+    }
+    EditorShow *shows;
+    if (runinfo_shows(prefix, &shows, &n)) {
+        composer_editor_add_shows(d->editor, function, shows, n, replace);
+        g_free(shows);
+    }
+    g_free(prefix);
+}
+
 /* Stop whatever any tab of this window is playing. */
 static void stop_all(Window *w)
 {
@@ -878,6 +905,7 @@ static void play_rendered(gboolean ok, const char *out, const char *path, gpoint
     Doc *d = j->d;
     output_append(d->w, out);
     composer_editor_set_busy(d->editor, NULL);
+    load_info(d, j->function, path, TRUE);
     if (ok) {
         show_render(d, j->function, path, TRUE);
         char *err = NULL;
@@ -899,6 +927,54 @@ static void play_rendered(gboolean ok, const char *out, const char *path, gpoint
     job_free(j);
 }
 
+/* Live play: what the runner says while the song plays. */
+static void live_event(RunnerLiveEvent ev, const char *text, const float *l, const float *r, guint frames, gpointer data)
+{
+    Job *j = data;
+    Doc *d = j->d;
+    Visuals *vis = composer_editor_visuals(d->editor);
+    switch (ev) {
+    case RUNNER_LIVE_OUTPUT:
+        output_append(d->w, text);
+        break;
+    case RUNNER_LIVE_STARTED: {
+        composer_editor_set_busy(d->editor, NULL);
+        load_info(d, j->function, j->path, TRUE);
+        composer_editor_set_playing(d->editor, j->function);
+        visuals_stream_start(vis, audio.rate);
+        char *msg = g_strdup_printf("Playing %s() live", j->function);
+        set_status(d->w, msg);
+        g_free(msg);
+        break;
+    }
+    case RUNNER_LIVE_AUDIO:
+        visuals_stream_push(vis, l, r, frames);
+        break;
+    case RUNNER_LIVE_POSITION:                  /* where the sound really is: playheads follow it */
+        composer_editor_sync_playhead(d->editor, frames / (double)audio.rate);
+        visuals_stream_sync(vis, frames / (double)audio.rate);
+        break;
+    case RUNNER_LIVE_INFO:                      /* a loop() pass went in: its notes and //show values */
+        load_info(d, j->function, j->path, FALSE);
+        composer_editor_playing_grew(d->editor);
+        break;
+    case RUNNER_LIVE_FAILED:
+        composer_editor_set_busy(d->editor, NULL);
+        set_status(d->w, "Run failed — see Output");
+        break;
+    case RUNNER_LIVE_ENDED: {
+        composer_editor_set_busy(d->editor, NULL);
+        const char *playing = composer_editor_playing(d->editor);
+        if (playing && !strcmp(playing, j->function)) {
+            composer_editor_set_playing(d->editor, NULL);
+            set_status(d->w, NULL);
+        }
+        visuals_play_stopped(vis);
+        break;
+    }
+    }
+}
+
 static void play_built(gboolean ok, const char *log, gpointer data)
 {
     Job *j = data;
@@ -906,23 +982,32 @@ static void play_built(gboolean ok, const char *log, gpointer data)
     output_append(d->w, log);
     if (!ok) {
         composer_editor_set_busy(d->editor, NULL);
-        set_status(d->w, "Build failed — see Output");
+        set_status(d->w, "The song has errors — see Output");
         job_free(j);
         return;
     }
     char *file = g_strdup_printf("play_%s.wav", j->function);
     char *path = g_build_filename(runner_dir(d->runner), file, NULL);
+    g_free(file);
+    /* live: it renders while it plays, so it starts at once */
+    stop_all(d->w);
+    composer_editor_set_busy(d->editor, j->function);
+    g_free(j->path);
+    j->path = path;
+    char *err = NULL;
+    if (runner_live(d->runner, j->function, path, live_event, j, job_free, &err)) return;
+    output_append(d->w, err);                   /* no live audio here: render, then play the file */
+    g_free(err);
     runner_render(d->runner, j->function, path, play_rendered, j, job_free);
-    g_free(file); g_free(path);
 }
 
-/* ▶ next to a function (or Run in interpreter mode: main). */
+/* ▶ next to a function (or ▶ Run: main), played live. */
 static void play_function(Doc *d, const char *name)
 {
     stop_all(d->w);
     composer_editor_set_busy(d->editor, name);
     output_heading(d->w, "Running %s()", name);
-    set_status(d->w, "Building…");
+    set_status(d->w, "Starting…");
     char *text = composer_editor_get_text(d->editor);
     char *label = doc_name(d);
     runner_build(d->runner, text, label, play_built, job_new(d, name, NULL), job_free);
@@ -959,6 +1044,7 @@ static void export_rendered(gboolean ok, const char *out, const char *path, gpoi
     Job *j = data;
     Doc *d = j->d;
     output_append(d->w, out);
+    load_info(d, "main", path, TRUE);
     if (ok) {
         char *label = doc_name(d);
         char *msg = g_strdup_printf("Wrote %s\n(from a terminal: cm7 %s -o %s)", path, label, path);
@@ -1067,7 +1153,7 @@ static void show_export_dialog(Doc *d)
 
 static void set_mode(Window *w, RunMode mode);
 
-/* ▶ : interpreter mode, run main() */
+/* ▶ : live mode, play main() */
 static void act_run(GSimpleAction *a, GVariant *p, gpointer data)
 {
     (void)a; (void)p;
@@ -1105,7 +1191,7 @@ static void act_export_as(GSimpleAction *a, GVariant *p, gpointer data)
     if (d) show_export_dialog(d);
 }
 
-/* ---- interpreter mode: keep //viz panels live ----------------------- */
+/* ---- live mode: keep //viz panels live ----------------------------- */
 
 typedef struct { Doc *d; guint gen; char *function; } VizJob;
 
@@ -1118,8 +1204,12 @@ static void viz_rendered(gboolean ok, const char *out, const char *path, gpointe
     VizJob *j = data;
     Doc *d = j->d;
     if (j->gen == d->live_gen) {
+        load_info(d, j->function, path, FALSE);
+        const src_function *f = find_function(d, j->function);
         if (ok) {
-            show_render(d, j->function, path, FALSE);
+            if (f && f->viz) show_render(d, j->function, path, FALSE);
+        } else if (f && !f->viz && !f->midi) {
+            /* rendered only for its //show lines: a silent function is fine */
         } else {
             char *first = g_strdup(out && *out ? out : "render failed");
             char *nl = strchr(first, '\n');
@@ -1136,7 +1226,11 @@ static void viz_rendered(gboolean ok, const char *out, const char *path, gpointe
 
 static void render_next_viz(Doc *d, guint gen)
 {
-    if (gen != d->live_gen || !d->viz_queue->len) return;
+    if (gen != d->live_gen) return;
+    if (!d->viz_queue->len) {                  /* all rendered: drop //show values nobody reported */
+        composer_editor_shows_end(d->editor);
+        return;
+    }
     char *name = g_ptr_array_steal_index(d->viz_queue, 0);
     composer_editor_set_viz_state(d->editor, name, "rendering…");
     char *file = g_strdup_printf("viz_%s.wav", name);
@@ -1155,11 +1249,11 @@ static void live_built(gboolean ok, const char *log, gpointer data)
         if (ok) {
             render_next_viz(d, j->gen);
         } else {
-            output_heading(d->w, "Build failed (%s)", "live");
+            output_heading(d->w, "Errors (%s)", "live");
             output_append(d->w, log);
             for (guint i = 0; i < d->viz_queue->len; i++)
                 composer_editor_set_viz_state(d->editor, g_ptr_array_index(d->viz_queue, i),
-                                              "build failed — see Output");
+                                              "errors — see Output");
             g_ptr_array_set_size(d->viz_queue, 0);
         }
     }
@@ -1175,16 +1269,26 @@ static gboolean live_update(gpointer data)
     g_ptr_array_set_size(d->viz_queue, 0);
     const src_function *fn;
     int n = composer_editor_functions(d->editor, &fn);
+    gboolean need_main = FALSE;
     for (int i = 0; i < n; i++) {
-        if (!fn[i].viz) continue;
+        gboolean panel = fn[i].viz || fn[i].midi;
+        if (!panel && !fn[i].has_show) continue;
         if (!fn[i].playable) {
-            composer_editor_set_viz_state(d->editor, fn[i].name, "can't play: takes arguments other than a note/chord");
+            if (panel) composer_editor_set_viz_state(d->editor, fn[i].name, "can't play: takes arguments other than a note/chord");
+            if (fn[i].has_show) need_main = TRUE;   /* its //show lines are reached through main() */
             continue;
         }
         g_ptr_array_add(d->viz_queue, g_strdup(fn[i].name));
-        composer_editor_set_viz_state(d->editor, fn[i].name, "building…");
+        if (panel) composer_editor_set_viz_state(d->editor, fn[i].name, "starting…");
+    }
+    if (need_main) {
+        const src_function *m = find_function(d, "main");
+        gboolean queued = FALSE;
+        for (guint i = 0; i < d->viz_queue->len; i++) queued |= !strcmp(g_ptr_array_index(d->viz_queue, i), "main");
+        if (m && m->playable && !queued) g_ptr_array_add(d->viz_queue, g_strdup("main"));
     }
     if (!d->viz_queue->len) return G_SOURCE_REMOVE;
+    composer_editor_shows_begin(d->editor);
     char *text = composer_editor_get_text(d->editor);
     char *label = doc_name(d);
     VizJob *j = g_new0(VizJob, 1);
@@ -1207,7 +1311,7 @@ static void on_text_changed(GtkTextBuffer *b, gpointer data)
     schedule_live_update(data, 900);
 }
 
-/* Visuals animate only on the visible tab, and only in interpreter mode. */
+/* Visuals animate only on the visible tab, and only in live mode. */
 static void update_doc_activity(Window *w)
 {
     Doc *cur = current_doc(w);
@@ -1593,12 +1697,12 @@ static Window *window_new(GtkApplication *app)
     gtk_widget_set_tooltip_text(newtab, "New tab (Ctrl+N)");
     gtk_header_bar_pack_start(GTK_HEADER_BAR(header), newtab);
 
-    /* ▶ run (interpreter) · 🔨 compile & run · ■ stop */
+    /* ▶ play live · 🔨 compile & run · ■ stop */
     GtkWidget *runbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_add_css_class(runbox, "linked");
     w->play_button = gtk_button_new_from_icon_name("media-playback-start-symbolic");
     gtk_actionable_set_action_name(GTK_ACTIONABLE(w->play_button), "win.run");
-    gtk_widget_set_tooltip_text(w->play_button, "Run main() live in the interpreter (F5)\n//viz panels and ▶ buttons stay live as you type");
+    gtk_widget_set_tooltip_text(w->play_button, "Play main() live (F5): it starts at once and sounds exactly like the compiled file\n//viz panels and ▶ buttons stay live as you type");
     w->build_button = gtk_button_new_from_icon_name("composer-hammer-symbolic");
     gtk_actionable_set_action_name(GTK_ACTIONABLE(w->build_button), "win.build");
     gtk_widget_set_tooltip_text(w->build_button, "Compile the song to an audio file and play it (Ctrl+B)\nAsks where the first time; ☰ → Export as… to change");
@@ -1726,7 +1830,8 @@ static void on_startup(GApplication *app, gpointer data)
 {
     (void)data;
     gtk_icon_theme_add_search_path(gtk_icon_theme_get_for_display(gdk_display_get_default()),
-                                   COMPOSER_ICON_DIR);        /* the hammer */
+                                   COMPOSER_ICON_DIR);        /* the hammer, the app icon */
+    gtk_window_set_default_icon_name(COMPOSER_APP_ID);  /* icons/hicolor/scalable/apps/<id>.svg */
     if (!theme_apply(settings_get()->theme))       /* CSS, colours, light/dark */
         theme_apply("c-omposer-dark");
 
@@ -1775,7 +1880,7 @@ static void on_open(GApplication *app, GFile **files, int n, const char *hint, g
 
 int main(int argc, char **argv)
 {
-    GtkApplication *app = gtk_application_new("dev.composer.CComposer",
+    GtkApplication *app = gtk_application_new(COMPOSER_APP_ID,
                                               G_APPLICATION_HANDLES_OPEN | G_APPLICATION_NON_UNIQUE);
     g_signal_connect(app, "startup", G_CALLBACK(on_startup), NULL);
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), NULL);

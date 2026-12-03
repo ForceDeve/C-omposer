@@ -28,6 +28,13 @@
  * after another uses `length`, so tails ring over the next section.
  *
  * Rendering is deterministic: the same code gives the same audio file.
+ *
+ * Lazy sounds (see stream.h): with audio_lazy(true) on a thread, the
+ * functions here build a recipe (`node`) instead of rendering, and the
+ * renderer plays it later, block by block. Such a sound has node != NULL,
+ * no samples (l, r NULL, frames 0) and its `length`. Anything that needs
+ * samples renders it first: sound_materialize(). The default is eager, as
+ * before: every function returns rendered audio.
  */
 #pragma once
 
@@ -59,14 +66,81 @@ double   ticks_to_seconds(uint32_t ticks);
 /*  sound                                                              */
 /* ------------------------------------------------------------------ */
 
+/* What a sound is made of, for the editor's //midi view: every note that
+ * was played into it, the drum hits and the samples, in frames. It rides
+ * along through mix/then/repeat/trim/play/...; songs never touch it. */
+typedef enum { MARK_NOTE, MARK_DRUM, MARK_SAMPLE_NOTE, MARK_SAMPLE } mark_kind;
+
+typedef struct {
+    uint32_t start, length;   /* frames                         */
+    note     pitch;           /* MARK_SAMPLE: unused            */
+    uint8_t  velocity;
+    uint8_t  edo;             /* tuning of pitch, 0 = 12        */
+    uint8_t  kind;            /* mark_kind                      */
+    char     label[20];       /* MARK_SAMPLE: the file's name   */
+} sound_mark;
+
+typedef struct sound_marks { sound_mark *v; uint32_t count, cap; } sound_marks;
+
+struct snode;
+
 typedef struct {
     float   *l, *r;
     uint32_t frames;   /* allocated audio, including tails */
     uint32_t length;   /* musical length in frames         */
+    sound_marks *marks;  /* what's in it (NULL = nothing known) */
+    struct snode *node;  /* lazy: the recipe (no samples until materialized) */
 } sound;
+
+/* Lazy sounds on this thread: functions build recipes instead of audio. */
+void  audio_lazy(bool on);
+/* Render a lazy sound into samples (no-op for rendered ones). False if it
+ * failed (out of memory, a voice failed). */
+bool  sound_materialize(sound *s);
+bool  sound_is_lazy(const sound *s);
+/* All of a sound's frames, tails included (renders a recipe to find out). */
+uint32_t sound_frames(const sound *s);
+/* The tempo in effect: inside a voice, the song's tempo when its synth()
+ * was made; elsewhere audio.bpm. */
+double audio_bpm_now(void);
+/* Why the last render on this thread failed (a voice's error, ...). */
+const char *audio_render_error(void);
+/* Let this (rendering) thread yield to the rest of the program. */
+void audio_render_thread_priority(void);
+
+/* ---- streams: play a timeline while it renders ---------------------- *
+ * Sounds are added at frame positions and the mix is read from the start,
+ * in order; rendering runs ahead on every core. The samples are the same
+ * however much is read at a time, and the same as rendering it whole.
+ * master: through the -1 dBTP limiter, as songs are written to files. */
+typedef struct audio_stream audio_stream;
+audio_stream *audio_stream_new(bool master);
+/* Place s (consumed) at frame `at`. False if `at` is before the committed
+ * horizon (that part is final) or the stream is closed. */
+bool     audio_stream_add(audio_stream *st, sound s, int64_t at);
+/* Nothing more will be added before frame `upto`: it can render that far. */
+void     audio_stream_commit(audio_stream *st, int64_t upto);
+/* Nothing more will be added: it ends when everything has rung out. */
+void     audio_stream_close(audio_stream *st);
+/* Keep each part's audio whole, so a part added again (the next pass of
+ * a loop) plays back instead of rendering again. */
+void     audio_stream_cache(audio_stream *st, bool keep_parts);
+/* The next frames into l, r; waits until they are rendered (and, before
+ * the horizon, until it moves). Returns how many: fewer than asked only at
+ * the end, 0 when it has ended or failed. */
+uint32_t audio_stream_read(audio_stream *st, float *l, float *r, uint32_t frames);
+int64_t  audio_stream_position(const audio_stream *st);     /* frames read so far */
+int64_t  audio_stream_end(audio_stream *st);                /* total frames once known, else -1 */
+const char *audio_stream_error(const audio_stream *st);     /* NULL: fine */
+void     audio_stream_free(audio_stream *st);
+
+void sound_mark_add(sound *s, sound_mark m);
+/* Move src's marks into dst, `offset` frames later. */
+void sound_marks_take(sound *dst, sound *src, int64_t offset);
 
 sound sound_new(uint32_t frames);              /* silent, length = frames */
 sound sound_silence(uint32_t ticks);
+sound sound_copy(const sound *s);             /* a new sound with the same audio */
 void  sound_free(sound *s);
 bool  sound_resize(sound *s, uint32_t frames); /* grows with silence      */
 float sound_peak(const sound *s);              /* linear, max of |l|,|r|  */
@@ -264,6 +338,9 @@ sound fx_compress(sound s, float threshold_db, float ratio, float attack_ms,
                   float release_ms, float makeup_db);
 sound fx_pump(sound s, uint32_t every_ticks, float depth, float release);  /* sidechain feel */
 sound fx_limit(sound s, float ceiling_db);                                 /* true-peak, 5 ms look-ahead */
+/* A reverb whose tail climbs in octaves (each trip round adds the octave
+ * above): shimmer 0..0.85 is how much climbs back in. */
+sound fx_shimmer(sound s, float size, float decay_seconds, float shimmer, float mix);
 
 /* ------------------------------------------------------------------ */
 /*  Song: the timeline main() plays onto                               */
@@ -272,6 +349,7 @@ sound fx_limit(sound s, float ceiling_db);                                 /* tr
 typedef struct {
     sound    mix;
     uint32_t cursor;   /* frames */
+    struct song_parts *parts;   /* lazy sections (recipes), placed at their cursors */
 } song;
 
 song song_new(void);
@@ -281,3 +359,5 @@ void song_rest(song *s, uint32_t ticks);
 /* Masters (DC filter + true-peak limiter at -1 dBTP) and saves. 0 on success. */
 int  song_export(song *s, const char *path);
 void song_free(song *s);
+/* The song so far as one sound (a trailing rest counts), and a fresh song. */
+sound song_take(song *s);

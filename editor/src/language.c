@@ -13,9 +13,10 @@
  * Want `fn` instead of `void`, `#` comments, or `loop` instead of `repeat`?
  * Change the tables below and rebuild; nothing else needs to change.
  *
- * NOTE: note/scale/chord and their fields mirror lang/include/music.h.
- * The other music types and most built-ins are placeholders until the
- * interpreter exists.
+ * NOTE: note/scale/chord and their fields mirror lang/include/music.h;
+ * voice/instrument/stereo mirror lang/include/voice.h.
+ * Built-ins here are what the editor knows about (completion, hover docs);
+ * the language itself takes them from lang/lib/prelude.cm7.
  */
 #include "language.h"
 
@@ -37,11 +38,61 @@ static const LangMember scale_members[] = {
 };
 
 static const LangMember chord_members[] = {
-    { "notes", "note",    "Notes of the chord (up to 8), lowest first" },
-    { "count", "uint8_t", "Number of notes in the chord" },
-    { "edo",   "uint8_t", "Tuning of the notes (0 = 12)" },
-    { "root",  "uint8_t", "Root pitch class, computed from the notes (read-only)" },
-    { "name",  "char*",   "Chord symbol, computed from the notes: \"Am7\", \"G7(b9)\" (read-only)" },
+    { "notes", "note[8]", "The notes, lowest first: c.notes[0] is the bass, c.notes[1] the next one up. "
+                          "c.notes[1]++ raises that note a step (Cmaj -> Caug when it's the fifth... try it), "
+                          "c.notes[2] = G4 replaces it. Only the first c.count are used." },
+    { "count", "uint8_t", "How many notes are used (up to 8). chord_add(&c, n) adds one." },
+    { "edo",   "uint8_t", "Tuning of the notes (0 = 12). chord_to_edo(c, 31) converts." },
+    { NULL }
+};
+
+static const LangMember note_event_members[] = {
+    { "pitch",    "note",     "The note (in the tuning given by edo)" },
+    { "velocity", "uint8_t",  "How hard it's played, 1..127: its loudness" },
+    { "start",    "uint32_t", "When it starts, in ticks from the part's start (960 per beat: BEATS(2))" },
+    { "length",   "uint32_t", "How long it's held, in ticks (BEATS(0.5) = an eighth)" },
+    { "edo",      "uint8_t",  "Tuning of pitch (0 = 12)" },
+    { NULL }
+};
+
+static const LangMember osc_members[] = {
+    { "wave",          "uint8_t", "WAVE_SAW, WAVE_SQUARE, WAVE_TRIANGLE, WAVE_SINE, WAVE_NOISE" },
+    { "level",         "float",   "0..1" },
+    { "semitones",     "float",   "Transpose" },
+    { "cents",         "float",   "Fine tune" },
+    { "pulse_width",   "float",   "Square only, 0.05..0.95" },
+    { "unison",        "uint8_t", "Voices, 1..7" },
+    { "unison_detune", "float",   "Cents between the outermost voices" },
+    { "unison_width",  "float",   "Stereo spread 0..1" },
+    { NULL }
+};
+
+static const LangMember drum_kit_members[] = {
+    { "kick_tune",   "float", "Hz of the kick's body, ~40-70" },
+    { "kick_punch",  "float", "Pitch sweep amount, 0..1" },
+    { "kick_decay",  "float", "Seconds" },
+    { "kick_drive",  "float", "0..1" },
+    { "snare_tune",  "float", "Hz of the snare's body, ~150-250" },
+    { "snare_snap",  "float", "Noise amount, 0..1" },
+    { "snare_decay", "float", "Seconds" },
+    { "hat_decay",   "float", "Closed hat, seconds" },
+    { "tone",        "float", "Overall brightness 0..1" },
+    { "gain",        "float", "dB" },
+    { NULL }
+};
+
+static const LangMember sampler_members[] = {
+    { "root",       "note",     "The pitch the sample was recorded at" },
+    { "root_edo",   "uint8_t",  "Tuning of root (0 = 12)" },
+    { "env",        "envelope", "Attack, decay, sustain, release" },
+    { "gain",       "float",    "dB" },
+    { "pan",        "float",    "-1 left .. 1 right" },
+    { "loop",       "bool",     "Loop while a note is held" },
+    { "loop_start", "uint32_t", "Frames" },
+    { "loop_end",   "uint32_t", "Frames; 0 = the end of the sample" },
+    { "pitched",    "bool",     "false: every note plays at the original speed" },
+    { "n_slices",   "int",      "Slice mode: how many slices" },
+    { "slice_base", "note",     "Slice mode: the note that plays slice 0" },
     { NULL }
 };
 
@@ -61,9 +112,34 @@ static const LangMember time_sig_members[] = {
     { NULL }
 };
 
+/* Your own synths (lang/include/voice.h). */
 static const LangMember instrument_members[] = {
-    { "program", "char", "General MIDI program number (0-127)" },
-    { "channel", "char", "MIDI channel (0-15)" },
+    { "voice",        "voice_fn",  "The voice function: float organ(voice v)" },
+    { "voice_stereo", "voice_fn_stereo", "Or a stereo one: stereo wide(voice v)" },
+    { "knob",         "float[8]",  "Handed to every note as v->knob[0..7]: one voice, many sounds" },
+    { "gain",         "float",     "dB" },
+    { "tail",         "float",     "Longest a note may ring after its key is let go, seconds (0 = 10)" },
+    { NULL }
+};
+
+static const LangMember voice_members[] = {
+    { "hz",      "float",    "The note's pitch in Hz (any tuning)" },
+    { "vel",     "float",    "Velocity 0..1" },
+    { "pitch",   "note",     "The note itself" },
+    { "edo",     "uint8_t",  "Its tuning (0 = 12)" },
+    { "gate",    "bool",     "true while the key is held" },
+    { "t",       "double",   "Seconds since the note started" },
+    { "held",    "float",    "Seconds the key is held for" },
+    { "from_hz", "float",    "The previous note's pitch (0 for the first): for glide" },
+    { "index",   "uint32_t", "Which note of the part: 0, 1, 2, ..." },
+    { "rate",    "float",    "Samples per second the voice runs at (2x the song's)" },
+    { "knob",    "float[8]", "The instrument's knobs: v->knob[0]" },
+    { "done",    "bool",     "Set it to end the note now" },
+    { NULL }
+};
+
+static const LangMember stereo_members[] = {
+    { "l", "float", "Left" }, { "r", "float", "Right" },
     { NULL }
 };
 
@@ -87,12 +163,15 @@ static const LangMember sound_members[] = {
 };
 
 static const LangMember part_members[] = {
+    { "events", "note_event[]", "The notes, in the order they were added: p.events[0].pitch, "
+                                "p.events[2].velocity = 127. Only the first p.count are used." },
     { "count",  "uint32_t", "Number of notes" },
     { "length", "uint32_t", "Length in ticks (960 per beat)" },
     { NULL }
 };
 
 static const LangMember synth_members[] = {
+    { "osc",               "osc_params[2]", "The two oscillators: s.osc[0].wave, s.osc[1].semitones ..." },
     { "cutoff",            "float",    "Filter cutoff in Hz" },
     { "resonance",         "float",    "0..1 (1 = self-oscillation)" },
     { "drive",             "float",    "Saturation into the filter, 0..1" },
@@ -108,6 +187,13 @@ static const LangMember synth_members[] = {
     { "sub",               "float",    "Sine one octave down" },
     { "noise",             "float",    "White noise level" },
     { "lfo_rate",          "float",    "LFO speed in Hz" },
+    { "lfo_pitch",         "float",    "Vibrato depth in cents" },
+    { "lfo_filter",        "float",    "LFO to cutoff, in octaves" },
+    { "lfo_pulse_width",   "float",    "LFO to square pulse width" },
+    { "fm_env",            "float",    "0..1: how much FM follows the filter envelope" },
+    { "key_track",         "float",    "0..1: cutoff follows pitch" },
+    { "velocity_to_filter","float",    "Octaves of cutoff at full velocity" },
+    { "velocity_to_amp",   "float",    "0..1: how much velocity changes loudness" },
     { NULL }
 };
 
@@ -148,28 +234,37 @@ static const LangWord words[] = {
     /* --- music keywords (semantics are up to the future runtime) ------ */
     { "repeat",   TOK_MUSIC_KEYWORD, "repeat (n) { }",
       "Run the block n times.", "repeat ($0) {\n\t\n}", NULL, NULL },
-    { "parallel", TOK_MUSIC_KEYWORD, "parallel { }",
-      "Statements in the block start at the same time (voices/tracks).",
-      "parallel {\n\t$0\n}", NULL, NULL },
-    { "section",  TOK_MUSIC_KEYWORD, "section name { }",
-      "A named, reusable part of the piece (verse, chorus, ...).",
-      "section $0 {\n\t\n}", NULL, NULL },
 
     /* --- music types -------------------------------------------------- */
     { "note",       TOK_MUSIC_TYPE, "music type", "A pitch in one byte (MIDI number, C4 = 60). n++ is a semitone up.",
       NULL, NULL, NULL },
+    { "wheel",      TOK_MUSIC_TYPE, "music type", "WHEEL_CHROMATIC or WHEEL_FIFTHS: which clock face distance(), turn() ... count on.",
+      NULL, NULL, NULL },
     { "scale",      TOK_MUSIC_TYPE, "music type", "Root + mode + kind (3 bytes); its notes are computed.",
       NULL, NULL, scale_members },
-    { "chord",      TOK_MUSIC_TYPE, "music type", "Up to 8 notes; root and name are computed from them.",
+    { "chord",      TOK_MUSIC_TYPE, "music type", "Up to 8 notes: c.notes[0] .. c.notes[c.count - 1]. "
+      "Its name and root are computed: chord_name(&c, buf, sizeof buf), chord_root(&c).",
       NULL, NULL, chord_members },
+    { "note_event", TOK_MUSIC_TYPE, "music type", "One note of a part: pitch, velocity, start, length.",
+      NULL, NULL, note_event_members },
+    { "osc_params", TOK_MUSIC_TYPE, "music type", "One oscillator of a synth_patch.",
+      NULL, NULL, osc_members },
     { "duration",   TOK_MUSIC_TYPE, "music type", "A length of time measured in beats.",
       NULL, NULL, duration_members },
     { "tempo",      TOK_MUSIC_TYPE, "music type", "Speed of the music in BPM.",
       NULL, NULL, tempo_members },
     { "time_sig",   TOK_MUSIC_TYPE, "music type", "Time signature, e.g. 4/4 or 6/8.",
       NULL, NULL, time_sig_members },
-    { "instrument", TOK_MUSIC_TYPE, "music type", "A MIDI instrument on a channel.",
+    { "instrument", TOK_MUSIC_TYPE, "music type", "A synth you wrote: a voice function plus knobs, gain and tail. "
+      "instrument_of(organ) makes one; synth(ins, notes) plays it.",
       NULL, NULL, instrument_members },
+    { "voice",      TOK_MUSIC_TYPE, "music type", "The note a voice function is playing: v->hz, v->vel, v->gate, v->t, v->knob[0]. "
+      "float organ(voice v) { return saw(v->hz) * adsr(0.01, 0.2, 0.7, 0.3) * 0.3; }",
+      NULL, NULL, voice_members },
+    { "delay_line", TOK_MUSIC_TYPE, "music type", "A note's delay line, from line(): tap() reads it, feed() writes it.",
+      NULL, NULL, NULL },
+    { "stereo",     TOK_MUSIC_TYPE, "music type", "One stereo sample: s.l, s.r. A voice may return one.",
+      NULL, NULL, stereo_members },
     { "track",      TOK_MUSIC_TYPE, "music type", "One part / voice of the piece.",
       NULL, NULL, track_members },
     { "melody",     TOK_MUSIC_TYPE, "music type", "An ordered sequence of notes.",
@@ -182,8 +277,8 @@ static const LangWord words[] = {
       NULL, NULL, synth_members },
     { "envelope",   TOK_MUSIC_TYPE, "music type", "Attack, decay, sustain, release.",
       NULL, NULL, envelope_members },
-    { "drum_kit",   TOK_MUSIC_TYPE, "music type", "Drum synth settings.", NULL, NULL, NULL },
-    { "sampler",    TOK_MUSIC_TYPE, "music type", "Plays a sample (or its slices) from notes.", NULL, NULL, NULL },
+    { "drum_kit",   TOK_MUSIC_TYPE, "music type", "Drum synth settings.", NULL, NULL, drum_kit_members },
+    { "sampler",    TOK_MUSIC_TYPE, "music type", "Plays a sample (or its slices) from notes.", NULL, NULL, sampler_members },
     { "song",       TOK_MUSIC_TYPE, "music type", "The timeline main() plays sections onto.", NULL, NULL, NULL },
 
     /* --- built-in functions ------------------------------------------- */
@@ -199,8 +294,62 @@ static const LangWord words[] = {
       "A plain C-style beep: beep(C4, 1b).", "beep($0)", "sound", NULL },
     { "beep_chord",     TOK_BUILTIN, "sound beep_chord(chord c, uint32_t length)", NULL, "beep_chord($0)", "sound", NULL },
     { "beep_part",      TOK_BUILTIN, "sound beep_part(part p)", "Play notes with a plain beep.", "beep_part($0)", "sound", NULL },
-    { "synth",          TOK_BUILTIN, "sound synth(patch_preset preset, part p)",
-      "Play notes on a preset synth: synth(PATCH_PLUCK, p).", "synth($0)", "sound", NULL },
+    { "synth",          TOK_BUILTIN, "sound synth(what, part p)",
+      "Play notes on a synth: a preset (PATCH_PLUCK), a synth_patch (patch(PATCH_PLUCK) with changes), "
+      "your own voice function (organ) or an instrument.", "synth($0)", "sound", NULL },
+    { "patch",          TOK_BUILTIN, "synth_patch patch(patch_preset preset)",
+      "A preset's settings to change: synth_patch p = patch(PATCH_ACID_BASS); p.cutoff = 500;", "patch($0)", "synth_patch", NULL },
+    { "instrument_of",  TOK_BUILTIN, "instrument instrument_of(voice function)",
+      "Wrap a voice function to give it knobs, gain and a tail: instrument i = instrument_of(organ); i.knob[0] = 300;",
+      "instrument_of($0)", "instrument", NULL },
+
+    /* --- synth blocks: only inside a voice function (lang/include/voice.h) --- */
+    { "osc",       TOK_BUILTIN, "float osc(waveform w, float hz)", "Band-limited oscillator: osc(WAVE_SAW, v->hz).", "osc($0)", "float", NULL },
+    { "saw",       TOK_BUILTIN, "float saw(float hz)", "Band-limited saw, -1..1.", "saw($0)", "float", NULL },
+    { "square",    TOK_BUILTIN, "float square(float hz)", "Band-limited square.", "square($0)", "float", NULL },
+    { "pulse",     TOK_BUILTIN, "float pulse(float hz, float width)", "Square with a pulse width 0.05..0.95.", "pulse($0)", "float", NULL },
+    { "triangle",  TOK_BUILTIN, "float triangle(float hz)", NULL, "triangle($0)", "float", NULL },
+    { "sine",      TOK_BUILTIN, "float sine(float hz)", NULL, "sine($0)", "float", NULL },
+    { "noise",     TOK_BUILTIN, "float noise(void)", "White noise, -1..1.", "noise()", "float", NULL },
+    { "lfo",       TOK_BUILTIN, "float lfo(float hz)", "Slow sine, -1..1: p.cutoff = 300 + 250 * lfo(4).", "lfo($0)", "float", NULL },
+    { "fm",        TOK_BUILTIN, "float fm(float hz, float mod)",
+      "Sine whose phase is pushed by mod (radians): fm(v->hz, 2 * sine(v->hz * 3.5)) is a bell.", "fm($0)", "float", NULL },
+    { "unison",    TOK_BUILTIN, "stereo unison(waveform w, float hz, int voices, float detune_cents, float width)",
+      "Up to 7 detuned copies spread in stereo: unison(WAVE_SAW, v->hz, 7, 40, 1) is a supersaw.", "unison($0)", "stereo", NULL },
+    { "adsr",      TOK_BUILTIN, "float adsr(float attack, float decay, float sustain, float release)",
+      "Envelope 0..1 that follows the key. Times in seconds.", "adsr($0)", "float", NULL },
+    { "glide",     TOK_BUILTIN, "float glide(float seconds)", "Pitch in Hz sliding from the previous note to this one.", "glide($0)", "float", NULL },
+    { "slew",      TOK_BUILTIN, "float slew(float x, float seconds)", "x, smoothed.", "slew($0)", "float", NULL },
+    { "lowpass",   TOK_BUILTIN, "lowpass(float or stereo x, float hz, float res)", "12 dB filter; res 0..1.", "lowpass($0)", "float", NULL },
+    { "highpass",  TOK_BUILTIN, "highpass(float or stereo x, float hz, float res)", NULL, "highpass($0)", "float", NULL },
+    { "bandpass",  TOK_BUILTIN, "bandpass(float or stereo x, float hz, float res)", NULL, "bandpass($0)", "float", NULL },
+    { "ladder",    TOK_BUILTIN, "ladder(float or stereo x, float hz, float res)",
+      "24 dB Moog-style ladder; rings on its own at res 1.", "ladder($0)", "float", NULL },
+    { "comb",      TOK_BUILTIN, "float comb(float x, float hz, float feedback, float damping)",
+      "Tuned feedback comb: a noise burst in it is a plucked string.", "comb($0)", "float", NULL },
+    { "drive",     TOK_BUILTIN, "drive(float or stereo x, float amount)", "tanh saturation, amount 0..1.", "drive($0)", "float", NULL },
+    { "fold",      TOK_BUILTIN, "fold(float or stereo x, float amount)", "Wavefolder, amount 0..1.", "fold($0)", "float", NULL },
+    { "line",      TOK_BUILTIN, "delay_line line(float max_seconds)",
+      "A delay line for this note: read it with tap(), write it once a sample with feed(). Strings, tubes, flangers.",
+      "line($0)", "delay_line", NULL },
+    { "tap",       TOK_BUILTIN, "float tap(delay_line d, float seconds)",
+      "Read a delay line, any (fractional) number of seconds back. Call before feed().", "tap($0)", "float", NULL },
+    { "feed",      TOK_BUILTIN, "void feed(delay_line d, float x)",
+      "Write this sample into a delay line (once per sample).", "feed($0)", "void", NULL },
+    { "allpass",   TOK_BUILTIN, "float allpass(float x, float a)",
+      "First-order allpass: changes timing, not level. a < 0 in a string loop = stiffness.", "allpass($0)", "float", NULL },
+    { "onepole",   TOK_BUILTIN, "float onepole(float x, float hz)", "Gentle 6 dB/oct low-pass.", "onepole($0)", "float", NULL },
+    { "memory",    TOK_BUILTIN, "float *memory(int count)",
+      "Per-note floats, zero at the note's start, kept between samples: work things out once (if (v->t == 0) m[0] = ...).",
+      "memory($0)", "float*", NULL },
+    { "pan",       TOK_BUILTIN, "stereo pan(float x, float where)", "-1 left .. +1 right, equal power.", "pan($0)", "stereo", NULL },
+    { "patch_voice", TOK_BUILTIN, "stereo patch_voice(synth_patch p)",
+      "A stock synth inside your voice. p may change while the note plays (cutoff, drive, levels...).", "patch_voice($0)", "stereo", NULL },
+    { "stereo_of", TOK_BUILTIN, "stereo stereo_of(float l, float r)", NULL, "stereo_of($0)", "stereo", NULL },
+    { "stereo_add", TOK_BUILTIN, "stereo stereo_add(stereo a, stereo b)", NULL, "stereo_add($0)", "stereo", NULL },
+    { "stereo_scale", TOK_BUILTIN, "stereo stereo_scale(stereo s, float gain)", NULL, "stereo_scale($0)", "stereo", NULL },
+    { "instrument_render", TOK_BUILTIN, "sound instrument_render(instrument *ins, part *notes)",
+      "Play a part on an instrument (synth() does this for you).", "instrument_render($0)", "sound", NULL },
     { "drum_machine",   TOK_BUILTIN, "sound drum_machine(kit_preset kit, part hits)",
       "Play a drum part: drum_machine(KIT_808, p).", "drum_machine($0)", "sound", NULL },
     { "load_sample",    TOK_BUILTIN, "sound load_sample(char *path)",
@@ -216,14 +365,112 @@ static const LangWord words[] = {
     { "repeat",         TOK_BUILTIN, "sound repeat(sound s, int times)", NULL, "repeat($0)", "sound", NULL },
     { "printf",         TOK_BUILTIN, "int printf(const char *fmt, ...)",
       "Print to the Output panel.", "printf(\"$0\")", "int", NULL },
-    { "scale_degree",   TOK_BUILTIN, "note scale_degree(scale s, int degree)",
+    { "scale_degree",   TOK_BUILTIN, "note scale_degree(scale *s, int degree)",
       "Note at a scale degree; degrees past the top continue an octave up.", "scale_degree($0)", "note", NULL },
     { "mode_next",      TOK_BUILTIN, "void mode_next(scale *s)",
       "Next mode, wrapping (LOCRIAN -> IONIAN).", "mode_next($0)", "void", NULL },
-    { "chord_from_scale", TOK_BUILTIN, "chord chord_from_scale(scale s, int degree, int size)",
+    { "chord_from_scale", TOK_BUILTIN, "chord chord_from_scale(scale *s, int degree, int size)",
       "Stack thirds in a scale: size 3 = triad, 4 = seventh chord.", "chord_from_scale($0)", "chord", NULL },
-    { "chord_name",     TOK_BUILTIN, "char *chord_name(chord c)",
-      "Chord symbol computed from the notes.", "chord_name($0)", "char*", NULL },
+    { "make_chord",     TOK_BUILTIN, "chord make_chord(char *name, uint8_t edo)",
+      "A chord from its name: make_chord(\"Am7\") or make_chord(\"C7\", 31). The tuning is optional (12). "
+      "Root in octave 4. Reads maj7 m7 dim7 m7b5 aug sus4 6/9 9 11 13 add9 (b9,#11) /bass ...",
+      "make_chord(\"$0\")", "chord", NULL },
+    { "chord_to_edo",   TOK_BUILTIN, "chord chord_to_edo(chord c, uint8_t edo)",
+      "The same chord in another tuning, spelled (a 12-EDO dim7 stays a diminished seventh in 31-EDO).",
+      "chord_to_edo($0)", "chord", NULL },
+    { "chord_octave",   TOK_BUILTIN, "chord chord_octave(chord c, int octaves)",
+      "Move a chord up or down whole octaves (in its own tuning).", "chord_octave($0)", "chord", NULL },
+    /* --- the same math on notes and chords (cm7.h picks the version) --- */
+    { "distance", TOK_BUILTIN, "int distance(a, b, wheel w = WHEEL_CHROMATIC, uint8_t edo = 12)",
+      "How far apart two notes or two chords are, octaves ignored. Notes: 0..6 on the chromatic wheel (C-G = 5), in fifths with WHEEL_FIFTHS (C-G = 1). Chords: the least total voice movement (C -> Am = 2).", "distance($0)", "int", NULL },
+    { "transpose", TOK_BUILTIN, "transpose(note or chord x, int steps)",
+      "Exact steps up (negative: down), note or chord.", "transpose($0)", "note", NULL },
+    { "turn", TOK_BUILTIN, "turn(note or chord x, int spots, wheel w = WHEEL_CHROMATIC, uint8_t edo = 12)",
+      "Move round the wheel and stay in the same register: turn(C4, 1, WHEEL_FIFTHS) is G3.", "turn($0)", "note", NULL },
+    { "mirror", TOK_BUILTIN, "mirror(note or chord x, note a, note b)",
+      "Flip so a and b swap places: mirror(c, C4, G4) is negative harmony in C (C -> Cm, E -> Eb).", "mirror($0)", "note", NULL },
+    { "interval_name", TOK_BUILTIN, "char *interval_name(int steps, uint8_t edo, char *buf, size_t size)",
+      "\"P5\", \"M3\", \"m7\", \"-m3\" (down). Spelled per tuning: 7 steps of 31-EDO is \"A2\".", "interval_name($0)", "char*", NULL },
+    { "wheel_pos", TOK_BUILTIN, "int wheel_pos(note n, wheel w, uint8_t edo)",
+      "Spot on the wheel, C = 0 clockwise (fifths: G = 1, F = 11). -1 if off the wheel.", "wheel_pos($0)", "int", NULL },
+    { "wheel_note", TOK_BUILTIN, "note wheel_note(int pos, wheel w, uint8_t edo)",
+      "The note at a spot of the wheel, in octave 4 (spots wrap: -1 is F on the fifths).", "wheel_note($0)", "note", NULL },
+    { "wheel_way", TOK_BUILTIN, "int wheel_way(note a, note b, wheel w, uint8_t edo)",
+      "Signed shortest way round from a to b, + clockwise: C to F is -1 on the fifths.", "wheel_way($0)", "int", NULL },
+    { "wheel_size", TOK_BUILTIN, "int wheel_size(wheel w, uint8_t edo)",
+      "Spots on a wheel: 12 in 12-EDO, 31 in 31-EDO.", "wheel_size($0)", "int", NULL },
+    { "chord_inversion", TOK_BUILTIN, "chord chord_inversion(chord c, int k)",
+      "1 = first inversion (lowest note up an octave), 2 = second, negative: top note down.", "chord_inversion($0)", "chord", NULL },
+    { "to_major", TOK_BUILTIN, "chord to_major(chord c)",
+      "The same chord with a major third (root, voicing, 7th and extensions stay): Am -> A.", "to_major($0)", "chord", NULL },
+    { "to_minor", TOK_BUILTIN, "chord to_minor(chord c)",
+      "With a minor third: C -> Cm, Cmaj7 -> Cm(maj7).", "to_minor($0)", "chord", NULL },
+    { "to_sus", TOK_BUILTIN, "chord to_sus(chord c)",
+      "Suspended: the third becomes a fourth (same as to_sus4): C7 -> C7sus4.", "to_sus($0)", "chord", NULL },
+    { "to_sus2", TOK_BUILTIN, "chord to_sus2(chord c)",
+      "The third becomes a second: G -> Gsus2.", "to_sus2($0)", "chord", NULL },
+    { "to_sus4", TOK_BUILTIN, "chord to_sus4(chord c)",
+      "The third becomes a fourth: C -> Csus4.", "to_sus4($0)", "chord", NULL },
+    { "to_aug", TOK_BUILTIN, "chord to_aug(chord c)",
+      "Augmented: major third, raised fifth: C -> C+.", "to_aug($0)", "chord", NULL },
+    { "to_dim", TOK_BUILTIN, "chord to_dim(chord c)",
+      "Diminished: minor third, flat fifth: C -> Cdim, Cm7 -> Cm7b5.", "to_dim($0)", "chord", NULL },
+    { "shimmer", TOK_BUILTIN, "chord shimmer(chord c)",
+      "Shimmer voicing: the bass, the chord spread open above it, and the bass's octave+fifth and two octaves on top.", "shimmer($0)", "chord", NULL },
+    { "walk", TOK_BUILTIN, "chord walk(chord c, string moves[, scale key][, int steps])",
+      "Walk the Tonnetz: P L R S N H for chords, 5 M m for notes; \"3R\" repeats, \"(PL)\" groups, \"-x\" backwards. "
+      "Voice-led, never climbs. With steps: the moves repeated round, stopped after that many (use loop's pass).",
+      "walk($0)", "chord", NULL },
+    { "walk_safe", TOK_BUILTIN, "chord walk_safe(chord c, string moves, scale key[, int steps])",
+      "Like walk, but stays in the key: a move that would leave it goes to the key's nearest chord.",
+      "walk_safe($0)", "chord", NULL },
+    { "note_walk", TOK_BUILTIN, "note note_walk(note n, string moves, uint8_t edo)",
+      "A note walk (5 M m) in a tuning.", "note_walk($0)", "note", NULL },
+    { "to_harm7", TOK_BUILTIN, "chord to_harm7(chord c)",
+      "Rebuilt on its root as the harmonic seventh 4:5:6:7 (in the chord's tuning: use 31, 22, 41, 53, 72).", "to_harm7($0)", "chord", NULL },
+    { "to_harm9", TOK_BUILTIN, "chord to_harm9(chord c)", "As the harmonic ninth 4:5:6:7:9.", "to_harm9($0)", "chord", NULL },
+    { "to_harm11", TOK_BUILTIN, "chord to_harm11(chord c)", "As 4:5:6:7:9:11.", "to_harm11($0)", "chord", NULL },
+    { "to_harm13", TOK_BUILTIN, "chord to_harm13(chord c)", "As 4:5:6:7:9:11:13.", "to_harm13($0)", "chord", NULL },
+    { "to_utonal", TOK_BUILTIN, "chord to_utonal(chord c)", "As the utonal tetrad 1/4:1/5:1/6:1/7 (dark, minor-ish).", "to_utonal($0)", "chord", NULL },
+    { "to_subminor", TOK_BUILTIN, "chord to_subminor(chord c)", "As the subminor triad 6:7:9 (also to_subminor7).", "to_subminor($0)", "chord", NULL },
+    { "to_supermajor", TOK_BUILTIN, "chord to_supermajor(chord c)", "As the supermajor triad 14:18:21.", "to_supermajor($0)", "chord", NULL },
+    { "to_neutral", TOK_BUILTIN, "chord to_neutral(chord c)", "As the neutral triad 18:22:27 (also to_neutral7).", "to_neutral($0)", "chord", NULL },
+    { "to_just", TOK_BUILTIN, "chord to_just(chord c)",
+      "As the pure 4:5:6 major triad (also to_just_minor, to_just_maj7, to_just_m7, to_septimal_dim, to_undecimal).", "to_just($0)", "chord", NULL },
+    { "shepard", TOK_BUILTIN, "sound shepard(chord c, uint32_t length, synth_patch p = sine)",
+      "Shepard tone: the chord in 7 octaves under a fixed bell of loudness. Step it up every loop() pass and it rises forever.",
+      "shepard($0)", "sound", NULL },
+    { "micro_chord", TOK_BUILTIN, "chord micro_chord(string name, uint8_t edo = 0)",
+      "A just-intonation chord in a tuning: \"C harm7\" (4:5:6:7), harm9 harm11 harm13, utonal, subminor, supermajor, neutral, neutral7, septimal_dim, undecimal, just, just_minor, just_maj7, just_m7, just_sus2, just_sus4.",
+      "micro_chord(\"$0\", 31)", "chord", NULL },
+    { "just_chord", TOK_BUILTIN, "chord just_chord(note root, string ratios, uint8_t edo = 0)",
+      "A chord from frequency ratios above root: just_chord(C4, \"4:5:6:7\", 31) is the harmonic seventh.", "just_chord($0)", "chord", NULL },
+    { "ratio_steps", TOK_BUILTIN, "int ratio_steps(int num, int den, uint8_t edo = 0)",
+      "The tuning's nearest step to a ratio: ratio_steps(3, 2, 31) = 18.", "ratio_steps($0)", "int", NULL },
+    { "ratio_error", TOK_BUILTIN, "float ratio_error(int num, int den, uint8_t edo = 0)",
+      "How many cents a tuning misses a ratio by: 12-EDO's 5/4 is +13.7, 31-EDO's +0.8.", "ratio_error($0)", "float", NULL },
+    { "chord_lead", TOK_BUILTIN, "chord chord_lead(chord from, chord to)",
+      "to, voiced closest to from: chord_lead(C, F) keeps C and moves E->F, G->A.", "chord_lead($0)", "chord", NULL },
+    { "chord_has", TOK_BUILTIN, "bool chord_has(chord *c, note n)",
+      "Is the note (any octave) in the chord?", "chord_has(&$0)", "bool", NULL },
+    { "chord_common", TOK_BUILTIN, "int chord_common(chord *a, chord *b)",
+      "How many pitch classes two chords share (C and Am: 2).", "chord_common(&$0)", "int", NULL },
+    { "chord_P", TOK_BUILTIN, "chord chord_P(chord c)",
+      "Parallel: C <-> Cm (the third moves). Triads only.", "chord_P($0)", "chord", NULL },
+    { "chord_L", TOK_BUILTIN, "chord chord_L(chord c)",
+      "Leading tone: C <-> Em (C down to B). Triads only.", "chord_L($0)", "chord", NULL },
+    { "chord_R", TOK_BUILTIN, "chord chord_R(chord c)",
+      "Relative: C <-> Am (G up to A). Triads only.", "chord_R($0)", "chord", NULL },
+    { "scale_has", TOK_BUILTIN, "bool scale_has(scale *s, note n)",
+      "Is the note (any octave) in the scale?", "scale_has(&$0)", "bool", NULL },
+    { "note_snap", TOK_BUILTIN, "note note_snap(note n, scale *s)",
+      "The nearest note of the scale (ties go up): C#4 in C major -> D4.", "note_snap($0)", "note", NULL },
+    { "chord_name",     TOK_BUILTIN, "char *chord_name(chord *c, char *buf, size_t size)",
+      "Chord symbol computed from the notes: char buf[32]; chord_name(&c, buf, sizeof buf).", "chord_name(&$0)", "char*", NULL },
+    { "chord_root",     TOK_BUILTIN, "uint8_t chord_root(chord *c)",
+      "Pitch class of the root (0 = C .. 11 = B), computed from the notes.", "chord_root(&$0)", "uint8_t", NULL },
+    { "chord_add",      TOK_BUILTIN, "void chord_add(chord *c, note n)",
+      "Add a note to a chord (up to 8).", "chord_add(&$0)", "void", NULL },
     { "edo_note",       TOK_BUILTIN, "note edo_note(uint8_t edo, int fifths, int octave)",
       "A spelled note in a tuning: fifths from C (G=1, F=-1, F#=6, Db=-5).", "edo_note($0)", "note", NULL },
     { "edo_c4",         TOK_BUILTIN, "note edo_c4(uint8_t edo)",
@@ -263,6 +510,9 @@ static const LangWord words[] = {
     { "sound_reverse",  TOK_BUILTIN, "sound sound_reverse(sound s)", NULL, "sound_reverse($0)", "sound", NULL },
     { "fx_reverb",      TOK_BUILTIN, "sound fx_reverb(sound s, float size, float decay, float damping, float mix)",
       "Lush 8-line FDN reverb.", "fx_reverb($0)", "sound", NULL },
+    { "fx_shimmer",     TOK_BUILTIN, "sound fx_shimmer(sound s, float size, float decay, float shimmer, float mix)",
+      "A reverb whose tail climbs in octaves (shimmer 0..0.85: how much climbs back in). Ambient pads, microtonal chords.",
+      "fx_shimmer($0)", "sound", NULL },
     { "fx_delay",       TOK_BUILTIN, "sound fx_delay(sound s, uint32_t ticks, float feedback, float tone, float mix, bool ping_pong)",
       "Tempo-synced delay.", "fx_delay($0)", "sound", NULL },
     { "fx_chorus",      TOK_BUILTIN, "sound fx_chorus(sound s, float rate, float depth_ms, float mix)", NULL, "fx_chorus($0)", "sound", NULL },
@@ -294,6 +544,8 @@ static const LangWord words[] = {
     CONST("true",  "bool", NULL), CONST("false", "bool", NULL),
     CONST("NULL",  "void*", NULL),
 
+    CONST("WHEEL_CHROMATIC", "wheel", "The wheel by steps: C C# D ... B"),
+    CONST("WHEEL_FIFTHS", "wheel", "The wheel by fifths: C G D A E ... (related keys side by side)"),
     CONST("MAJOR", "mode", "Major mode (Ionian)"),
     CONST("MINOR", "mode", "Natural minor mode (Aeolian)"),
     CONST("IONIAN", "mode", NULL),     CONST("DORIAN", "mode", NULL),
@@ -362,10 +614,13 @@ static const char *const number_units[] = {
     "ms",   /* milliseconds : 250ms  */
     "s",    /* seconds      : 2s     */
     "b",    /* beats        : 4b     */
+    "bar",  /* bars (4/4)   : 1bar   */
+    "bars", /*                2bars  */
+    "beat", /*                1beat  */
+    "beats",/*                2beats */
     "hz",   /* frequency    : 440hz  */
-    "st",   /* semitones    : 7st    */
-    "ct",   /* cents        : 25ct   */
-    NULL
+    "Hz",   /*                440Hz  */
+    NULL    /* keep in step with lang/src/cm7/syntax.def (the compiler's) */
 };
 
 static const char *const aggregate_keywords[] = { "struct", "union", NULL };

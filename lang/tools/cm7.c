@@ -1,15 +1,18 @@
 /*
- * cm7 — the command-line compiler.
+ * cm7 — the Cm7 compiler.
  *
- *   cm7 song.cm7                 render main() to song.mp3
- *   cm7 song.cm7 -o song.wav     any format: wav mp3 flac ogg opus m4a
- *   cm7 song.cm7 --call chorus   render one function on its own
- *   cm7 song.cm7 --list          show the playable functions
- *   cm7 song.cm7 --emit-c        print the generated C
+ *   cm7 song.cm7                    render main() (then loop()) to song.mp3
+ *   cm7 song.cm7 -o song.wav        any format: wav mp3 flac ogg opus m4a
+ *   cm7 song.cm7 --call chorus      render one function on its own
+ *   cm7 song.cm7 --loop-count 8     how many times loop() plays
+ *   cm7 song.cm7 --check            only check the program
+ *   cm7 song.cm7 --list             the playable functions
  *
- * Write songs in any editor; this turns them into audio files.
+ * Self-contained: Cm7's own front end checks the song and its interpreter
+ * runs it. No C compiler is needed. (--gcc uses the old route through gcc.)
  */
 #define _POSIX_C_SOURCE 200809L
+#include "cm7lang.h"
 #include "source.h"
 
 #include <errno.h>
@@ -35,20 +38,45 @@ static char *read_file(const char *path)
 
 static int usage(void)
 {
-    fprintf(stderr,
-            "usage: cm7 <song> [-o out.mp3] [--call function] [--list] [--emit-c]\n");
+    fprintf(stderr, "usage: cm7 <song.cm7> [-o out.mp3] [--call function] [--loop-count n] [--check] [--list]\n");
     return 2;
+}
+
+/* the old route: translate to C, build with gcc, run */
+static int via_gcc(const char *text, const char *in, const char *call, const char *out)
+{
+    char dir[] = "/tmp/cm7_XXXXXX";
+    if (!mkdtemp(dir)) { perror("cm7"); return 1; }
+    char exe[sizeof dir + 16];
+    snprintf(exe, sizeof exe, "%s/song", dir);
+    char *log = NULL;
+    int rc = src_build(text, in, exe, &log);
+    if (log && *log) fputs(log, stderr);
+    free(log);
+    if (rc == 0) {
+        pid_t pid = fork();
+        if (pid == 0) { execl(exe, exe, "call", call, out, (char *)NULL); _exit(127); }
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        rc = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+    } else rc = 1;
+    char c_file[sizeof exe + 4];
+    snprintf(c_file, sizeof c_file, "%s.c", exe);
+    unlink(exe); unlink(c_file); rmdir(dir);
+    return rc;
 }
 
 int main(int argc, char **argv)
 {
     const char *in = NULL, *out = NULL, *call = "main";
-    int list = 0, emit = 0;
+    int list = 0, check = 0, gcc = 0, loops = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--call") && i + 1 < argc) call = argv[++i];
+        else if (!strcmp(argv[i], "--loop-count") && i + 1 < argc) loops = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--list")) list = 1;
-        else if (!strcmp(argv[i], "--emit-c")) emit = 1;
+        else if (!strcmp(argv[i], "--check")) check = 1;
+        else if (!strcmp(argv[i], "--gcc")) gcc = 1;
         else if (argv[i][0] == '-') return usage();
         else in = argv[i];
     }
@@ -56,62 +84,62 @@ int main(int argc, char **argv)
     char *text = read_file(in);
     if (!text) { fprintf(stderr, "cm7: cannot read %s: %s\n", in, strerror(errno)); return 1; }
 
-    if (emit) {
-        char *c = src_harness(text, in);
-        fputs(c, stdout);
-        free(c); free(text);
-        return 0;
-    }
-    if (list) {
-        src_function fn[256];
-        int n = src_scan_functions(text, fn, 256);
-        for (int i = 0; i < n; i++)
-            printf("%-24s line %-4d %-6s %s%s\n", fn[i].name, fn[i].header_line + 1, fn[i].ret_type,
-                   fn[i].playable ? "playable" : "-", fn[i].viz ? "  //viz" : "");
-        free(text);
-        return 0;
-    }
-
-    char dir[] = "/tmp/cm7_XXXXXX";
-    if (!mkdtemp(dir)) { perror("cm7"); free(text); return 1; }
-    char exe[sizeof dir + 16];
-    snprintf(exe, sizeof exe, "%s/song", dir);
-
-    char *log = NULL;
-    int rc = src_build(text, in, exe, &log);
-    if (log && *log) fputs(log, stderr);
-    free(log);
-    free(text);
-
     char default_out[4096];
     if (!out) {                                 /* song.cm7 -> song.mp3 */
         snprintf(default_out, sizeof default_out, "%s", in);
         char *dot = strrchr(default_out, '.');
         char *slash = strrchr(default_out, '/');
         if (dot && (!slash || dot > slash)) *dot = '\0';
-        strncat(default_out, strcmp(call, "main") ? "_" : "", sizeof default_out - strlen(default_out) - 1);
-        if (strcmp(call, "main")) strncat(default_out, call, sizeof default_out - strlen(default_out) - 1);
+        if (strcmp(call, "main")) {
+            strncat(default_out, "_", sizeof default_out - strlen(default_out) - 1);
+            strncat(default_out, call, sizeof default_out - strlen(default_out) - 1);
+        }
         strncat(default_out, ".mp3", sizeof default_out - strlen(default_out) - 1);
         out = default_out;
     }
 
-    if (rc == 0) {
-        pid_t pid = fork();
-        if (pid == 0) {
-            execl(exe, exe, "call", call, out, (char *)NULL);
-            _exit(127);
-        }
-        int st = 0;
-        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-        rc = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+    if (gcc) {
+        int rc = via_gcc(text, in, call, out);
+        free(text);
         if (rc == 0) printf("wrote %s\n", out);
-    } else {
-        fprintf(stderr, "cm7: build failed\n");
-        rc = 1;
+        return rc;
     }
 
-    char c_file[sizeof exe + 4];
-    snprintf(c_file, sizeof c_file, "%s.c", exe);
-    unlink(exe); unlink(c_file); rmdir(dir);
-    return rc;
+    cm7_program *p = cm7_compile(text, in);
+    free(text);
+    if (!cm7_ok(p)) {
+        fputs(cm7_errors(p), stderr);
+        cm7_free(p);
+        return 1;
+    }
+    if (check) { cm7_free(p); return 0; }
+    if (list) {
+        cm7_function fn[512];
+        int n = cm7_functions(p, fn, 512);
+        static const char *kinds[] = { "sound", "part", "note", "chord", "voice", "song", "-" };
+        for (int i = 0; i < n; i++) printf("%-24s line %-5d %s\n", fn[i].name, fn[i].line, kinds[fn[i].kind]);
+        cm7_free(p);
+        return 0;
+    }
+    cm7_set_loop_count(loops);
+    sound s;
+    /* mastered (-1 dBTP), by the same renderer live play uses */
+    if (!cm7_master(p, call, &s)) {
+        fprintf(stderr, "%s\n", cm7_last_error(p));
+        cm7_free(p);
+        return 3;
+    }
+    if (!s.frames) {
+        fprintf(stderr, "cm7: %s() made no sound\n", call);
+        sound_free(&s);
+        cm7_free(p);
+        return 3;
+    }
+    double secs = (double)s.frames / audio.rate;
+    int rc = sound_save(&s, out);
+    sound_free(&s);
+    cm7_free(p);
+    if (rc != 0) { fprintf(stderr, "cm7: could not write %s\n", out); return 4; }
+    printf("%s(): %.2f s · wrote %s\n", call, secs, out);
+    return 0;
 }

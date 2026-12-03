@@ -51,3 +51,6 @@ static inline float env_coef(float seconds, float rate)
     if (seconds < 0.0005f) seconds = 0.0005f;
     return expf(-6.9077553f / (seconds * rate));
 }
+
+/* For //midi: record a part's notes on the sound rendered from it. */
+void marks_from_part(sound *out, const part *p, mark_kind kind);

@@ -33,3 +33,8 @@ gboolean    completion_handle_key(Completion *c, guint keyval, GdkModifierType s
 
 /* Is `widget` part of the popup? (used to ignore clicks inside it) */
 gboolean    completion_contains(Completion *c, GtkWidget *widget);
+
+/* What the popup offers right now (for tests). */
+guint       completion_count(Completion *c);
+const char *completion_label(Completion *c, guint index);
+void        completion_accept(Completion *c, guint index);
