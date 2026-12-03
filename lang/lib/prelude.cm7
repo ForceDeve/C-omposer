@@ -189,6 +189,8 @@ extern sound sound_pan(sound s, float32 pan);
 extern sound sound_reverse(sound s);
 extern sound sound_pitch(sound s, float32 semitones);
 extern sound sound_trim(sound s, uint32_t start_frame, uint32_t frames);
+/* the same sound, its musical length set to `ticks`: the rest rings on, under what comes next */
+extern sound sound_until(sound s, uint32_t ticks);
 extern sound sound_load(string path);
 extern int32_t sound_save(const sound *s, string path);
 

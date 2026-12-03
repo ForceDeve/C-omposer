@@ -165,8 +165,8 @@ float gt_smooth(float x) { x = x < 0 ? 0 : x > 1 ? 1 : x; return x * x * (3 - 2 
 /* ------------------------------------------------------------------ */
 
 #define GT_BODY_GAIN 0.85           /* the body's level */
-#define GT_RATTLE 2.0               /* how loud the slap against the fret is */
-#define GT_BUZZ_K 0.042             /* swing per mm of action: at 2.3 mm the hardest strum just misses */
+#define GT_RATTLE 0.8               /* how loud the slap against the fret is */
+#define GT_BUZZ_K 0.029             /* swing per mm of action: at 2.3 mm the hardest strums just graze the frets */
 #define GT_CTRL 16                 /* samples between pitch updates */
 #define GT_COMB 768                /* pluck-position delay, samples (down to ~60 Hz at 2 x 48k) */
 
@@ -204,7 +204,7 @@ typedef struct {
 /* the model of each kind, for string s at hz */
 float gt_ring(int kind, float low) {
     return kind == GUITAR_ACOUSTIC ? 6.0 * pow(low, 0.55) : kind == GUITAR_CLASSICAL ? 4.0 * pow(low, 0.6)
-         : kind == GUITAR_ELECTRIC ? 9.0 * pow(low, 0.5) : 2.4 * pow(low, 0.4);
+         : kind == GUITAR_ELECTRIC ? 9.0 * pow(low, 0.38) : 2.4 * pow(low, 0.4);
 }
 float gt_ring_hi(int kind, float low) {
     return kind == GUITAR_ACOUSTIC ? 1.7 * pow(low, 0.2) : kind == GUITAR_CLASSICAL ? 0.55 * pow(low, 0.2)
@@ -505,7 +505,7 @@ stereo gt_bridge(voice v) {
         }
         for (int i = 0; i < 6 * GT_SYM_LEN; i++) st.buf[i] = 0;
         st.w = 0;
-        st.drive = v->knob[1] * (kind == GUITAR_ELECTRIC ? 0.0012 : kind == GUITAR_BANJO ? 0.003 : 0.004);
+        st.drive = v->knob[1] * (kind == GUITAR_ELECTRIC ? 0.0003 : kind == GUITAR_BANJO ? 0.003 : 0.004);
         st.ready = true;
     }
     float bridge = v->in.l, air = v->in.r, ring = 0;
@@ -1172,9 +1172,10 @@ sound perform(guitar *g) {
         fx.knob[0] = g->pickup;
         fx.knob[1] = g->tone;
         fx.knob[2] = g->volume;
-        return effect(out, fx);
+        return sound_until(effect(out, fx), g->notes.length);
     }
-    return fx_convolve(out, gt_body_ir(g->kind), GT_BODY_GAIN, 0);
+    /* the music ends where finish() said: what still rings is a tail */
+    return sound_until(fx_convolve(out, gt_body_ir(g->kind), GT_BODY_GAIN, 0), g->notes.length);
 }
 
 /* ------------------------------------------------------------------ */

@@ -475,7 +475,8 @@ static void test_guitar(void)
         "sound strum_at(float mm) { tempo(60bpm); guitar g = acoustic(); action(&g, mm);\n"
         "    int e[6] = { 0, 2, 2, 1, 0, 0 }; strum(&g, e, 0, DOWN, 120); finish(&g, 3b); return perform(&g); }\n"
         "sound normal(void) { return strum_at(2.3); }\n"
-        "sound low(void) { return strum_at(1.2); }\n";
+        "sound low(void) { return strum_at(1.2); }\n"
+        "sound rung(void) { tempo(120bpm); guitar g = acoustic(); strum(&g, \"G\", 0, DOWN, 100); finish(&g, 2b, 3b); return perform(&g); }\n";
     p = cm7_compile(sym, "s.cm7");
     CHECK(cm7_ok(p), "sympathy program: %s", cm7_errors(p));
     if (!cm7_ok(p)) { cm7_free(p); return; }
@@ -491,10 +492,16 @@ static void test_guitar(void)
         sound_free(&a); sound_free(&b); sound_free(&c);
     } else CHECK(0, "render sympathy: %s", cm7_last_error(p));
 
+    /* the music ends where finish() says; the ring is a tail past it */
+    if (cm7_render(p, "rung", &a)) {
+        CHECK(a.length == r && a.frames > 2 * r, "a guitar's length is finish()'s (%.2f s), its ring a tail (%.2f s)", a.length / (double)r, a.frames / (double)r);
+        sound_free(&a);
+    } else CHECK(0, "render rung: %s", cm7_last_error(p));
+
     /* fret buzz: a low action rattles on a hard strum, a normal one doesn't */
     if (cm7_render(p, "normal", &a) && cm7_render(p, "low", &b)) {
         double d = bright_db(&b, 0.15, 0.5) - bright_db(&a, 0.15, 0.5);
-        CHECK(d > 6, "a low action buzzes on a hard strum: %+.1f dB of highs", d);
+        CHECK(d > 3, "a low action buzzes on a hard strum: %+.1f dB of highs", d);
         double lv = rms_db(&a, 0.0, 1.0);
         CHECK(lv > -40 && lv < -10, "the body's level is sane: %.1f dB", lv);
         sound_free(&a); sound_free(&b);

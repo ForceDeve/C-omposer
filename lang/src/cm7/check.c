@@ -2641,10 +2641,17 @@ done:
     return p;
 }
 
+/* A function called by name (the API, the editor's play buttons): of its
+ * overloads, the Cm7 one that needs the fewest arguments. Never a native
+ * one: a song's turn() must not find the prelude's turn(note, ...). */
 Func *program_find(Program *p, const char *name)
 {
     Sym *s = map_get(p->scope, name);
-    return s && s->k == SYM_FUNC ? s->f : NULL;
+    if (!s || s->k != SYM_FUNC) return NULL;
+    Func *best = NULL;
+    for (Func *f = s->f; f; f = f->next_overload)
+        if (!f->native && (!best || required_params(f) < required_params(best))) best = f;
+    return best;
 }
 
 Type *program_type(Program *p, const char *name)

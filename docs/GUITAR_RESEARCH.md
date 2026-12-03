@@ -85,8 +85,10 @@ waveshapers at 1× rate and an EQ "cabinet". Timing: `humanize()` (1/f drift
    Webb & Ducceschi, DAFx-24). Waveguide shortcut: at 1–3 points read
    y = y⁺ + y⁻; if below the fret height, reflect the excess back (unverified).
    *Done: the loop carries velocity, so the position is the loop smoothed
-   at f0; past the gap (`action` mm × 0.042, higher up the neck) a noise
-   slap as loud as the swing is fed back into the loop and out. Reflecting
+   at f0; past the gap (`action` mm × 0.029, higher up the neck) a noise
+   slap as loud as the swing is fed back into the loop and out. Kept
+   gentle (most songs want only a touch): the default grazes on hard
+   strums. Reflecting
    the excess alone only rounds the wave and is inaudible: it needs the
    slap.*
 9. **Longitudinal "zing" / phantom partials** (Bank & Sujbert, JASA 117(4)

@@ -194,8 +194,8 @@ sound stopped_notes(float amount) {
 }
 sound sympathy_ab(void) { return sound_then(stopped_notes(1), stopped_notes(0)); } //viz
 
-/* The same hard strums at 2.3 mm (a normal set-up), 1.2 (low: it buzzes
- * when you dig in) and 0.8 (too low: it rattles). */
+/* The same hard strums at 2.3 mm (a normal set-up: only the hardest graze
+ * the frets), 1.2 (low: it buzzes when you dig in) and 0.8 (too low). */
 sound strums_at(float mm) {
     tempo(100bpm);
     guitar g = acoustic();

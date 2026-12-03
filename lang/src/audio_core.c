@@ -340,6 +340,25 @@ sound sound_pitch(sound s, float semitones)
     return out;
 }
 
+/* The same sound, its musical length set to `ticks`: what lies past it is
+ * its tail, ringing on under whatever a song plays next. */
+sound sound_until(sound s, uint32_t ticks)
+{
+    uint32_t len = ticks_to_frames(ticks);
+    if (is_empty(&s)) return s;
+    if (use_nodes(&s, NULL)) {
+        sound_marks *m = s.marks;
+        s.marks = NULL;
+        snode *parts[1] = { sound_node(&s) };
+        int64_t offs[1] = { 0 };
+        sound_free(&s);
+        if (!parts[0]) { marks_free(m); return (sound){ 0 }; }
+        return sound_of_node(snode_sum(parts, offs, 1, true, 0, len), m);
+    }
+    s.length = len;
+    return s;
+}
+
 sound sound_trim(sound s, uint32_t start, uint32_t frames)
 {
     if (s.node && !sound_materialize(&s)) return s;
