@@ -1,0 +1,131 @@
+// Glass Hours: a 31-EDO progression in a Radiohead mood.
+//
+// D major, but every chord is a Tonnetz walk from the tonic:
+//   I   Dmaj7       home
+//   III F#7         walk "LP": a major chord where a minor belongs, with a
+//                   septimal (harmonic) seventh: sweet, unresolved
+//   vi  Bm(add9)    walk "R": where III wanted to go
+//   IV  Gmaj7       walk "RL", and then its third melts B -> B half-flat -> Bb
+//   iv  Gm6         through the neutral third, one 31-EDO step at a time
+//   I   Dmaj7/A
+//   bVI Bbmaj7      walk "PL": the chromatic mediant, the floor drops away
+//   V   Asus4, then A7 with a harmonic seventh: a bar each, then home
+
+uint8_t EDO = 31;
+int BAR = 4 * TICKS_PER_BEAT;
+
+chord ch(string name) { return make_chord(name, 31); }
+note bass_of(string root) { return ch(root).notes[0] - 2 * 31; }   // two octaves down
+note hi(string name) { return ch(name).notes[0] + 31; }            // octave 5
+
+// The progression: 10 chords over 8 bars (bar 4 split in three), lengths in beats.
+chord prog[10];
+note  bass[10];
+int   beats[10];
+chord voiced[10];
+
+void build() {
+    chord I = ch("Dmaj7");
+    prog[0] = I;                                   beats[0] = 4; bass[0] = bass_of("D");
+    prog[1] = to_harm7(walk(ch("D"), "LP"));       beats[1] = 4; bass[1] = bass_of("F#");
+    prog[2] = walk(ch("Dadd9"), "R");              beats[2] = 4; bass[2] = bass_of("B");
+    chord G = walk(I, "RL");                       // Gmaj7
+    prog[3] = G;                                   beats[3] = 2; bass[3] = bass_of("G");
+    prog[4] = to_neutral(G);                       beats[4] = 1; bass[4] = bass_of("G");   // B half-flat
+    prog[5] = ch("Gm6");                          beats[5] = 1; bass[5] = bass_of("G");   // Bb: minor
+    prog[6] = I;                                   beats[6] = 4; bass[6] = bass_of("A");
+    prog[7] = walk(I, "PL");                       beats[7] = 4; bass[7] = bass_of("Bb");
+    prog[8] = ch("Asus4");                         beats[8] = 4; bass[8] = bass_of("A");
+    prog[9] = to_harm7(ch("A"));                   beats[9] = 4; bass[9] = bass_of("A");
+
+    // voice leading: each chord as close as possible to the one before,
+    // starting from a warm mid-register voicing of the tonic
+    voiced[0] = chord_inversion(prog[0], 1);
+    for (int i = 1; i < 10; i++) voiced[i] = chord_lead(voiced[i - 1], prog[i]);
+}
+
+// Pads: the voiced chords, held.
+part pads() {
+    part p = part_new(8 * BAR);
+    int t = 0;
+    for (int i = 0; i < 10; i++) {
+        int len = beats[i] * TICKS_PER_BEAT;
+        part_chord(&p, t, len, &voiced[i], 70);
+        t += len;
+    }
+    return p;
+}
+
+// Electric piano: eighth notes rising through each chord and an octave up,
+// the last eighth of each bar falling back (the "Nude" / "Videotape" lilt).
+part arp(int pass) {
+    part p = part_new(8 * BAR);
+    int t = 0, eighth = TICKS_PER_BEAT / 2;
+    for (int i = 0; i < 10; i++) {
+        chord c = voiced[i];
+        int steps = beats[i] * 2;
+        for (int k = 0; k < steps; k++) {
+            int j = (k * 2 + (pass % 2)) % (2 * c.count);           // two octaves of the chord
+            note n = c.notes[j % c.count] + 31 * (j / c.count);
+            if (k == steps - 1 && steps > 2) n = c.notes[1];          // falls back down
+            int vel = 54 + 18 * (k % 4 == 0) - 4 * (k % 2);
+            part_note_edo(&p, t + k * eighth, eighth * 3 / 2, n, EDO, vel);
+        }
+        t += steps * eighth;
+    }
+    return p;
+}
+
+part bassline() {
+    part p = part_new(8 * BAR);
+    int t = 0;
+    for (int i = 0; i < 10; i++) {
+        int len = beats[i] * TICKS_PER_BEAT;
+        part_note_edo(&p, t, len - 40, bass[i], EDO, 90);
+        t += len;
+    }
+    return p;
+}
+
+// A slow melody on top: mostly chord tones, held; it falls by the 31-EDO
+// neutral and minor steps over the melting bar.
+part melody() {
+    part p = part_new(8 * BAR);
+    int b = TICKS_PER_BEAT;
+    part_note_edo(&p, 0,               3 * b, hi("F#"), EDO, 80);   // F#: the third of D
+    part_note_edo(&p, 3 * b,           b,     hi("A"),  EDO, 70);
+    part_note_edo(&p, BAR,             4 * b, hi("A#"), EDO, 85);   // A#: III's third, leaning up
+    part_note_edo(&p, 2 * BAR,         4 * b, hi("B"),  EDO, 80);   // ... and landing on B
+    part_note_edo(&p, 3 * BAR,         2 * b, hi("B"),  EDO, 80);
+    part_note_edo(&p, 3 * BAR + 2 * b, b,     hi("B") - 1, EDO, 74); // one 31-EDO step: the neutral third
+    part_note_edo(&p, 3 * BAR + 3 * b, b,     hi("Bb"), EDO, 70);   // Bb: minor
+    part_note_edo(&p, 4 * BAR,         4 * b, hi("A"),  EDO, 78);
+    part_note_edo(&p, 5 * BAR,         4 * b, hi("A"),  EDO, 70);   // A: now the maj7 of Bb, the floor gone
+    part_note_edo(&p, 6 * BAR,         4 * b, hi("D") + 31, EDO, 72);   // the sus4, held
+    part_note_edo(&p, 7 * BAR,         2 * b, hi("C#") + 31, EDO, 70);  // ... and let go
+    part_note_edo(&p, 7 * BAR + 2 * b, 2 * b, hi("A"), EDO, 60);
+    return p;
+}
+
+sound section(int pass) {
+    sound pad = synth(PATCH_WARM_PAD, pads());
+    sound keys = synth(PATCH_FM_KEYS, arp(pass));
+    keys = fx_delay(keys, 3 * TICKS_PER_BEAT / 4, 0.35, 0.4, 0.25, true);
+    sound low = sound_gain(synth(PATCH_SUB_BASS, bassline()), -4);
+    sound mixd = sound_gain(pad, -6);
+    if (pass < 3) mixd = mix(mixd, sound_gain(keys, -3));           // the last pass breathes out
+    if (pass >= 1) mixd = mix(mixd, low);
+    if (pass >= 2) mixd = mix(mixd, sound_gain(synth(PATCH_LEAD, melody()), -9));
+    mixd = fx_eq(mixd, EQ_HIGHSHELF, 6000, -3, 0.7);                // a little dusty
+    return fx_shimmer(mixd, 0.8, 4, 0.35, 0.3);
+}
+
+void main() {
+    tempo(68bpm);
+    build();
+    loop_count(4);
+}
+
+void loop(int pass) {
+    play(section(pass));
+}
