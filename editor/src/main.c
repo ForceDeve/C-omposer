@@ -1237,7 +1237,7 @@ static void render_next_viz(Doc *d, guint gen)
     char *path = g_build_filename(runner_dir(d->runner), file, NULL);
     VizJob *j = g_new0(VizJob, 1);
     *j = (VizJob){ d, gen, name };
-    runner_render(d->runner, name, path, viz_rendered, j, viz_job_free);
+    runner_render_background(d->runner, name, path, viz_rendered, j, viz_job_free);
     g_free(file); g_free(path);
 }
 

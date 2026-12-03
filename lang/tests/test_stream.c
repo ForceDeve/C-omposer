@@ -123,6 +123,43 @@ int main(void)
         audio_stream_free(st);
     }
 
+    /* live play's bursts: the thread count changing while it renders
+     * (every core, 3, back to usual) gives the same samples */
+    {
+        audio_stream *st = audio_stream_new(true);
+        audio_render_burst(64);
+        cm7_player *pl = cm7_player_new(p, "main", st);
+        for (int k = 0; k < 3; k++) cm7_player_next(pl);
+        audio_stream_close(st);
+        buf b = { 0 };
+        float l[1024], r[1024];
+        for (int k = 0;; k++) {
+            audio_render_burst(k % 3 == 0 ? 64 : k % 3 == 1 ? 3 : 0);
+            uint32_t g = audio_stream_read(st, l, r, 1024);
+            put(&b, l, r, g);
+            if (g < 1024) break;
+        }
+        audio_render_burst(0);
+        CHECK(same(&b, &ref), "threads changing while it plays: same as compiled (%u frames)", b.n);
+        free(b.l); free(b.r);
+        cm7_player_free(pl);
+        audio_stream_free(st);
+    }
+
+    /* a render whose caller gave up stops, and says why */
+    {
+        volatile int stop = 1;
+        audio_set_cancel(&stop);
+        sound s;
+        bool done = cm7_master(p, "main", &s);
+        audio_set_cancel(NULL);
+        CHECK(!done && strstr(cm7_last_error(p), "cancelled"), "a cancelled render stops: %s",
+              done ? "it finished" : cm7_last_error(p));
+        if (done) sound_free(&s);
+        CHECK(cm7_master(p, "main", &s) && s.frames == ref.frames, "and the next one renders as usual");
+        sound_free(&s);
+    }
+
     sound_free(&ref);
     cm7_free(p);
     printf("%d/%d checks passed\n", checks - failures, checks);

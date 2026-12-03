@@ -110,6 +110,13 @@ void audio_render_thread_priority(void);
 /* How many threads render (counting the one asking for the sound): 2 unless
  * set, before the first render. The output is the same for any number. */
 void audio_set_render_threads(int n);
+/* For a while, render on `threads` threads (between the usual number and
+ * all the machine has; 0: back to usual). Threads not wanted sleep. */
+void audio_render_burst(int threads);
+int  audio_render_threads_now(void);
+/* Renders started on this thread stop (failing with "cancelled") once
+ * *flag is non-zero; NULL: they never do. */
+void audio_set_cancel(const volatile int *flag);
 
 /* ---- streams: play a timeline while it renders ---------------------- *
  * Sounds are added at frame positions and the mix is read from the start,
