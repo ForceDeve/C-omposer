@@ -96,6 +96,7 @@ typedef struct {
     pset     seen;          /* Code nodes and functions already read */
     pset     funcs;         /* the program's functions */
     bool    *touched;       /* by global index */
+    bool    *written;       /* ... and may change it (assigned, ++, its address taken) */
     bool     all, rand;
 } scan;
 
@@ -111,10 +112,33 @@ static int global_at(Program *p, const void *addr)
 
 static void scan_func(scan *s, Func *f);
 
+/* The global a place (the left of =, the operand of &) lies in, if any:
+ * down through fields and elements to where the place starts. */
+static void place_written(scan *s, Code *k)
+{
+    for (; k && k->ad; k = k->a)
+        if (k->ad == ad_global || k->ad == ad_gindex) {
+            int g = global_at(s->p, k->p);
+            if (g >= 0) s->written[g] = true;
+            return;
+        }
+}
+
+static bool writes(const Code *c)
+{
+    return c->ev == ev_assign || c->ev == ev_assign_lf || c->ev == ev_assign_li || c->ev == ev_assign_ref
+        || c->ev == ev_assign_agg || c->ev == ev_opassign || c->ev == ev_opassign_lu32 || c->ev == ev_incdec
+        || c->ev == ev_inc_li || c->ev == ev_addassign_lf || c->ev == ev_addassign_li || c->ev == ev_dur_opassign
+        || c->pv == pv_assign;
+}
+
 static void scan_code(scan *s, Code *c)
 {
     if (!c || !pset_add(&s->seen, c)) return;
     if (c->ev == ev_fcall) { s->all = true; s->rand = true; }   /* calls a function value: anything */
+    if (writes(c)) place_written(s, c->a);
+    /* a pointer to it (&g, an array passed on) can write it from anywhere */
+    if (c->pv == pv_addr || c->pv == pv_decay) place_written(s, c->a);
     if (c->p) {
         int g = global_at(s->p, c->p);
         if (g >= 0) s->touched[g] = true;
@@ -151,6 +175,8 @@ static void analyse(Func *f)
     Program *p = f->prog;
     scan s = { .p = p };
     s.touched = calloc((size_t)(p->nglob ? p->nglob : 1), sizeof *s.touched);
+    s.written = calloc((size_t)(p->nglob ? p->nglob : 1), sizeof *s.written);
+    if (!s.written) { free(s.touched); s.touched = NULL; }
     for (int i = 0; i < p->nfuncs; i++) pset_add(&s.funcs, p->funcs[i]);
     if (s.touched) scan_func(&s, f);
     else s.all = true;
@@ -164,8 +190,14 @@ static void analyse(Func *f)
     for (int i = 0; i < p->nglob && f->vg_idx; i++)
         if (mutable_global(p, i) && (s.all || s.touched[i])) f->vg_idx[f->vg_n++] = i;
     f->vg_rand = s.rand;
+    /* read-only: nothing it does can change them, and reading them doesn't
+     * either (no reference counts, which every reader would bump) */
+    f->vg_ro = f->vg_n > 0 && !s.all && !s.rand;
+    for (int i = 0; i < f->vg_n && f->vg_ro; i++)
+        if (s.written[f->vg_idx[i]] || p->gtype[f->vg_idx[i]]->has_refs) f->vg_ro = false;
     f->vg_state = 2;
     free(s.touched);
+    free(s.written);
     free(s.seen.v);
     free(s.funcs.v);
 }
@@ -181,6 +213,7 @@ typedef struct {
     size_t   size;
     double   bpm;
     bool     rand;
+    bool     ro;            /* the voice only reads them: shared by notes playing at once */
     uint32_t seed;
 } vcap;
 
@@ -241,7 +274,8 @@ static void *capture(const instrument *ins, shash *h, int *flags)
             shash_bytes(h, k->bytes + k->off[i], (size_t)p->gtype[g]->size);
         }
         retain_all(k, k->bytes);
-        *flags |= SNF_GLOBALS | SNF_SERIAL;
+        k->ro = f->vg_ro;
+        *flags |= SNF_GLOBALS | (k->ro ? 0 : SNF_SERIAL);
     }
     cm7_globals_unlock();
     return k;
@@ -272,6 +306,35 @@ static void swap(const vcap *k, unsigned char *mine)
     }
 }
 
+/* the instance's copy of the globals into place, for as long as it plays */
+static void globals_in(sinst *I, const vcap *k)
+{
+    cm7_globals_lock();
+    if (!I->gsnap && (I->gsnap = malloc(k->size ? k->size : 1))) {
+        memcpy(I->gsnap, k->bytes, k->size);
+        retain_all(k, I->gsnap);
+    }
+    if (I->gsnap) swap(k, I->gsnap);
+}
+
+static void globals_out(sinst *I, const vcap *k)
+{
+    if (I->gsnap) swap(k, I->gsnap);
+    cm7_globals_unlock();
+}
+
+static void share_in(sinst *I, void *cap)
+{
+    vcap *k = cap;
+    if (k->n && k->ro) globals_in(I, k);
+}
+
+static void share_out(sinst *I, void *cap)
+{
+    vcap *k = cap;
+    if (k->n && k->ro) globals_out(I, k);
+}
+
 static void enter(sinst *I, void *cap)
 {
     vcap *k = cap;
@@ -280,23 +343,13 @@ static void enter(sinst *I, void *cap)
         if (!I->rand_state) I->rand_state = k->seed ? k->seed : 1;
         cm7_rand_cur = &I->rand_state;
     }
-    if (k->n) {
-        cm7_globals_lock();
-        if (!I->gsnap && (I->gsnap = malloc(k->size ? k->size : 1))) {
-            memcpy(I->gsnap, k->bytes, k->size);
-            retain_all(k, I->gsnap);
-        }
-        if (I->gsnap) swap(k, I->gsnap);
-    }
+    if (k->n && !k->ro) globals_in(I, k);
 }
 
 static void leave(sinst *I, void *cap)
 {
     vcap *k = cap;
-    if (k->n) {
-        if (I->gsnap) swap(k, I->gsnap);
-        cm7_globals_unlock();
-    }
+    if (k->n && !k->ro) globals_out(I, k);
     cm7_rand_cur = NULL;
     audio_voice_bpm = 0;
     /* a voice that failed on this thread stops the render, with its reason */
@@ -317,6 +370,6 @@ static void inst_done(sinst *I, void *cap)
     }
 }
 
-static const voice_hooks hooks = { capture, release, enter, leave, inst_done, yield, resume };
+static const voice_hooks hooks = { capture, release, enter, leave, inst_done, yield, resume, share_in, share_out };
 
 void cm7_voices_install(void) { audio_voice_hooks = &hooks; }

@@ -207,9 +207,10 @@ static void batch_unref(pbatch *b)
 static struct {
     pthread_mutex_t m;
     pthread_cond_t  cv;
+    pthread_cond_t  help;                     /* readers waiting on a busy instance: work came, or a run ended */
     ptask *head, *tail;
     int    threads;
-} pool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, 0 };
+} pool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, 0 };
 
 static void produce(sinst *I, int64_t upto);
 
@@ -252,13 +253,23 @@ static void *pool_main(void *arg)
     return NULL;
 }
 
+/* Threads that render, counting the one that asks for the sound. Two by
+ * default, whatever the machine has: a song plays on a 15-year-old dual
+ * core, and leaves the rest of a newer machine to everything else running.
+ * Set before the first render (cm7 --threads, CM7_THREADS) to use more. */
+static int render_threads = 2;
+
+void audio_set_render_threads(int n)
+{
+    if (n > 0) render_threads = n > 64 ? 64 : n;
+}
+
 static pthread_once_t pool_once = PTHREAD_ONCE_INIT;
 static void pool_start(void)
 {
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    long n = render_threads;
     const char *env = getenv("CM7_THREADS");
-    if (env && atoi(env) > 0) n = atoi(env);
-    if (n > 64) n = 64;
+    if (env && atoi(env) > 0) n = atoi(env) > 64 ? 64 : atoi(env);
     for (long i = 0; i + 1 < n; i++) {               /* the reader's thread works too */
         pthread_t th;
         pthread_attr_t a;
@@ -318,6 +329,7 @@ void pool_for(int n, void (*fn)(void *ctx, int i), void *ctx)
         if (!pool.tail) pool.tail = t;
     }
     pthread_cond_broadcast(&pool.cv);
+    pthread_cond_broadcast(&pool.help);
     pthread_mutex_unlock(&pool.m);
     batch_work(b);
     pthread_mutex_lock(&b->m);
@@ -525,13 +537,40 @@ static void trim(sinst *I)
 
 static void fail(sinst *I) { atomic_store(&I->S->failed, true); }
 
+/* A reader found I being rendered by someone else (I->m held). Rather than
+ * sleep, it takes a share of any pool_for that is waiting for hands (often
+ * that very render's notes), else sleeps until there is some or a run
+ * ends. Returns with I->m held again; the caller looks at I afresh. */
+static void help_while_busy(sinst *I)
+{
+    pthread_mutex_lock(&pool.m);              /* before letting go of I: its end can't be missed */
+    pthread_mutex_unlock(&I->m);
+    ptask *t = pool.head;
+    if (t && t->b) {
+        pool.head = t->next;
+        if (!pool.head) pool.tail = NULL;
+        pthread_mutex_unlock(&pool.m);
+        batch_work(t->b);
+        batch_unref(t->b);
+        free(t);
+    } else {
+        pthread_cond_wait(&pool.help, &pool.m);
+        pthread_mutex_unlock(&pool.m);
+    }
+    pthread_mutex_lock(&I->m);
+}
+
 /* Produce frames until `upto` (or the end). */
 static void produce(sinst *I, int64_t upto)
 {
     pthread_mutex_lock(&I->m);
     for (;;) {
         if (I->pos >= upto || (I->end >= 0 && I->pos >= I->end) || atomic_load(&I->S->failed)) break;
-        if (I->busy) { pthread_cond_wait(&I->cv, &I->m); continue; }
+        if (I->busy) {
+            if (in_pool) pthread_cond_wait(&I->cv, &I->m);
+            else help_while_busy(I);
+            continue;
+        }
         /* a stream's timeline: only frames nothing more can be added to */
         int64_t lim = I->n->ops->avail && !I->n->mat_done ? I->n->ops->avail(I) : INT64_MAX;
         if (I->pos >= lim) {
@@ -583,6 +622,9 @@ static void produce(sinst *I, int64_t upto)
         I->pos = from + n;
         I->busy = false;
         pthread_cond_broadcast(&I->cv);
+        pthread_mutex_lock(&pool.m);              /* readers helping elsewhere: look again */
+        pthread_cond_broadcast(&pool.help);
+        pthread_mutex_unlock(&pool.m);
     }
     pthread_mutex_unlock(&I->m);
 }

@@ -107,6 +107,9 @@ double audio_bpm_now(void);
 const char *audio_render_error(void);
 /* Let this (rendering) thread yield to the rest of the program. */
 void audio_render_thread_priority(void);
+/* How many threads render (counting the one asking for the sound): 2 unless
+ * set, before the first render. The output is the same for any number. */
+void audio_set_render_threads(int n);
 
 /* ---- streams: play a timeline while it renders ---------------------- *
  * Sounds are added at frame positions and the mix is read from the start,

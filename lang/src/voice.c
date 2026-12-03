@@ -639,7 +639,10 @@ static void instr_run_parallel(sinst *I, instr_st *st, float *L, float *R, uint3
         j.buf = malloc((size_t)st->nactive * 2 * n * sizeof *j.buf);
         j.alive = malloc(st->nactive * sizeof *j.alive);
         if (!j.buf || !j.alive) { free(j.buf); free(j.alive); sinst_fail(I, "out of memory"); return; }
+        bool share = audio_voice_hooks && audio_voice_hooks->share_in;
+        if (share) audio_voice_hooks->share_in(I, p->cap);
         pool_for((int)st->nactive, instr_note_job, &j);
+        if (share) audio_voice_hooks->share_out(I, p->cap);
         uint32_t keep = 0;
         for (uint32_t k = 0; k < st->nactive; k++) {
             const float *bl = j.buf + (size_t)k * 2 * n, *br = bl + n;

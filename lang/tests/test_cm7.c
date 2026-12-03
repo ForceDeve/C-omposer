@@ -167,6 +167,56 @@ static void test_sound(void)
     cm7_free(p);
 }
 
+/* Voices that only read globals play their notes at the same time; any
+ * way of writing one (=, ++, +=, a field, an element, a pointer to it,
+ * in a function the voice calls) keeps them one at a time, in order. */
+static void test_voice_globals(void)
+{
+    const char *src =
+        "float table[2] = { 0.25, 0.5 };\n"
+        "int count; int gi = 1; float gs[3]; float arr[4]; float esc[2];\n"
+        "typedef struct { float a; } box; box gb;\n"
+        "void bump(void) { count += 1; }\n"
+        "void fill(float *x) { x[0] = 1; }\n"
+        "float reader(voice v)   { float loc[2]; loc[gi] = table[v->index & 1]; return loc[gi]; }\n"
+        "float incr(voice v)     { count++; return 0; }\n"
+        "float field(voice v)    { gb.a = 1; return 0; }\n"
+        "float element(voice v)  { arr[v->index & 3] = 1; return 0; }\n"
+        "float pointer(voice v)  { fill(esc); return 0; }\n"
+        "float callee(voice v)   { bump(); return 0; }\n"
+        "float op(voice v)       { gs[1] *= 2; return 0; }\n"
+        "part four(void) { part p = part_new(1b); for (int i = 0; i < 4; i++) part_note(&p, 0, 1b, A4); return p; }\n"
+        "sound song(void) {\n"
+        "    sound s = synth(reader, four());\n"
+        "    table[0] = 9; table[1] = 9;           /* after synth(): the voice keeps what it saw */\n"
+        "    return s;\n"
+        "}\n"
+        "sound writers(void) {\n"
+        "    sound s = synth(incr, four()); s = mix(s, synth(field, four())); s = mix(s, synth(element, four()));\n"
+        "    s = mix(s, synth(pointer, four())); s = mix(s, synth(callee, four())); return mix(s, synth(op, four()));\n"
+        "}\n";
+    cm7_program *p = cm7_compile(src, "t.cm7");
+    CHECK(cm7_ok(p), "globals program: %s", cm7_errors(p));
+    if (!cm7_ok(p)) { cm7_free(p); return; }
+    sound s;
+    if (cm7_render(p, "song", &s)) {
+        /* two notes play 0.25 and two 0.5, all at once: 1.5 once the filter settles */
+        float mid = s.l[s.frames / 2];
+        CHECK(fabsf(mid - 1.5f) < 1e-3f, "read-only voice, 4 notes at once: %g, want 1.5", mid);
+        sound_free(&s);
+    } else CHECK(0, "render song: %s", cm7_last_error(p));
+    if (cm7_render(p, "writers", &s)) sound_free(&s);
+    else CHECK(0, "render writers: %s", cm7_last_error(p));
+    Func *f = program_find(p, "reader");
+    CHECK(f && f->vg_ro, "reader only reads its globals");
+    const char *w[] = { "incr", "field", "element", "pointer", "callee", "op" };
+    for (int i = 0; i < 6; i++) {
+        f = program_find(p, w[i]);
+        CHECK(f && f->vg_state == 2 && !f->vg_ro, "%s writes a global: its notes must play in turn", w[i]);
+    }
+    cm7_free(p);
+}
+
 /* GTK puts the editor in the user's locale; Romanian writes 0,5 */
 static void test_locale(void)
 {
@@ -188,6 +238,7 @@ int main(void)
     test_safety();
     test_layouts();
     test_sound();
+    test_voice_globals();
     printf("%d/%d checks passed\n", checks - failures, checks);
     return failures ? 1 : 0;
 }

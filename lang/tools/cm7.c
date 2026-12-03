@@ -11,6 +11,8 @@
  *                                   the same song gives the same hash on
  *                                   any x86-64 machine (writes no file
  *                                   unless -o is given too)
+ *   cm7 song.cm7 --threads 4        render on 4 threads instead of 2 (a
+ *                                   long export; the sound is the same)
  *
  * Self-contained: Cm7's own front end checks the song and its interpreter
  * runs it. No C compiler is needed. (--gcc uses the old route through gcc.)
@@ -42,7 +44,7 @@ static char *read_file(const char *path)
 
 static int usage(void)
 {
-    fprintf(stderr, "usage: cm7 <song.cm7> [-o out.mp3] [--call function] [--loop-count n] [--check] [--list] [--hash]\n");
+    fprintf(stderr, "usage: cm7 <song.cm7> [-o out.mp3] [--call function] [--loop-count n] [--check] [--list] [--hash] [--threads n]\n");
     return 2;
 }
 
@@ -99,6 +101,11 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--check")) check = 1;
         else if (!strcmp(argv[i], "--gcc")) gcc = 1;
         else if (!strcmp(argv[i], "--hash")) hash = 1;
+        else if (!strcmp(argv[i], "--threads") && i + 1 < argc) {
+            int t = atoi(argv[++i]);
+            if (t < 1) return usage();
+            audio_set_render_threads(t);
+        }
         else if (argv[i][0] == '-') return usage();
         else in = argv[i];
     }
