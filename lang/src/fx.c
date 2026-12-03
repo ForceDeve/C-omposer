@@ -6,6 +6,7 @@
  * a render, and it processes its input in order, a run of frames at a time.
  * Eager calls (the C API) build the node and render it at once.
  */
+#include "cm7math.h"
 #include "stream.h"
 
 #include <stdlib.h>
@@ -113,7 +114,7 @@ static bool reverb_start(sinst *I, void *vst)
     for (int i = 0; i < 8; i++) {
         st->len[i] = rv_base_ms[i] * (0.45f + 1.1f * size) * 0.001f * rate;
         ok &= dl_init(&st->line[i], (uint32_t)st->len[i] + 16);
-        st->fb[i] = powf(10.0f, -3.0f * st->len[i] / (decay * rate));    /* -60 dB after `decay` */
+        st->fb[i] = cm7_powf(10.0f, -3.0f * st->len[i] / (decay * rate));    /* -60 dB after `decay` */
     }
     for (int i = 0; i < 4; i++) ok &= dl_init(&st->diff[i], (uint32_t)(rv_diff_ms[i] * 0.001f * rate * (0.5f + size)) + 2);
     st->damp = clampf(p->f[2], 0, 0.95f);
@@ -152,7 +153,7 @@ static inline void reverb_tick(reverb_st *st, float in, float *wl, float *wr)
     st->lfo += st->lfo_inc;
     if (st->lfo > 2 * (float)M_PI) st->lfo -= 2 * (float)M_PI;
     for (int i = 0; i < 8; i++) {
-        float mod = i == 1 ? sinf(st->lfo) * 6.0f : i == 6 ? cosf(st->lfo * 0.83f) * 5.0f : 0.0f;
+        float mod = i == 1 ? cm7_sinf(st->lfo) * 6.0f : i == 6 ? cm7_cosf(st->lfo * 0.83f) * 5.0f : 0.0f;
         float y = dl_read(&st->line[i], st->len[i] + mod);
         st->lp[i] = y + damp * (st->lp[i] - y);                     /* damping */
         o[i] = st->lp[i];
@@ -210,7 +211,7 @@ typedef struct {
 static bool shimmer_start(sinst *I, void *vst)
 {
     shimmer_st *st = vst;
-    st->a = expf(-2.0f * (float)M_PI * 5000.0f / audio.rate);      /* the climbing octaves stay smooth */
+    st->a = cm7_expf(-2.0f * (float)M_PI * 5000.0f / audio.rate);      /* the climbing octaves stay smooth */
     return reverb_start(I, &st->rv);
 }
 
@@ -237,14 +238,14 @@ static void shimmer_run(sinst *I, void *vst, float *L, float *R, uint32_t frames
             uint32_t i0 = (uint32_t)rp;
             float f = rp - (float)i0;
             float a = st->buf[i0 % SHIM_BUF], b = st->buf[(i0 + 1) % SHIM_BUF];
-            float w = sinf((float)M_PI * q);
+            float w = cm7_sinf((float)M_PI * q);
             sh += (a + f * (b - a)) * w * w;
         }
         st->pos = (st->pos + 1) % SHIM_BUF;
         st->phase += 1.0f / SHIM_WIN;
         if (st->phase >= 1.0f) st->phase -= 1.0f;
         st->lp = sh + st->a * (st->lp - sh);
-        st->fb = tanhf(st->lp);                    /* what climbs back in stays bounded */
+        st->fb = cm7_tanhf(st->lp);                    /* what climbs back in stays bounded */
         L[n] = L[n] * (1.0f - mix) + wl * 0.5f * mix;
         R[n] = R[n] * (1.0f - mix) + wr * 0.5f * mix;
     }
@@ -334,7 +335,7 @@ sound fx_delay(sound s, uint32_t time_ticks, float feedback, float tone, float m
     mix = clampf(mix, 0, 1);
     float t = (float)ticks_to_seconds(time_ticks);
     if (t < 0.001f) return s;
-    float repeats = feedback > 0.001f ? logf(0.001f) / logf(feedback) : 1.0f;
+    float repeats = feedback > 0.001f ? cm7_logf(0.001f) / cm7_logf(feedback) : 1.0f;
     fx_par *p = par_new(FX_DELAY);
     if (!p) return s;
     p->extra = (uint32_t)(fminf(t * (repeats + 1), 20.0f) * audio.rate);
@@ -342,7 +343,7 @@ sound fx_delay(sound s, uint32_t time_ticks, float feedback, float tone, float m
     float fc = 800.0f + 14000.0f * clampf(tone, 0, 1);
     p->f[0] = feedback;
     p->f[1] = mix;
-    p->f[2] = expf(-2.0f * (float)M_PI * fc / audio.rate);
+    p->f[2] = cm7_expf(-2.0f * (float)M_PI * fc / audio.rate);
     p->b = ping_pong;
     return fx_node(s, &delay_ops, p);
 }
@@ -375,8 +376,8 @@ static void chorus_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
         float wl = 0, wr = 0;
         for (int v = 0; v < 2; v++) {   /* two voices per side, quadrature across sides */
             float o = v * (float)M_PI;
-            wl += dl_read(&st->dl, base + depth * 0.5f * (1 + sinf(st->ph + o)));
-            wr += dl_read(&st->dr, base + depth * 0.5f * (1 + sinf(st->ph + o + (float)M_PI / 2)));
+            wl += dl_read(&st->dl, base + depth * 0.5f * (1 + cm7_sinf(st->ph + o)));
+            wr += dl_read(&st->dr, base + depth * 0.5f * (1 + cm7_sinf(st->ph + o + (float)M_PI / 2)));
         }
         st->ph += inc;
         if (st->ph > 2 * (float)M_PI) st->ph -= 2 * (float)M_PI;
@@ -408,7 +409,7 @@ sound fx_chorus(sound s, float rate_hz, float depth_ms, float mix)
 static inline double log_cosh(double x)
 {
     double a = fabs(x);
-    return a > 20 ? a - 0.69314718055994531 : log(cosh(x));
+    return a > 20 ? a - 0.69314718055994531 : cm7_log(cm7_cosh(x));
 }
 
 typedef struct { double x1[2], F1[2]; float z[2]; } drive_st;
@@ -426,7 +427,7 @@ static void drive_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
         for (uint32_t n = 0; n < frames; n++) {
             double x = ch[c][n] * g;
             double F = log_cosh(x);
-            double y = fabs(x - x1) > 1e-5 ? (F - F1) / (x - x1) : tanh(0.5 * (x + x1));
+            double y = fabs(x - x1) > 1e-5 ? (F - F1) / (x - x1) : cm7_tanh(0.5 * (x + x1));
             x1 = x; F1 = F;
             z = (float)y + a * (z - (float)y);
             ch[c][n] = ch[c][n] * (1 - mix) + z * comp * mix;
@@ -447,7 +448,7 @@ sound fx_drive(sound s, float drive_db, float tone, float mix)
     p->f[0] = g;
     p->f[1] = 1.0f / sqrtf(g);
     float fc = 1500.0f + 16000.0f * clampf(tone, 0, 1);
-    p->f[2] = expf(-2.0f * (float)M_PI * fc / audio.rate);
+    p->f[2] = cm7_expf(-2.0f * (float)M_PI * fc / audio.rate);
     p->f[3] = clampf(mix, 0, 1);
     return fx_node(s, &drive_ops, p);
 }
@@ -485,9 +486,9 @@ sound fx_eq(sound s, eq_kind kind, float freq, float gain_db, float q)
 {
     if (empty(&s)) return s;
     double w = 2 * M_PI * clampf(freq, 10, audio.rate * 0.49f) / audio.rate;
-    double cw = cos(w), sw = sin(w);
+    double cw = cm7_cos(w), sw = cm7_sin(w);
     if (q <= 0) q = 0.707f;
-    double alpha = sw / (2 * q), A = pow(10, gain_db / 40.0);
+    double alpha = sw / (2 * q), A = cm7_pow(10, gain_db / 40.0);
     double b0, b1, b2, a0, a1, a2;
     switch (kind) {
     case EQ_HIGHPASS: b0 = (1 + cw) / 2; b1 = -(1 + cw); b2 = b0; a0 = 1 + alpha; a1 = -2 * cw; a2 = 1 - alpha; break;
@@ -532,7 +533,7 @@ static void compress_run(sinst *I, void *vst, float *L, float *R, uint32_t frame
     float gr = st->gr;                              /* gain reduction in dB (>= 0) */
     for (uint32_t n = 0; n < frames; n++) {
         float peak = fmaxf(fabsf(L[n]), fabsf(R[n]));
-        float lvl = 20.0f * log10f(peak + 1e-9f);
+        float lvl = 20.0f * cm7_log10f(peak + 1e-9f);
         float over = lvl - threshold_db, want;
         if (over <= -knee / 2)     want = 0;
         else if (over >= knee / 2) want = over * (1 - 1 / ratio);
@@ -573,7 +574,7 @@ static void pump_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
         uint64_t n = (uint64_t)I->pos + i;
         float t = (float)(uint32_t)(n % period);
         float g = t < dip ? 1.0f - depth * (t / dip)
-                          : 1.0f - depth * expf(-4.0f * (t - dip) / rel);
+                          : 1.0f - depth * cm7_expf(-4.0f * (t - dip) / rel);
         L[i] *= g; R[i] *= g;
     }
     fx_end(I);
@@ -610,8 +611,8 @@ void fx_tables_init(void)
         double fr = (ph + 1) / 4.0, sum = 0;
         for (int k = 0; k < 8; k++) {
             double x = (k - 3) - fr;                    /* taps at i-3 .. i+4 */
-            double sinc = sin(M_PI * x) / (M_PI * x);
-            double w = 0.5 + 0.5 * cos(M_PI * x / 4.5);  /* Hann over the span */
+            double sinc = cm7_sin(M_PI * x) / (M_PI * x);
+            double w = 0.5 + 0.5 * cm7_cos(M_PI * x / 4.5);  /* Hann over the span */
             tp_coef[ph][k] = (float)(sinc * w);
             sum += tp_coef[ph][k];
         }

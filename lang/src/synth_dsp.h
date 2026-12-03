@@ -6,6 +6,7 @@
  */
 #pragma once
 
+#include "cm7math.h"
 #include "audio_internal.h"
 
 #include <stdbool.h>
@@ -28,7 +29,7 @@ static inline void env_init(env_state *e, const envelope *p, float rate)
     /* attack aims at 1.3 and stops at 1.0, like an analog envelope:
      * reaching 1.0 takes ln(1.3/0.3) = 1.466 time constants */
     float a = p->attack < 0.0005f ? 0.0005f : p->attack;
-    e->ca = expf(-1.4663371f / (a * rate));
+    e->ca = cm7_expf(-1.4663371f / (a * rate));
     e->cd = env_coef(p->decay, rate);
     e->cr = env_coef(p->release, rate);
     e->sustain = clampf(p->sustain, 0, 1);
@@ -91,7 +92,7 @@ static inline float osc_wave(int wave, double t, double dt, float pw, rng *r)
         return y + 4.0f * (float)dt * (blamp(frac(t + 0.5), dt) - blamp(t, dt));
     }
     case WAVE_SINE:
-        return sinf((float)(2.0 * M_PI * t));
+        return cm7_sinf((float)(2.0 * M_PI * t));
     case WAVE_NOISE:
         return rng_bipolar(r);
     }
@@ -112,7 +113,7 @@ static inline float ladder_tick(ladder_state *f, float x, float g, float k)
     float b = 1.0f - G;
     float S = b * (G * G * G * f->s[0] + G * G * f->s[1] + G * f->s[2] + f->s[3]);
     float u = (x * (1.0f + 0.45f * k) - k * S) / (1.0f + k * G * G * G * G);
-    u = tanhf(u);                                  /* saturating feedback */
+    u = cm7_tanhf(u);                                  /* saturating feedback */
     for (int i = 0; i < 4; i++) {
         float v = (u - f->s[i]) * G;
         float y = v + f->s[i];

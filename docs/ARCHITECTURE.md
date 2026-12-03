@@ -20,7 +20,8 @@ editor/    C-omposer: the GTK editor (links cm7_runtime for scanning/building)
 | Prelude (`play`, `beep`, `synth`, `pattern`, …) | Done: `lang/include/cm7.h` + `lang/src/prelude.c`. |
 | "Compiler" | **Not a real compiler yet.** Cm7 source is translated to C line-for-line (note literals and units only) and built with gcc against `cm7_runtime`. Anything that is valid C (plus those extras) works; anything else is a gcc error. |
 | Interpreter | **Not started.** Editor "interpreter mode" is the same gcc build, re-run on every edit (cached by text hash). |
-| `cm7` CLI | Works: `cm7 song.cm7 -o song.mp3`, `--call fn`, `--list`, `--emit-c`. |
+| `cm7` CLI | Works: `cm7 song.cm7 -o song.mp3`, `--call fn`, `--list`, `--emit-c`, `--hash`. |
+| Same song, same samples | Done: Cm7's own maths (`lang/src/cm7math.c`) replaces libm's sin, exp, pow, tanh …, so any x86-64 machine renders the same bits (`cm7 --hash` to compare). Tested against glibc (`test_math`, ≤ 2 ulp) and by ear-proof null test (`lang/tools/null_test.py`, below −120 dB); as fast as glibc. |
 | Editor | Highlighting, completion, parameter hints, ▶ per function, `//viz` waveform panels, projects sidebar, themes, templates, visualizer backgrounds. |
 | Live audio output | None: everything renders to a file and plays it via `pw-play`/`paplay`/`aplay`. |
 

@@ -3,6 +3,7 @@
 add_library(cm7_runtime STATIC
         src/music.c
         src/music_math.c
+        src/cm7math.c
         src/audio_core.c
         src/stream.c
         src/synth.c
@@ -54,6 +55,15 @@ add_executable(test_music tests/test_music.c)
 target_link_libraries(test_music PRIVATE cm7_runtime)
 target_compile_options(test_music PRIVATE -Wall -Wextra)
 add_test(NAME music COMMAND test_music)
+
+add_executable(test_math tests/test_math.c)
+target_link_libraries(test_math PRIVATE cm7_runtime m)
+target_compile_options(test_math PRIVATE -Wall -Wextra -O2)
+add_test(NAME math COMMAND test_math)
+# the prelude's maths must bind to cm7math (by name, at run time, so the
+# linker can't catch a slip back to libm)
+add_test(NAME prelude_maths COMMAND sh -c
+    "! grep -nE 'extern \"(sin|cos|tan|asin|acos|atan|atan2|sinh|cosh|tanh|exp|exp2|expm1|log|log2|log10|pow|cbrt|hypot)f?\"' '${CMAKE_CURRENT_SOURCE_DIR}/lib/prelude.cm7'")
 
 add_executable(test_audio tests/test_audio.c)
 target_link_libraries(test_audio PRIVATE cm7_runtime)

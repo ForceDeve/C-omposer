@@ -2,6 +2,7 @@
  * audio_core.c — sound and part values, the song timeline, file I/O.
  */
 #define _POSIX_C_SOURCE 200809L
+#include "cm7math.h"
 #include "audio_internal.h"
 #include "stream.h"
 
@@ -291,8 +292,8 @@ sound sound_pan(sound s, float pan)
 {
     /* balance law: the far side is attenuated, the near side kept */
     pan = clampf(pan, -1, 1);
-    float gl = pan > 0 ? cosf(pan * (float)M_PI / 2) : 1.0f;
-    float gr = pan < 0 ? cosf(-pan * (float)M_PI / 2) : 1.0f;
+    float gl = pan > 0 ? cm7_cosf(pan * (float)M_PI / 2) : 1.0f;
+    float gr = pan < 0 ? cm7_cosf(-pan * (float)M_PI / 2) : 1.0f;
     if (use_nodes(&s, NULL)) return is_empty(&s) ? s : lazy_scale(s, gl, gr);
     for (uint32_t i = 0; i < s.frames; i++) { s.l[i] *= gl; s.r[i] *= gr; }
     return s;
@@ -320,7 +321,7 @@ sound sound_reverse(sound s)
 sound sound_pitch(sound s, float semitones)
 {
     if (s.node && !sound_materialize(&s)) return s;
-    double speed = pow(2.0, semitones / 12.0);
+    double speed = cm7_pow(2.0, semitones / 12.0);
     uint32_t nl, nr;
     float *l = resample_channel(s.l, s.frames, speed, &nl);
     float *r = resample_channel(s.r, s.frames, speed, &nr);
@@ -568,7 +569,7 @@ int song_export(song *s, const char *path)
     sound m = s->mix;
     s->mix = (sound){ 0 };
     /* DC filter (one-pole high-pass at ~5 Hz), then the limiter */
-    float a = expf(-2.0f * (float)M_PI * 5.0f / audio.rate);
+    float a = cm7_expf(-2.0f * (float)M_PI * 5.0f / audio.rate);
     float xl = 0, yl = 0, xr = 0, yr = 0;
     for (uint32_t i = 0; i < m.frames; i++) {
         float l = m.l[i], r = m.r[i];

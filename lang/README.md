@@ -66,7 +66,9 @@ Every song gets: `play(sound)`, `layer`, `rest(ticks)`, `tempo(bpm)`, `beep(note
 
 Language extras are translated to C on the same lines (`src/source.c`): note literals `C4 F#3 Bb2` → MIDI numbers, `1b` → `BEATS(1)`, `2bars` → `BARS(2)`, `250ms` → `MS(250)`, `2s` → `SECONDS(2)`, `120bpm` → `120`.
 
-`cm7` (`tools/cm7.c`) builds a song: `cm7 song.cm7 -o song.mp3`, `--call fn`, `--list`, `--emit-c`.
+`cm7` (`tools/cm7.c`) builds a song: `cm7 song.cm7 -o song.mp3`, `--call fn`, `--list`, `--emit-c`, `--hash` (a fingerprint of the rendered samples; the same song gives the same hash on any x86-64 machine).
+
+Maths is Cm7's own (`src/cm7math.c`, `include/cm7math.h`): sin, exp, pow, tanh ... built only from + − × ÷ √, which IEEE 754 rounds identically everywhere, and compiled with `-ffp-contract=off`, so no machine or C library changes a sample. Within 2 ulp of glibc (`test_math`), inaudible against it (`tools/null_test.py`: below −120 dB), and as fast. Tables come from `tools/gen_cm7math_tables.py`.
 
 ## Program structure
 

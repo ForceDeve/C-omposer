@@ -12,6 +12,7 @@
  * Voices run at 2 x audio.rate and come back down through the same
  * half-band filter as the stock synth.
  */
+#include "cm7math.h"
 #include "synth_dsp.h"
 #include "voice.h"
 #include "stream.h"
@@ -190,11 +191,11 @@ float glide(float seconds)
     struct voice_slot *s = take(SLOT_GLIDE, &fresh);
     if (!s) return 0;
     if (fresh) {
-        s->u.glide.oct = cur->from_hz > 0 && cur->hz > 0 ? log2f(cur->from_hz / cur->hz) : 0.0f;
+        s->u.glide.oct = cur->from_hz > 0 && cur->hz > 0 ? cm7_log2f(cur->from_hz / cur->hz) : 0.0f;
         s->u.glide.coef = seconds > 0 ? env_coef(seconds, cur->rate) : 0.0f;
     }
     s->u.glide.oct *= s->u.glide.coef;
-    return cur->hz * exp2f(s->u.glide.oct);
+    return cur->hz * cm7_exp2f(s->u.glide.oct);
 }
 
 float slew(float x, float seconds)
@@ -216,7 +217,7 @@ float slew(float x, float seconds)
 static float filter_g(float hz)
 {
     float fc = clampf(hz, 16.0f, cur->rate * 0.47f);
-    return tanf((float)M_PI * fc / cur->rate);
+    return cm7_tanf((float)M_PI * fc / cur->rate);
 }
 
 float voice_svf_f(float x, float hz, float res, int kind)
@@ -254,7 +255,7 @@ stereo voice_ladder_s(stereo x, float hz, float res)
 float voice_drive_f(float x, float amount)
 {
     float d = 1.0f + 9.0f * clampf(amount, 0, 1);
-    return tanhf(x * d) / sqrtf(d);
+    return cm7_tanhf(x * d) / sqrtf(d);
 }
 
 stereo voice_drive_s(stereo x, float amount) { return (stereo){ voice_drive_f(x.l, amount), voice_drive_f(x.r, amount) }; }
@@ -262,7 +263,7 @@ stereo voice_drive_s(stereo x, float amount) { return (stereo){ voice_drive_f(x.
 float voice_fold_f(float x, float amount)
 {
     /* sine folder: gentle at 0, folds over and over as amount goes to 1 */
-    return sinf(x * (1.0f + 6.0f * clampf(amount, 0, 1)) * (float)M_PI * 0.5f);
+    return cm7_sinf(x * (1.0f + 6.0f * clampf(amount, 0, 1)) * (float)M_PI * 0.5f);
 }
 
 stereo voice_fold_s(stereo x, float amount) { return (stereo){ voice_fold_f(x.l, amount), voice_fold_f(x.r, amount) }; }
@@ -382,7 +383,7 @@ float onepole(float x, float hz)
     struct voice_slot *s = take(SLOT_ONEPOLE, &fresh);
     if (!s) return 0;
     float p;
-    if (!coef_hit(s, hz, cur->rate, &p)) p = coef_keep(s, expf(-2.0f * (float)M_PI * clampf(hz, 1.0f, cur->rate * 0.49f) / cur->rate));
+    if (!coef_hit(s, hz, cur->rate, &p)) p = coef_keep(s, cm7_expf(-2.0f * (float)M_PI * clampf(hz, 1.0f, cur->rate * 0.49f) / cur->rate));
     s->u.op.y = x + p * (s->u.op.y - x);
     return s->u.op.y;
 }
@@ -390,7 +391,7 @@ float onepole(float x, float hz)
 stereo pan(float x, float where)
 {
     float ang = (clampf(where, -1, 1) + 1.0f) * (float)M_PI / 4.0f;
-    return (stereo){ x * cosf(ang) * (float)M_SQRT2, x * sinf(ang) * (float)M_SQRT2 };
+    return (stereo){ x * cm7_cosf(ang) * (float)M_SQRT2, x * cm7_sinf(ang) * (float)M_SQRT2 };
 }
 
 /* ------------------------------------------------------------------ */

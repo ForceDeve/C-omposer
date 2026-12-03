@@ -11,6 +11,7 @@
  *   - envelopes are exponential with an analog-style attack overshoot
  *   - unison voices start at random phases and slowly drift
  */
+#include "cm7math.h"
 #include "synth_dsp.h"
 #include "stream.h"
 
@@ -28,7 +29,7 @@ void hb_init(void)
     for (int n = 0; n < HB_TAPS; n++) {
         int m = n - HB_TAPS / 2;
         double x = m / 2.0;
-        double sinc = m == 0 ? 1.0 : sin(M_PI * x) / (M_PI * x);
+        double sinc = m == 0 ? 1.0 : cm7_sin(M_PI * x) / (M_PI * x);
         double r = (double)m / (HB_TAPS / 2);
         double i0a = 1, t = 1, i0b = 1, u = 1, a = beta * sqrt(1 - r * r);
         for (int k = 1; k < 25; k++) {
@@ -53,12 +54,12 @@ void osc_voice_init(osc_voice *v, const osc_params *p, rng *r)
     for (int i = 0; i < v->n; i++) {
         float pos = v->n > 1 ? (float)i / (v->n - 1) * 2.0f - 1.0f : 0.0f;   /* -1..1 */
         float cents = p->semitones * 100.0f + p->cents + pos * p->unison_detune * 0.5f;
-        v->ratio[i] = pow(2.0, cents / 1200.0);
+        v->ratio[i] = cm7_pow(2.0, cents / 1200.0);
         v->phase[i] = v->n > 1 ? rng_float(r) : 0.0;
         float pan = pos * clampf(p->unison_width, 0, 1);
         float ang = (pan + 1.0f) * (float)M_PI / 4.0f;               /* equal power */
-        v->gl[i] = cosf(ang) * norm * (float)M_SQRT2;
-        v->gr[i] = sinf(ang) * norm * (float)M_SQRT2;
+        v->gl[i] = cm7_cosf(ang) * norm * (float)M_SQRT2;
+        v->gr[i] = cm7_sinf(ang) * norm * (float)M_SQRT2;
     }
 }
 
@@ -77,19 +78,19 @@ void patch_voice_init(patch_voice_state *v, const synth_patch *p, note pitch, ui
     float amp_vel = 1.0f - p->velocity_to_amp + p->velocity_to_amp * v->vel * v->vel;
     v->base_gain = db_to_gain(p->gain) * amp_vel * 0.5f;
     float pan = clampf(p->pan, -1, 1);
-    v->pan_l = cosf((pan + 1) * (float)M_PI / 4) * (float)M_SQRT2;
-    v->pan_r = sinf((pan + 1) * (float)M_PI / 4) * (float)M_SQRT2;
+    v->pan_l = cm7_cosf((pan + 1) * (float)M_PI / 4) * (float)M_SQRT2;
+    v->pan_r = cm7_sinf((pan + 1) * (float)M_PI / 4) * (float)M_SQRT2;
 
     for (int o = 0; o < 2; o++) osc_voice_init(&v->ov[o], &p->osc[o], &v->r);
 
     env_init(&v->amp, &p->amp_env, rate);
     env_init(&v->fenv, &p->filter_env, rate);
 
-    v->key_oct = p->key_track * log2f(v->hz / 261.6256f);
+    v->key_oct = p->key_track * cm7_log2f(v->hz / 261.6256f);
     v->vel_oct = p->velocity_to_filter * v->vel;
 
     /* glide: start at the previous note's pitch and slide in */
-    v->glide_oct = (p->glide > 0 && from_hz > 0) ? log2f(from_hz / v->hz) : 0.0f;
+    v->glide_oct = (p->glide > 0 && from_hz > 0) ? cm7_log2f(from_hz / v->hz) : 0.0f;
     v->glide_coef = p->glide > 0 ? env_coef(p->glide, rate) : 0.0f;
 
     /* analog drift: a static offset plus a slow wander */
@@ -107,7 +108,7 @@ void patch_voice_tick(patch_voice_state *v, const synth_patch *p, bool gate, flo
     float a = env_tick(&v->amp);
     float fe = env_tick(&v->fenv);
 
-    float lfo = sinf((float)(2.0 * M_PI * v->lfo_phase));
+    float lfo = cm7_sinf((float)(2.0 * M_PI * v->lfo_phase));
     v->lfo_phase = frac(v->lfo_phase + v->lfo_inc);
 
     if ((v->i & 4095) == 0) v->drift_target = rng_bipolar(r);
@@ -116,7 +117,7 @@ void patch_voice_tick(patch_voice_state *v, const synth_patch *p, bool gate, flo
     v->glide_oct *= v->glide_coef;
 
     float cents = v->drift_static + v->drift * p->drift + lfo * p->lfo_pitch;
-    double f = v->hz * exp2((double)v->glide_oct + cents / 1200.0);
+    double f = v->hz * cm7_exp2((double)v->glide_oct + cents / 1200.0);
 
     float pw = clampf(p->osc[0].pulse_width + lfo * p->lfo_pulse_width, 0.05f, 0.95f);
     float pw2 = clampf(p->osc[1].pulse_width + lfo * p->lfo_pulse_width, 0.05f, 0.95f);
@@ -142,7 +143,7 @@ void patch_voice_tick(patch_voice_state *v, const synth_patch *p, bool gate, flo
         ov[0].phase[u] = frac(ov[0].phase[u] + dt);
     }
     if (p->sub > 0) {
-        float s = sinf((float)(2.0 * M_PI * v->sub_phase)) * p->sub;
+        float s = cm7_sinf((float)(2.0 * M_PI * v->sub_phase)) * p->sub;
         v->sub_phase = frac(v->sub_phase + f * ov[0].ratio[0] * 0.5 / rate);
         l += s; rr += s;
     }
@@ -154,21 +155,21 @@ void patch_voice_tick(patch_voice_state *v, const synth_patch *p, bool gate, flo
     float drive = 1.0f + 4.0f * clampf(p->drive, 0, 1);
     if (p->filter != FILTER_OFF) {
         float oct = v->key_oct + v->vel_oct + fe * p->filter_env_amount + lfo * p->lfo_filter;
-        float fc = clampf(p->cutoff * exp2f(oct), 16.0f, rate * 0.47f);
-        float g = tanf((float)M_PI * fc / rate);
+        float fc = clampf(p->cutoff * cm7_exp2f(oct), 16.0f, rate * 0.47f);
+        float g = cm7_tanf((float)M_PI * fc / rate);
         if (p->filter == FILTER_LADDER) {
             float k_ladder = 4.0f * clampf(p->resonance, 0, 1);
             l = ladder_tick(&v->lad[0], l * drive * 0.5f, g, k_ladder) * 2.0f / sqrtf(drive);
             rr = ladder_tick(&v->lad[1], rr * drive * 0.5f, g, k_ladder) * 2.0f / sqrtf(drive);
         } else {
             float k_svf = 2.0f - 1.98f * clampf(p->resonance, 0, 1);
-            if (p->drive > 0) { l = tanhf(l * drive) / drive * 1.5f; rr = tanhf(rr * drive) / drive * 1.5f; }
+            if (p->drive > 0) { l = cm7_tanhf(l * drive) / drive * 1.5f; rr = cm7_tanhf(rr * drive) / drive * 1.5f; }
             l = svf_tick(&v->svf[0], l, g, k_svf, p->filter);
             rr = svf_tick(&v->svf[1], rr, g, k_svf, p->filter);
         }
     } else if (p->drive > 0) {
-        l = tanhf(l * drive) / sqrtf(drive);
-        rr = tanhf(rr * drive) / sqrtf(drive);
+        l = cm7_tanhf(l * drive) / sqrtf(drive);
+        rr = cm7_tanhf(rr * drive) / sqrtf(drive);
     }
 
     float g = a * v->base_gain;
@@ -569,13 +570,13 @@ static void hit_init(drum_hit *h, const drum_kit *k, int which, float vel, uint3
     h->which = which;
     h->n = n;
     h->r = (rng){ seed * 2246822519u + 7 };
-    h->gain = db_to_gain(k->gain) * powf(vel, 1.3f);
-    h->g_hp = tanf((float)M_PI * clampf(1500.0f + 5000.0f * k->tone, 20, rate * 0.45f) / rate);
-    h->g_hat = tanf((float)M_PI * 7500.0f / rate);
-    h->g_hat_bp = tanf((float)M_PI * clampf(9000.0f + 3000.0f * k->tone, 20, rate * 0.45f) / rate);
-    h->g_clap = tanf((float)M_PI * 1150.0f / rate);
-    h->g_rim = tanf((float)M_PI * 1700.0f / rate);
-    h->g_crash = tanf((float)M_PI * 4500.0f / rate);
+    h->gain = db_to_gain(k->gain) * cm7_powf(vel, 1.3f);
+    h->g_hp = cm7_tanf((float)M_PI * clampf(1500.0f + 5000.0f * k->tone, 20, rate * 0.45f) / rate);
+    h->g_hat = cm7_tanf((float)M_PI * 7500.0f / rate);
+    h->g_hat_bp = cm7_tanf((float)M_PI * clampf(9000.0f + 3000.0f * k->tone, 20, rate * 0.45f) / rate);
+    h->g_clap = cm7_tanf((float)M_PI * 1150.0f / rate);
+    h->g_rim = cm7_tanf((float)M_PI * 1700.0f / rate);
+    h->g_crash = cm7_tanf((float)M_PI * 4500.0f / rate);
     h->kick_drive = 1.0f + 5.0f * k->kick_drive;
 }
 
@@ -596,22 +597,22 @@ static void hit_run(drum_hit *h, const drum_kit *k, uint32_t upto, float *L, flo
             float base = which == KICK ? k->kick_tune : which == TOM_LOW ? 105.0f : 165.0f;
             float punch = which == KICK ? k->kick_punch : 0.35f;
             float decay = which == KICK ? k->kick_decay : 0.4f;
-            float f = base * (1.0f + punch * 5.0f * expf(-t / 0.028f));
+            float f = base * (1.0f + punch * 5.0f * cm7_expf(-t / 0.028f));
             phase = frac(phase + f / rate);
-            float body = sinf((float)(2.0 * M_PI * phase)) * expf(-6.9f * t / decay);
-            float click = rng_bipolar(&r) * expf(-t / 0.0018f) * 0.35f * (0.4f + k->tone);
+            float body = cm7_sinf((float)(2.0 * M_PI * phase)) * cm7_expf(-6.9f * t / decay);
+            float click = rng_bipolar(&r) * cm7_expf(-t / 0.0018f) * 0.35f * (0.4f + k->tone);
             s = body + click;
-            if (which == KICK) s = tanhf(s * kick_drive) / tanhf(kick_drive);
+            if (which == KICK) s = cm7_tanhf(s * kick_drive) / cm7_tanhf(kick_drive);
             else s *= 0.8f;
             break;
         }
         case SNARE: {
-            float f = k->snare_tune * (1.0f + 0.4f * expf(-t / 0.012f));
+            float f = k->snare_tune * (1.0f + 0.4f * cm7_expf(-t / 0.012f));
             phase = frac(phase + f / rate);
-            float body = (sinf((float)(2.0 * M_PI * phase)) + 0.45f * sinf((float)(2.0 * M_PI * phase * 1.62)))
-                         * expf(-t / 0.045f) * (1.0f - 0.5f * k->snare_snap);
+            float body = (cm7_sinf((float)(2.0 * M_PI * phase)) + 0.45f * cm7_sinf((float)(2.0 * M_PI * phase * 1.62)))
+                         * cm7_expf(-t / 0.045f) * (1.0f - 0.5f * k->snare_snap);
             float nz = svf_tick(&f1, rng_bipolar(&r), g_hp, 1.2f, FILTER_HIGHPASS);
-            nz *= expf(-6.9f * t / k->snare_decay) * k->snare_snap * 1.3f;
+            nz *= cm7_expf(-6.9f * t / k->snare_decay) * k->snare_snap * 1.3f;
             s = body * 0.8f + nz;
             break;
         }
@@ -619,9 +620,9 @@ static void hit_run(drum_hit *h, const drum_kit *k, uint32_t upto, float *L, flo
             float env = 0;
             for (int b = 0; b < 3; b++) {
                 float tb = t - b * 0.011f;
-                if (tb >= 0) env += expf(-tb / 0.0035f);
+                if (tb >= 0) env += cm7_expf(-tb / 0.0035f);
             }
-            if (t > 0.03f) env += 0.6f * expf(-6.9f * (t - 0.03f) / 0.28f);
+            if (t > 0.03f) env += 0.6f * cm7_expf(-6.9f * (t - 0.03f) / 0.28f);
             s = svf_tick(&f1, rng_bipolar(&r), g_clap, 0.7f, FILTER_BANDPASS) * env * 1.4f;
             break;
         }
@@ -630,13 +631,13 @@ static void hit_run(drum_hit *h, const drum_kit *k, uint32_t upto, float *L, flo
             float decay = which == HAT ? k->hat_decay : which == OPEN_HAT ? k->hat_decay * 6.0f : 1.8f;
             float x = svf_tick(&f1, m, which == CRASH ? g_crash : g_hat_bp, 1.0f, FILTER_BANDPASS);
             x = svf_tick(&f2, x, g_hat, 1.4f, FILTER_HIGHPASS);
-            s = x * expf(-6.9f * t / decay) * (which == CRASH ? 0.9f : 1.2f);
+            s = x * cm7_expf(-6.9f * t / decay) * (which == CRASH ? 0.9f : 1.2f);
             break;
         }
         case RIM: {
             phase = frac(phase + 1700.0 / rate);
-            s = (sinf((float)(2.0 * M_PI * phase)) * 0.6f
-                 + svf_tick(&f1, rng_bipolar(&r), g_rim, 0.8f, FILTER_BANDPASS)) * expf(-t / 0.009f);
+            s = (cm7_sinf((float)(2.0 * M_PI * phase)) * 0.6f
+                 + svf_tick(&f1, rng_bipolar(&r), g_rim, 0.8f, FILTER_BANDPASS)) * cm7_expf(-t / 0.009f);
             break;
         }
         }
@@ -762,7 +763,7 @@ sound drums_render(const drum_kit *k, const part *hits)
     p->frames = p->len ? p->len : 1;
     p->count = hits->count;
     float fc = 3000.0f + 17000.0f * k->tone;
-    p->a = expf(-2.0f * (float)M_PI * fc / audio.rate);
+    p->a = cm7_expf(-2.0f * (float)M_PI * fc / audio.rate);
     if (hits->count) {
         p->h = calloc(hits->count, sizeof *p->h);
         p->by_at = malloc(hits->count * sizeof *p->by_at);

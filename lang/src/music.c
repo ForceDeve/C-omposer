@@ -1,6 +1,7 @@
 /*
  * music.c — behaviour of the runtime music types (see music.h).
  */
+#include "cm7math.h"
 #include "music.h"
 
 #include <math.h>
@@ -22,7 +23,7 @@ const char *pitch_class_name(uint8_t pc) { return pc_names[pc % 12]; }
 
 double note_freq(note n)
 {
-    return 440.0 * pow(2.0, ((int)n - 69) / 12.0);
+    return 440.0 * cm7_pow(2.0, ((int)n - 69) / 12.0);
 }
 
 char *note_name(note n, char *buf, size_t size)
@@ -44,7 +45,7 @@ note edo_c4(uint8_t edo)
     return (note)(e == 12 ? 60 : e * (128 / e));
 }
 
-double edo_c4_freq(void) { return 440.0 * pow(2.0, -9.0 / 12.0); }
+double edo_c4_freq(void) { return 440.0 * cm7_pow(2.0, -9.0 / 12.0); }
 
 int edo_fifth(uint8_t edo)
 {
@@ -77,7 +78,7 @@ note edo_note(uint8_t edo, int fifths, int octave)
 
 double note_freq_edo(note n, uint8_t edo)
 {
-    return edo_c4_freq() * pow(2.0, ((int)n - edo_c4(edo)) / (double)edo_of(edo));
+    return edo_c4_freq() * cm7_pow(2.0, ((int)n - edo_c4(edo)) / (double)edo_of(edo));
 }
 
 /* Chain-of-fifths position spelling pitch class pc (steps above C), with
@@ -792,13 +793,13 @@ chord chord_octave(chord c, int octaves)
 int ratio_steps(int num, int den, uint8_t edo)
 {
     if (num <= 0 || den <= 0) return 0;
-    return (int)lround(edo_of(edo) * log2((double)num / den));
+    return (int)lround(edo_of(edo) * cm7_log2((double)num / den));
 }
 
 double ratio_error(int num, int den, uint8_t edo)
 {
     if (num <= 0 || den <= 0) return 0;
-    return edo_cents(ratio_steps(num, den, edo), edo) - 1200.0 * log2((double)num / den);
+    return edo_cents(ratio_steps(num, den, edo), edo) - 1200.0 * cm7_log2((double)num / den);
 }
 
 /* "4:5:6:7" (or "4 5 6 7"): at most CHORD_MAX numbers. Returns how many. */

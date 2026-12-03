@@ -373,24 +373,24 @@ sound shepard(note n, uint32_t length) { chord c; chord_add(&c, n); return shepa
 
 /* ---- maths ------------------------------------------------------- */
 
-extern float sin(float x);    extern "sin" float sinf(float x);
-extern float cos(float x);    extern "cos" float cosf(float x);
-extern float tan(float x);    extern "tan" float tanf(float x);
-extern float asin(float x);   extern "asin" float asinf(float x);
-extern float acos(float x);   extern "acos" float acosf(float x);
-extern float atan(float x);   extern "atan" float atanf(float x);
-extern float atan2(float y, float x); extern "atan2" float atan2f(float y, float x);
-extern float sinh(float x);   extern float cosh(float x);
-extern float tanh(float x);   extern "tanh" float tanhf(float x);
-extern float exp(float x);    extern "exp" float expf(float x);
-extern float exp2(float x);   extern "exp2" float exp2f(float x);
-extern float log(float x);    extern "log" float logf(float x);
-extern float log2(float x);   extern "log2" float log2f(float x);
-extern float log10(float x);  extern "log10" float log10f(float x);
-extern float pow(float x, float y); extern "pow" float powf(float x, float y);
+extern "cm7_sin" float sin(float x);    extern "cm7_sin" float sinf(float x);
+extern "cm7_cos" float cos(float x);    extern "cm7_cos" float cosf(float x);
+extern "cm7_tan" float tan(float x);    extern "cm7_tan" float tanf(float x);
+extern "cm7_asin" float asin(float x);   extern "cm7_asin" float asinf(float x);
+extern "cm7_acos" float acos(float x);   extern "cm7_acos" float acosf(float x);
+extern "cm7_atan" float atan(float x);   extern "cm7_atan" float atanf(float x);
+extern "cm7_atan2" float atan2(float y, float x); extern "cm7_atan2" float atan2f(float y, float x);
+extern "cm7_sinh" float sinh(float x);   extern "cm7_cosh" float cosh(float x);
+extern "cm7_tanh" float tanh(float x);   extern "cm7_tanh" float tanhf(float x);
+extern "cm7_exp" float exp(float x);    extern "cm7_exp" float expf(float x);
+extern "cm7_exp2" float exp2(float x);   extern "cm7_exp2" float exp2f(float x);
+extern "cm7_log" float log(float x);    extern "cm7_log" float logf(float x);
+extern "cm7_log2" float log2(float x);   extern "cm7_log2" float log2f(float x);
+extern "cm7_log10" float log10(float x);  extern "cm7_log10" float log10f(float x);
+extern "cm7_pow" float pow(float x, float y); extern "cm7_pow" float powf(float x, float y);
 extern float sqrt(float x);   extern "sqrt" float sqrtf(float x);
-extern float cbrt(float x);
-extern float hypot(float x, float y);
+extern "cm7_cbrt" float cbrt(float x);
+extern "cm7_hypot" float hypot(float x, float y);
 extern float floor(float x);  extern "floor" float floorf(float x);
 extern float ceil(float x);   extern "ceil" float ceilf(float x);
 extern float round(float x);  extern "round" float roundf(float x);
