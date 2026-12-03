@@ -66,8 +66,26 @@ static void slot_clear(struct voice_slot *s)
     memset(s, 0, sizeof *s);
 }
 
-/* The next slot, for a block of `kind`. *fresh: it is new (initialise it). */
-static struct voice_slot *take(int kind, bool *fresh)
+static struct voice_slot *take_slow(int kind, bool *fresh);
+
+/* The next slot, for a block of `kind`. *fresh: it is new (initialise it).
+ * Every block calls this every sample: after the first sample the slot is
+ * always there and already this block's, so that path is a few loads. */
+static inline __attribute__((always_inline)) struct voice_slot *take(int kind, bool *fresh)
+{
+    voice v = cur;
+    if (__builtin_expect(v != NULL && v->slot_at_ < v->slot_count_, 1)) {
+        struct voice_slot *s = &v->slot_[v->slot_at_];
+        if (__builtin_expect(s->kind == kind, 1)) {
+            v->slot_at_++;
+            *fresh = false;
+            return s;
+        }
+    }
+    return take_slow(kind, fresh);
+}
+
+static __attribute__((noinline)) struct voice_slot *take_slow(int kind, bool *fresh)
 {
     voice v = cur;
     if (!v) {
