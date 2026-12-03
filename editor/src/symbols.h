@@ -30,6 +30,7 @@ struct Symbol {
     char       *params;     /* functions: "(guitar *g, int s, ...)", may be NULL  */
     char       *doc;        /* the comment above the declaration (and overloads)  */
     char       *origin;     /* NULL: this document; else "<guitar>", "drums.cm7"   */
+    char       *snippet;    /* functions: what completion inserts (a `//@snippet name text` comment) */
 };
 
 typedef struct {

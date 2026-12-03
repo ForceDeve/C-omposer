@@ -156,6 +156,34 @@ int main(void)
         g_array_unref(toks);
     }
 
+    /* completing tab writes out a whole tab, six strings in standard tuning */
+    {
+        char *got = offered(ed, "#include <guitar>\nsound f(void) {\n    guitar g = electric(PICKUP_NECK);\n    ", "tab", "\n}\n");
+        struct Completion *c = composer_editor_completion(ed);
+        guint pick = G_MAXUINT;
+        for (guint i = 0; i < completion_count(c); i++) if (!strcmp(completion_label(c, i), "tab")) pick = i;
+        checks++;
+        if (pick == G_MAXUINT) { failures++; printf("FAIL: no tab to complete (offered [%s])\n", got); }
+        else {
+            completion_accept(c, pick);
+            pump();
+            GtkTextBuffer *buf = composer_editor_buffer(ed);
+            gtk_text_buffer_insert_interactive_at_cursor(buf, "&g", 2, TRUE);
+            char *text = composer_editor_get_text(ed);
+            const char *want = "    tab(&g, 0, 0.25b,\n"
+                               "        \"e|----------------|\\n\"\n"
+                               "        \"B|----------------|\\n\"\n"
+                               "        \"G|----------------|\\n\"\n"
+                               "        \"D|----------------|\\n\"\n"
+                               "        \"A|----------------|\\n\"\n"
+                               "        \"E|----------------|\");\n";
+            checks++;
+            if (!strstr(text, want)) { failures++; printf("FAIL: completing tab gave:\n%s\n", text); }
+            g_free(text);
+        }
+        g_free(got);
+    }
+
     /* picking an array field puts the cursor between [ ] */
     {
         char *got = offered(ed, "sound f(chord c) {\n    c", ".", "\n}\n");

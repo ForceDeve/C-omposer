@@ -39,6 +39,7 @@ static void symbol_free(gpointer p)
     g_free(s->params);
     g_free(s->doc);
     g_free(s->origin);
+    g_free(s->snippet);
     if (s->members)
         g_ptr_array_unref(s->members);
     g_free(s);
@@ -571,6 +572,7 @@ static void include_into(SymbolTable *table, const Included *in, gboolean hide_p
         c->params = g_strdup(s->params);
         c->doc = g_strdup(s->doc);
         c->origin = g_strdup(s->origin);
+        c->snippet = g_strdup(s->snippet);
         g_hash_table_insert(table->by_name, c->name, c);
     }
 }
@@ -714,6 +716,29 @@ static void scan_text(SymbolTable *table, const Language *lang, const char *text
 
     /* pass 2 */
     parse_declarations(&sc);
+
+    /* //@snippet name text: what completing `name` inserts. In the text, \n is a
+     * new line (indented like the first), \t one indent, \\ \" as in C, $0 the cursor */
+    for (guint i = 0; i < tokens->len; i++) {
+        const Token *t = &toks[i];
+        if (t->category != TOK_COMMENT || t->length < 12 || strncmp(text + t->start, "//@snippet ", 11)) continue;
+        const char *p = text + t->start + 11, *e = text + t->start + t->length;
+        const char *ns = p;
+        while (p < e && (g_ascii_isalnum(*p) || *p == '_')) p++;
+        char *name = g_strndup(ns, p - ns);
+        while (p < e && *p == ' ') p++;
+        GString *g = g_string_new(NULL);
+        for (; p < e; p++) {
+            if (*p == '\\' && p + 1 < e) {
+                p++;
+                g_string_append_c(g, *p == 'n' ? '\n' : *p == 't' ? '\t' : *p);
+            } else g_string_append_c(g, *p);
+        }
+        Symbol *sym = g_hash_table_lookup(table->by_name, name);
+        if (sym && sym->kind == SYM_FUNCTION && g->len) { g_free(sym->snippet); sym->snippet = g_string_free(g, FALSE); }
+        else g_string_free(g, TRUE);
+        g_free(name);
+    }
 
     g_free(sc.in_body);
     g_free(sc.match); g_free(sc.brace); g_free(sc.paren);

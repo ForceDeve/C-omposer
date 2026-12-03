@@ -282,6 +282,31 @@ static double level_at(const sound *s, uint32_t a, uint32_t n, double hz)
     return sqrt(fabs(s1 * s1 + s2 * s2 - c * s1 * s2));
 }
 
+/* humanize(): timing a person's way; 1 = within a tick */
+static void test_humanize(void)
+{
+    const char *src =
+        "part grid(void) { tempo(120bpm); part p = part_new(0);\n"
+        "    for (int i = 0; i < 1000; i++) part_note(&p, 1bar + i * 0.25b, 0.25b, C4, 90); return p; }\n"
+        "int worst(float t) { part p = grid(); part h = humanize(p, t, 3); int w = 0;\n"
+        "    for (int i = 0; i < 1000; i++) { int d = (int)h.events[i].start - (int)p.events[i].start;\n"
+        "        int v = (int)h.events[i].velocity - 90; if (d < 0) d = -d; if (v < 0) v = -v; if (d > w) w = d; if (v > w) w = v; }\n"
+        "    return w; }\n"
+        "int perfect(void) { return worst(1); }\n"
+        "float spread_ms(float t, int lag) { part p = grid(); part h = humanize(p, t, 3); double s = 0, c = 0;\n"
+        "    for (int i = 0; i < 1000; i++) { double d = (int)h.events[i].start - (int)p.events[i].start; s += d * d; }\n"
+        "    for (int i = 0; i + lag < 1000; i++) c += ((int)h.events[i].start - (int)p.events[i].start) * (double)((int)h.events[i + lag].start - (int)p.events[i + lag].start);\n"
+        "    return lag ? c / s : sqrt(s / 1000) * 1000.0 / 1920; }\n"
+        "int good_player(void) { float s = spread_ms(0.5, 0); return s > 7 && s < 14; }\n"
+        "int drifts(void) { return spread_ms(0.5, 1) > 0.2; }\n"
+        "int same_twice(void) { part p = grid(); part a = humanize(p, 0.3); part b = humanize(p, 0.3);\n"
+        "    for (int i = 0; i < 1000; i++) if (a.events[i].start != b.events[i].start) return 0; return 1; }\n";
+    num(src, "perfect", 1, "humanize(p, 1): no note more than a tick or a velocity step off");
+    num(src, "good_player", 1, "humanize(p, 0.5): a timing spread of about 10 ms");
+    num(src, "drifts", 1, "humanize: neighbouring notes drift together (1/f, not independent jitter)");
+    num(src, "same_twice", 1, "humanize: the same part humanizes the same way every time");
+}
+
 /* #include <guitar>, and the library itself */
 static void test_guitar(void)
 {
@@ -380,6 +405,7 @@ int main(void)
     test_voice_globals();
     test_effects();
     test_guitar();
+    test_humanize();
     printf("%d/%d checks passed\n", checks - failures, checks);
     return failures ? 1 : 0;
 }

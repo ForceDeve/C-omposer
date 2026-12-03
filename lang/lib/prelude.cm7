@@ -196,6 +196,78 @@ sound mix(sound a, sound b) { return sound_mix(a, b); }
 sound then(sound a, sound b) { return sound_then(a, b); }
 sound repeat(sound s, int times) { return sound_repeat(s, times); }
 
+/* ---- humanize: played by a person -------------------------------- */
+/*
+ * humanize(part, tightness): the notes moved off the grid, louder and
+ * softer and longer and shorter, the way a player's are. tightness 0 is a
+ * loose amateur (timing spread ~30 ms), 0.5 a good player (~10 ms), 0.8 a
+ * tight session pro (~3 ms), 1 the perfect performer: no note further than
+ * one tick (the finest time a part has: 1/960 beat, half a millisecond at
+ * 120 bpm) or one velocity step from where it was written.
+ *
+ * Human timing isn't random from note to note. Most of it drifts: ahead
+ * for a while, behind for a while, at every time scale at once (it is
+ * "1/f" noise, Hennig et al. 2011, and listeners prefer it to independent
+ * jitter); the rest is the hand's own small independent error. So each
+ * note's error here is 80 % a drift shared with its neighbours (layers of
+ * smooth noise changing every 16th, 8th, beat ... 32 beats) and 60 % its
+ * own (the two add up to the spread). Notes struck together drift
+ * together. The same part and seed humanize the same way every render;
+ * seed 0 takes one from the part, so two parts don't drift in lockstep.
+ */
+float human_hash(uint32_t seed, int32_t layer, int32_t i) {
+    uint32_t x = seed * 2654435761u ^ (uint32_t)layer * 2246822519u ^ (uint32_t)i * 3266489917u;
+    x ^= x >> 15; x *= 0x2c1b3c6du; x ^= x >> 12; x *= 0x297a2d39u; x ^= x >> 15;
+    return (x >> 8) / 8388608.0 - 1.0;
+}
+/* drift at `beats`: about 1/f, spread 1 */
+float human_drift(uint32_t seed, float beats) {
+    float sum = 0, period = 0.25;
+    for (int k = 0; k < 8; k++) {
+        float x = beats / period;
+        int32_t i = (int32_t)floor(x);
+        float f = x - i;
+        f = f * f * (3 - 2 * f);
+        float a = human_hash(seed, k, i), b = human_hash(seed, k, i + 1);
+        sum += a + (b - a) * f;
+        period *= 2;
+    }
+    return sum * 0.716;
+}
+/* a note's own error: spread 1 */
+float human_own(uint32_t seed, int32_t layer, int32_t i) { return human_hash(seed, layer + 100, i) * 1.732; }
+
+part humanize(part p, float tightness = 0.85, uint32_t seed = 0) {
+    part q = part_copy(&p);
+    float t = tightness < 0 ? 0 : tightness > 1 ? 1 : tightness;
+    if (seed == 0) {
+        seed = q.count * 747796405u + 1;
+        for (uint32_t i = 0; i < q.count && i < 16; i++) seed = seed * 31 + q.events[i].start + q.events[i].pitch;
+    }
+    uint32_t per_second = SECONDS(1);                     /* ticks in a second, at this tempo */
+    float tick_ms = 1000.0 / (per_second > 0 ? per_second : 1);
+    float sd_ms  = 30 * pow(1 - t, 1.6) + 0.5 * tick_ms;   /* 30 ms .. half a tick */
+    float sd_vel = 14 * pow(1 - t, 1.4) + 0.5;             /* 14 steps .. half a step */
+    float sd_len = 0.12 * pow(1 - t, 1.5) + 0.002;         /* 12 % .. 0.2 % */
+    bool perfect = t >= 0.999;
+    for (uint32_t i = 0; i < q.count; i++) {
+        note_event *e = &q.events[i];
+        float beats = e->start / (float)TICKS_PER_BEAT;
+        float ms = sd_ms * (0.8 * human_drift(seed, beats) + 0.6 * human_own(seed, 1, (int32_t)i));
+        int32_t dt = (int32_t)round(ms / tick_ms);
+        if (perfect) dt = dt < -1 ? -1 : dt > 1 ? 1 : dt;
+        int32_t start = (int32_t)e->start + dt;
+        e->start = start < 0 ? 0 : (uint32_t)start;
+        int32_t dv = (int32_t)round(sd_vel * (0.7 * human_drift(seed + 7919, beats) + 0.71 * human_own(seed, 2, (int32_t)i)));
+        if (perfect) dv = dv < -1 ? -1 : dv > 1 ? 1 : dv;
+        int32_t v = (int32_t)e->velocity + dv;
+        e->velocity = (uint8_t)(v < 1 ? 1 : v > 127 ? 127 : v);
+        float len = e->length * (1 + sd_len * human_own(seed, 3, (int32_t)i));
+        e->length = len < 1 ? 1 : (uint32_t)len;
+    }
+    return q;
+}
+
 /* ---- the synth --------------------------------------------------- */
 
 enum waveform { WAVE_SAW, WAVE_SQUARE, WAVE_TRIANGLE, WAVE_SINE, WAVE_NOISE };

@@ -468,7 +468,8 @@ typedef struct {
     pickup   pickup;               /* electric */
     float    tone, volume;         /* electric: 0..1 */
     float    fingers;              /* 0 a pick .. 1 fingertips */
-    float    loose_ms;             /* how much the timing breathes */
+    float    loose_ms;             /* how much the timing breathes (when not humanized) */
+    float    human;                /* humanize(&g, tightness): -1 off */
     float    palm;                 /* palm mute on what's picked now, 0..1 */
     float    vibrato;              /* cents on held notes */
     bool     let_ring;             /* tabs: notes ring under the next (else the hand stops them) */
@@ -504,6 +505,7 @@ guitar guitar_new(guitar_kind kind) {
     g.notes = part_new(0);
     g.count = 0;
     g.warned = false;
+    g.human = -1;
     return g;
 }
 
@@ -522,6 +524,10 @@ float gt_hand(guitar *g) {
     return (g->seed >> 8) / 8388608.0 - 1.0;
 }
 
+/* Play like a person (see humanize() in the prelude): 0 loose .. 1 perfect.
+ * Replaces loose_ms; affects everything played on g, set it first. */
+void humanize(guitar *g, float tightness) { g->human = tightness < 0 ? 0 : tightness > 1 ? 1 : tightness; }
+
 /* the string stops at `at` (the hand leaves it, or it is played again) */
 void mute(guitar *g, int s, uint32_t at) {
     if (s < 0 || s >= 6 || g->on[s] < 0) return;
@@ -539,10 +545,10 @@ int gt_note_on(guitar *g, int s, int fret, uint32_t at, int vel, float attack, f
         g->warned = true;
         return -1;
     }
-    int jitter = (int)(gt_hand(g) * MS(g->loose_ms));
+    int jitter = g->human >= 0 ? 0 : (int)(gt_hand(g) * MS(g->loose_ms));
     uint32_t t = (int)at + jitter > 0 ? (uint32_t)((int)at + jitter) : 0;
     mute(g, s, t);
-    vel += (int)(gt_hand(g) * 6);
+    if (g->human < 0) vel += (int)(gt_hand(g) * 6);
     vel = vel < 1 ? 1 : vel > 127 ? 127 : vel;
     int p = (int)g->tuning[s] + fret + (fret > 0 || g->kind != GUITAR_BANJO || s != 4 ? g->capo : 0);
     part_note(&g->notes, t, 16bars, (note)(p < 0 ? 0 : p > 127 ? 127 : p), (uint8_t)vel);
@@ -861,6 +867,7 @@ void roll(guitar *g, string chord_name, uint32_t at, uint32_t step, int count, i
  *   b      bend: "7b9" bends 7 up to sound like 9; "7b9r7" and back
  *   ~      vibrato on what rings    |  bar lines (they take no time)
  * A string that isn't in the tab, or a line that is shorter, rests. */
+//@snippet tab tab($0, 0, 0.25b,\n\t"e|----------------|\\n"\n\t"B|----------------|\\n"\n\t"G|----------------|\\n"\n\t"D|----------------|\\n"\n\t"A|----------------|\\n"\n\t"E|----------------|");
 void tab(guitar *g, uint32_t at, uint32_t step, string text) {
     int pos[8], col[8], nlines = 0;
     char pend[8];
@@ -940,11 +947,28 @@ sound perform(guitar *g) {
     /* the notes, GT_MAX at a time: each lot is played with its own copy of the table */
     sound out = sound_silence(g->notes.length);
     int n = (int)g->notes.count;
+    part played = g->notes;
+    if (g->human >= 0) {
+        played = humanize(g->notes, g->human, 2891336453u * g->take + 17);
+        /* a string can't sound two notes: each stops where the next on it starts */
+        int last[6];
+        for (int s = 0; s < 6; s++) last[s] = -1;
+        for (int i = 0; i < n; i++) {
+            int s = g->art[i % GT_MAX].string;
+            if (s < 0 || s >= 6) continue;
+            if (last[s] >= 0) {
+                note_event *e = &played.events[last[s]];
+                uint32_t at = played.events[i].start;
+                if (e->start + e->length > at) e->length = at > e->start ? at - e->start : 1;
+            }
+            last[s] = i;
+        }
+    }
     for (int from = 0; from < n; from += GT_MAX) {
         part p = part_new(g->notes.length);
         int to = from + GT_MAX < n ? from + GT_MAX : n;
         for (int i = from; i < to; i++) {
-            note_event e = g->notes.events[i];
+            note_event e = played.events[i];
             part_note(&p, e.start, e.length, e.pitch, e.velocity);
             gt_tab[i - from] = g->art[i % GT_MAX];
         }

@@ -96,6 +96,12 @@ Chords are given by name; `voicing()` finds the shape a guitarist would hold (op
 
 The strings are physical models: a delay line per direction of vibration (two, a hair apart: the beating and two-stage decay of real strings), stiffness allpasses, frequency-dependent loss, a pluck shaped by what plucks it and where, pitch bending of the string that is ringing. An acoustic's body is eight wooden resonances heard by two mics, a classical's is smaller and warmer, a banjo's is a drum head; an electric hears the string where its pickups sit, through the coil. Measured: every kind in tune within 2 cents; a bend from C4 lands on D4 within 3 cents; the bridge pickup hears the 4th harmonic 10+ dB more than the neck. Fast because everything that doesn't change is worked out once per note, pitch moves are followed every 16 samples, and the body and coil run once on the whole guitar: `demo/guitars.cm7` (78 s of music) renders in 17 s on 2 threads and every piece starts playing within 45 ms.
 
+### `humanize()` (always there)
+
+`humanize(part, tightness)` plays a part the way a person would: notes off the grid, louder and softer, longer and shorter. `tightness` 0 is a loose amateur (timing spread ~30 ms), 0.5 a good player (~10 ms), 0.8 a tight session pro (~3 ms), 1 the perfect performer: no note further than one tick (1/960 beat, half a millisecond at 120 bpm, the finest time a part has) or one velocity step from where it was written. Most of the error is a drift shared by neighbouring notes at every time scale (1/f, as measured in human players: Hennig et al. 2011), the rest each note's own; chords drift together. Deterministic: the same part humanizes the same way each render (`seed` picks another way; by default each part gets its own). Works on anything made of a part: `synth(p, humanize(notes, 0.8))`, `drum_machine(KIT_808, humanize(beat, 0.7))`. A guitar: `humanize(&g, 0.8)` before playing it (it replaces `loose_ms`). `demo/paper_angels.cm7` has the same intro and heavy part played perfectly (`intro_robot`) and by people (`intro_human`).
+
+Libraries can give completion a template: a `//@snippet name text` comment (`\n` new line, `\t` indent, `$0` the cursor). Completing `tab` writes out an empty six-string tab in standard tuning.
+
 ## Program structure
 
 A song is a C-style program. `main()` takes no arguments (nothing to pass to an mp3); it plays sections in order. Sections, instruments and effects are ordinary functions, and they compose:

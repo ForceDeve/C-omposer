@@ -46,6 +46,13 @@ const int CELL[6] = { 1, 3, 2, 4, 3, 5 };
 /*  Little tools                                                       */
 /* ------------------------------------------------------------------ */
 
+/* How the players play: -1 as before (each note jittered on its own,
+ * loose_ms); else humanize() at this tightness (0 loose .. 1 perfect).
+ * intro_robot / intro_human and heavy_robot / heavy_human set it. */
+float TIGHT = -1;
+void player(guitar *g) { if (TIGHT >= 0) humanize(g, TIGHT); }
+part played(part p) { return TIGHT >= 0 ? humanize(p, TIGHT) : p; }
+
 /* a fade: full until `start` seconds, then down to nothing over `len` */
 stereo fade_fx(voice v) {
     float x = (v->t - v->knob[0]) / v->knob[1];
@@ -67,6 +74,7 @@ guitar bass_guitar(void) {
     b.fingers = 1;
     b.tone = 0.55;
     b.loose_ms = 6;
+    player(&b);
     return b;
 }
 /* the bass note n, on whichever string holds it lowest on the neck */
@@ -101,6 +109,7 @@ sound arp_guitar(uint32_t n, int bars, int vel) {
     take(&g, n);
     g.fingers = 0.2;
     g.loose_ms = 4;
+    player(&g);
     arpeggio(&g, 0, bars, 0, vel);
     finish(&g, bars * 1bar, 2b);
     sound s = amp(perform(&g), AMP_CLEAN);
@@ -138,7 +147,7 @@ sound pad(int bars) {
     synth_patch sp = patch(PATCH_WARM_PAD);
     sp.amp_env.attack = 0.8;
     sp.amp_env.release = 1.5;
-    return fx_reverb(sound_gain(synth(sp, p), -15), 0.8, 3.0, 0.6, 0.5);
+    return fx_reverb(sound_gain(synth(sp, played(p)), -15), 0.8, 3.0, 0.6, 0.5);
 }
 
 sound soft_drums(int bars) {
@@ -154,7 +163,7 @@ sound soft_drums(int bars) {
     /* the last bar: a fill on the toms into the heavy part */
     uint32_t f = (bars - 1) * 1bar;
     for (int i = 0; i < 8; i++) part_note(&d, f + 2b + i * 0.25b, 0.25b, i < 4 ? TOM_HIGH : TOM_LOW, 70 + i * 6);
-    return fx_reverb(drum_machine(KIT_PUNCHY, d), 0.4, 1.0, 0.5, 0.15);
+    return fx_reverb(drum_machine(KIT_PUNCHY, played(d)), 0.4, 1.0, 0.5, 0.15);
 }
 
 /* ------------------------------------------------------------------ */
@@ -200,6 +209,7 @@ sound riff_take(uint32_t n, int pairs) {
     guitar g = electric(HUMBUCKER_BRIDGE);
     take(&g, n);
     g.loose_ms = 4;
+    player(&g);
     for (int p = 0; p < pairs; p++) {
         int v = p == pairs - 1 ? 1 : 0;                            /* the last pair climbs down */
         for (int k = 0; k < 15; k++) {
@@ -234,6 +244,7 @@ sound lead(int pairs) {
     take(&g, 7);
     g.vibrato = 28;
     g.loose_ms = 3;
+    player(&g);
     /* A Phrygian: A Bb C D E F G. Each phrase fills one pair (30 sixteenths). */
     const lead_note P1[6] = {
         { 4, 13, 0, 10, 2 },  { 5, 12, 12, 4, 0 }, { 5, 13, 16, 2, 0 },
@@ -301,7 +312,7 @@ sound heavy_drums(int pairs) {
     }
     part_note(&d, pairs * PAIR, 2b, CRASH, 124);
     part_note(&d, pairs * PAIR, 0.5b, KICK, 124);
-    return fx_compress(drum_machine(KIT_PUNCHY, d), -14, 3, 5, 80, 4);
+    return fx_compress(drum_machine(KIT_PUNCHY, played(d)), -14, 3, 5, 80, 4);
 }
 
 sound heavy(void) {
@@ -318,6 +329,15 @@ sound heavy(void) {
 /* ------------------------------------------------------------------ */
 /*  Outro and the song                                                 */
 /* ------------------------------------------------------------------ */
+
+/* The timing test: the same music played perfectly (every note within
+ * half a millisecond of the grid), and played by people (about 5 ms,
+ * drifting together as players do). intro / heavy are the first version:
+ * each note jittered on its own by a few ms. */
+sound intro_robot(void) { TIGHT = 1;   sound s = intro(); TIGHT = -1; return s; } //viz
+sound intro_human(void) { TIGHT = 0.7; sound s = intro(); TIGHT = -1; return s; } //viz
+sound heavy_robot(void) { TIGHT = 1;   sound s = heavy(); TIGHT = -1; return s; } //viz
+sound heavy_human(void) { TIGHT = 0.7; sound s = heavy(); TIGHT = -1; return s; } //viz
 
 sound outro(void) {
     tempo(70bpm);

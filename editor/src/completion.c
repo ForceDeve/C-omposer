@@ -327,7 +327,7 @@ static void collect_words(Completion *c, const SymbolTable *syms, const char *pr
                 break;
             case SYM_FUNCTION: {
                 category_badge(TOK_FUNCTION, &glyph, &rank);
-                char *ins = g_strdup_printf("%s($0)", s->name);
+                char *ins = s->snippet ? g_strdup(s->snippet) : g_strdup_printf("%s($0)", s->name);
                 char *det = g_strdup_printf("%s %s%s%s%s", s->type_name ? s->type_name : "", s->name,
                                             s->params ? s->params : "()", s->origin ? "  · " : "", s->origin ? s->origin : "");
                 it = item_new(s->name, ins, det, s->doc, glyph, "function", rank);
