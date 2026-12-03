@@ -72,7 +72,7 @@ Maths is Cm7's own (`src/cm7math.c`, `include/cm7math.h`): sin, exp, pow, tanh .
 
 ## Libraries: `#include`
 
-`#include <name>` brings in a standard library; they are built into `cm7` and the editor (`lib/std/*.cm7`, embedded at build time like the prelude), so a song needs no files beside it. `#include "drums.cm7"` (or `import "drums.cm7";`) brings in a file next to the song. Either is read once however many times it is included, before the file that includes it, so its types can be used there. `#include <cm7.h>` is the prelude, which is always there.
+`#include <name>` brings in a standard library; they are built into `cm7` and the editor (`lib/std/*.cm7`, embedded at build time like the prelude), so a song needs no files beside it. `#include "drums.cm7"` (or `import "drums.cm7";`) brings in a file next to the song. Either is read once however many times it is included, before the file that includes it, so its types can be used there. `#include <cm7.h>` is the prelude, which is always there. The editor's completion and signature help know what an include declares (with its doc comments); a library keeps its helpers out of them with `#pragma private gt_ GT_` (name prefixes).
 
 ### `<guitar>`
 
@@ -176,7 +176,7 @@ instrument dull = instrument_of(keys);  dull.knob[0] = 600;    /* v->knob[0] in 
 
 Rules: return a `float` (mono) or a `stereo`. ±1 is full scale, and chords add up, so one note at about 0.3 leaves room. Blocks keep their state by the order they're called in, so call the same blocks every sample: compute both and pick (`s = held ? a : b`) instead of hiding a `saw()` behind an `if`. If the order changes, the engine restarts the affected blocks and warns once. Times passed to blocks are plain seconds (`0.25`): the `250ms` unit means ticks.
 
-`demo/guitars.cm7` builds a physically modelled acoustic and electric guitar from these blocks alone (waveguide strings with stiffness and two polarisations, a dreadnought body, a humbucker, an amp and cab written as effects, strumming and picking hands, bends). In measurements its notes are in tune within 0.5 cent, and the partials stretch like steel strings (low E +6.5 cents at the 16th partial).
+`lib/std/guitar.cm7` (`#include <guitar>`) builds physically modelled guitars from these blocks alone (waveguide strings with stiffness and two polarisations, bodies, pickups, an amp and cab written as effects, strumming and picking hands, bends); `demo/guitars.cm7` and `demo/paper_angels.cm7` play it.
 
 **Your own effects**: `effect(sound, fn)` runs a voice function on a sound. Each sample of the sound comes in as `v->in` (a `stereo`); what the function returns goes out. It streams like the built-in effects (live play starts at once, nothing waits for the whole sound), and blocks, `keep` and knobs work as in a note: an amp or a pedal is a few lines.
 

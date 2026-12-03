@@ -27,6 +27,9 @@ struct Symbol {
     char       *type_name;  /* variables/fields: their type, functions: return type,
                                macros: their value, constants: their enum         */
     GPtrArray  *members;    /* SYM_TYPE: fields (Symbol*), may be NULL           */
+    char       *params;     /* functions: "(guitar *g, int s, ...)", may be NULL  */
+    char       *doc;        /* the comment above the declaration (and overloads)  */
+    char       *origin;     /* NULL: this document; else "<guitar>", "drums.cm7"   */
 };
 
 typedef struct {
@@ -42,6 +45,10 @@ typedef struct {
 /* Scans the tokens and re-categorises identifiers that turn out to be user
  * types (TOK_USER_TYPE) or user constants (TOK_CONSTANT). */
 SymbolTable  *symbols_scan(const Language *lang, const char *text, GArray *tokens);
+/* ... and what its #include <lib> / #include "file.cm7" / import "file.cm7"
+ * declare too (files next to `path`; the document's own names win). A
+ * library hides its helpers with `#pragma private gt_ GT_` (name prefixes). */
+SymbolTable  *symbols_scan_file(const Language *lang, const char *text, GArray *tokens, const char *path);
 void          symbols_free(SymbolTable *table);
 const Symbol *symbols_lookup(const SymbolTable *table, const char *name);
 /* The declaration of `name` visible at character `offset`: the nearest one in

@@ -1,0 +1,335 @@
+#include <guitar>
+
+/*
+ * paper_angels.cm7 — an original song in the manner of 90s English art rock:
+ * a clean guitar arpeggio that never stops turning, a band that creeps in
+ * under it, a heavy section that won't sit in one time signature, and the
+ * arpeggio again, fading away.
+ *
+ *   ▶ intro       the arpeggio alone (clean electric, neck + middle)
+ *   ▶ verse       a second take, bass, pad and soft drums join
+ *   ▶ heavy       4/4 + 7/8, power chords, palm mutes, a fuzz lead
+ *   ▶ outro       the arpeggio comes back and fades
+ *   ▶ main        the whole song, ~2 min
+ *
+ * The harmony: an open A rings under everything while one inner voice
+ * falls A, G#, G (Am, Am(maj7), Am7) and the bass walks down A G F# F E,
+ * the old lament line, to an E that pulls back to Am. The arpeggio is a
+ * cell of six notes over sixteen sixteenths, so its accent lands somewhere
+ * else every bar: it turns over and over without repeating exactly.
+ * The heavy section is A Phrygian (the flat 2nd, Bb, is what makes it
+ * menacing), a bar of 4/4 answered by a bar of 7/8 grouped 2+2+3.
+ */
+
+/* ------------------------------------------------------------------ */
+/*  Shapes and lines                                                   */
+/* ------------------------------------------------------------------ */
+
+/* the eight bars, as frets (low E first, -1 = not played) */
+const int SHAPES[8][6] = {
+    { -1, 0, 2, 2, 1, 0 },     /* Am                                  */
+    { -1, 0, 2, 1, 1, 0 },     /* Am(maj7): the inner voice falls      */
+    { -1, 0, 2, 0, 1, 0 },     /* Am7                                  */
+    { -1, 0, 0, 2, 3, 2 },     /* D/A                                  */
+    { -1, 0, 3, 2, 1, 0 },     /* F/A (Fmaj7 over the open A)          */
+    { -1, 0, 3, 2, 1, 1 },     /* F/A, F on top                        */
+    { -1, 2, 2, 2, 0, 0 },     /* Esus4/B                              */
+    { -1, 2, 2, 1, 0, 0 },     /* E/B                                  */
+};
+/* the bass under them: A A G F# F F E E */
+const note BASS[8] = { A1, A1, G1, F#1, F1, F1, E1, E1 };
+
+/* the cell: which string each sixteenth plays, round and round */
+const int CELL[6] = { 1, 3, 2, 4, 3, 5 };
+
+/* ------------------------------------------------------------------ */
+/*  Little tools                                                       */
+/* ------------------------------------------------------------------ */
+
+/* a fade: full until `start` seconds, then down to nothing over `len` */
+stereo fade_fx(voice v) {
+    float x = (v->t - v->knob[0]) / v->knob[1];
+    float g = x <= 0 ? 1 : x >= 1 ? 0 : (1 - x) * (1 - x);
+    return stereo_of(v->in.l * g, v->in.r * g);
+}
+sound fade_out(sound s, float start, float len) {
+    instrument f = { .voice_stereo = fade_fx };
+    f.knob[0] = start;
+    f.knob[1] = len;
+    return effect(s, f);
+}
+
+/* An electric bass: the guitar's strings an octave down, played with fingers */
+const note TUNING_BASS[6] = { E1, A1, D2, G2, G2, G2 };
+guitar bass_guitar(void) {
+    guitar b = electric(PICKUP_NECK);
+    tune(&b, TUNING_BASS);
+    b.fingers = 1;
+    b.tone = 0.55;
+    b.loose_ms = 6;
+    return b;
+}
+/* the bass note n, on whichever string holds it lowest on the neck */
+void bass_note(guitar *b, note n, uint32_t at, uint32_t len, int vel) {
+    int s = 0;
+    for (int k = 3; k >= 0; k--) if (n >= b->tuning[k]) { s = k; break; }
+    pick(b, s, n - b->tuning[s], at, vel);
+    mute(b, s, at + len);
+}
+
+/* ------------------------------------------------------------------ */
+/*  The arpeggio                                                       */
+/* ------------------------------------------------------------------ */
+
+/* `bars` bars of the arpeggio from `at`, on the shapes from `from` */
+void arpeggio(guitar *g, uint32_t at, int bars, int from, int vel) {
+    for (int bar = 0; bar < bars; bar++) {
+        const int *f = SHAPES[(from + bar) % 8];
+        uint32_t t0 = at + bar * 1bar;
+        shape(g, f, t0);
+        for (int i = 0; i < 16; i++) {
+            int k = bar * 16 + i;
+            int s = CELL[k % 6];
+            int v = vel + (k % 6 == 0 ? 10 : 0) + (i % 4 == 0 ? 6 : 0) - (i % 2 ? 6 : 0);
+            pick(g, s, f[s], t0 + i * 0.25b, v);
+        }
+    }
+}
+
+sound arp_guitar(uint32_t n, int bars, int vel) {
+    guitar g = electric(PICKUP_NECK_MIDDLE);
+    take(&g, n);
+    g.fingers = 0.2;
+    g.loose_ms = 4;
+    arpeggio(&g, 0, bars, 0, vel);
+    finish(&g, bars * 1bar, 2b);
+    sound s = amp(perform(&g), AMP_CLEAN);
+    s = fx_chorus(s, 0.6, 2.5, 0.25);
+    return s;
+}
+
+/* ------------------------------------------------------------------ */
+/*  The quiet band                                                     */
+/* ------------------------------------------------------------------ */
+
+sound bass_line(int bars, int vel) {
+    guitar b = bass_guitar();
+    for (int bar = 0; bar < bars; bar++) {
+        uint32_t t = bar * 1bar;
+        note n = BASS[bar % 8];
+        bass_note(&b, n, t, 2.5b, vel);
+        bass_note(&b, n, t + 2.5b, 1.25b, vel - 18);              /* a push before the next bar */
+    }
+    finish(&b, bars * 1bar, 1b);
+    sound s = perform(&b);
+    s = fx_eq(s, EQ_LOWPASS, 1800, 0, 0.7);
+    return fx_compress(s, -18, 4, 10, 120, 6);
+}
+
+/* chords held under the arpeggio, like a string section far away */
+sound pad(int bars) {
+    const note P[8][4] = {
+        { A3, C4, E4, A4 }, { G#3, C4, E4, A4 }, { G3, C4, E4, A4 }, { F#3, A3, D4, A4 },
+        { F3, A3, C4, E4 }, { F3, A3, C4, F4 }, { E3, A3, B3, E4 }, { E3, G#3, B3, E4 },
+    };
+    part p = part_new(bars * 1bar);
+    for (int bar = 0; bar < bars; bar++)
+        for (int k = 0; k < 4; k++) part_note(&p, bar * 1bar, 1bar, P[bar % 8][k], 52);
+    synth_patch sp = patch(PATCH_WARM_PAD);
+    sp.amp_env.attack = 0.8;
+    sp.amp_env.release = 1.5;
+    return fx_reverb(sound_gain(synth(sp, p), -15), 0.8, 3.0, 0.6, 0.5);
+}
+
+sound soft_drums(int bars) {
+    part d = part_new(bars * 1bar);
+    for (int bar = 0; bar < bars; bar++) {
+        uint32_t t = bar * 1bar;
+        for (int i = 0; i < 8; i++) part_note(&d, t + i * 0.5b, 0.25b, HAT, i % 2 ? 34 : 48);
+        part_note(&d, t, 0.5b, KICK, 78);
+        part_note(&d, t + 2.5b, 0.5b, KICK, 60);
+        part_note(&d, t + 1b, 0.5b, RIM, 58);
+        part_note(&d, t + 3b, 0.5b, RIM, 62);
+    }
+    /* the last bar: a fill on the toms into the heavy part */
+    uint32_t f = (bars - 1) * 1bar;
+    for (int i = 0; i < 8; i++) part_note(&d, f + 2b + i * 0.25b, 0.25b, i < 4 ? TOM_HIGH : TOM_LOW, 70 + i * 6);
+    return fx_reverb(drum_machine(KIT_PUNCHY, d), 0.4, 1.0, 0.5, 0.15);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Sections: quiet                                                    */
+/* ------------------------------------------------------------------ */
+
+sound intro(void) {
+    tempo(70bpm);
+    sound s = arp_guitar(1, 8, 74);
+    s = fx_delay(s, 0.75b, 0.25, 0.4, 0.15, true);
+    return fx_reverb(sound_gain(s, 3), 0.6, 2.2, 0.5, 0.22);
+} //viz
+
+sound verse(void) {
+    tempo(70bpm);
+    sound left  = sound_pan(arp_guitar(2, 8, 78), -0.6);
+    sound right = sound_pan(sound_gain(arp_guitar(3, 8, 70), -3), 0.6);
+    sound gtr = fx_delay(mix(left, right), 0.75b, 0.25, 0.4, 0.12, true);
+    gtr = fx_reverb(sound_gain(gtr, 2), 0.6, 2.2, 0.5, 0.2);
+    return mix(mix(gtr, bass_line(8, 88)), mix(pad(8), soft_drums(8)));
+} //viz
+
+/* ------------------------------------------------------------------ */
+/*  Sections: heavy                                                    */
+/* ------------------------------------------------------------------ */
+
+/* one pair: a bar of 4/4 (8 eighths) then a bar of 7/8 (7) = 15 eighths */
+#define PAIR 7.5b
+/* the riff, one character per eighth:
+ *   M a palm-muted chug on A    A C B b F E G f  power chords (b = Bb, f = F#) */
+const string RIFF_44[2] = { "MMA.C.Bb", "MMA.C.Bb" };
+const string RIFF_78[2] = { "F.E.MMM", "G.f.F.E" };
+
+string power(char c) {
+    return c == 'M' || c == 'A' ? "A5" : c == 'C' ? "C5" : c == 'B' ? "B5" : c == 'b' ? "Bb5"
+         : c == 'F' ? "F5" : c == 'E' ? "E5" : c == 'G' ? "G5" : c == 'f' ? "F#5" : "";
+}
+
+/* where eighth k of pair p starts */
+uint32_t eighth(int p, int k) { return p * PAIR + k * 0.5b; }
+
+sound riff_take(uint32_t n, int pairs) {
+    guitar g = electric(HUMBUCKER_BRIDGE);
+    take(&g, n);
+    g.loose_ms = 4;
+    for (int p = 0; p < pairs; p++) {
+        int v = p == pairs - 1 ? 1 : 0;                            /* the last pair climbs down */
+        for (int k = 0; k < 15; k++) {
+            char c = k < 8 ? RIFF_44[v][k] : RIFF_78[v][k - 8];
+            if (c == '.') continue;
+            g.palm = c == 'M' ? 0.9 : 0;
+            strum(&g, power(c), eighth(p, k), DOWN, c == 'M' ? 96 : 122, c == 'M' ? 3 : 7);
+        }
+    }
+    strum(&g, "A5", pairs * PAIR, DOWN, 124, 12);                  /* the last hit rings */
+    finish(&g, pairs * PAIR + 2b, 2b);
+    return amp(perform(&g), AMP_METAL);
+}
+
+/* the lead: { string, fret, start (16ths from its pair), length (16ths), bend (semitones) } */
+typedef struct { int s, fret, at, len; float bend; } lead_note;
+
+void play_lead(guitar *g, const lead_note *ln, int n, uint32_t at) {
+    for (int i = 0; i < n; i++) {
+        uint32_t t = at + ln[i].at * 0.25b;
+        pick(g, ln[i].s, ln[i].fret, t, ln[i].bend > 0 ? 116 : 104);
+        if (ln[i].bend > 0) {
+            bend(g, ln[i].s, ln[i].bend, t + 0.25b, 0.5b);
+            if (ln[i].len > 6) release(g, ln[i].s, t + (ln[i].len - 2) * 0.25b, 0.5b);
+        }
+        mute(g, ln[i].s, t + ln[i].len * 0.25b);
+    }
+}
+
+sound lead(int pairs) {
+    guitar g = electric(HUMBUCKER_NECK);
+    take(&g, 7);
+    g.vibrato = 28;
+    g.loose_ms = 3;
+    /* A Phrygian: A Bb C D E F G. Each phrase fills one pair (30 sixteenths). */
+    const lead_note P1[6] = {
+        { 4, 13, 0, 10, 2 },  { 5, 12, 12, 4, 0 }, { 5, 13, 16, 2, 0 },
+        { 5, 12, 18, 2, 0 },  { 4, 13, 20, 2, 0 }, { 4, 10, 22, 8, 0 },
+    };
+    const lead_note P2[7] = {
+        { 5, 17, 0, 8, 1 },   { 5, 15, 8, 2, 0 },  { 5, 13, 10, 2, 0 }, { 5, 12, 12, 4, 0 },
+        { 4, 13, 16, 2, 0 },  { 4, 11, 18, 2, 0 }, { 4, 10, 20, 10, 0 },
+    };
+    const lead_note P3[6] = {
+        { 3, 15, 0, 4, 0 },   { 4, 13, 4, 4, 0 },  { 5, 12, 8, 4, 0 },
+        { 5, 13, 12, 4, 0 },  { 5, 15, 16, 4, 0 }, { 5, 17, 20, 10, 2 },
+    };
+    const lead_note P4[2] = { { 3, 14, 0, 18, 1 }, { 3, 14, 20, 10, 0 } };
+    for (int p = 0; p < pairs; p++) {
+        uint32_t at = p * PAIR;
+        if (p % 4 == 0) play_lead(&g, P1, 6, at);
+        else if (p % 4 == 1) play_lead(&g, P2, 7, at);
+        else if (p % 4 == 2) play_lead(&g, P3, 6, at);
+        else play_lead(&g, P4, 2, at);
+    }
+    finish(&g, pairs * PAIR, 2b);
+    sound s = amp(perform(&g), AMP_LEAD);
+    s = fx_delay(s, 0.75b, 0.3, 0.35, 0.18, true);
+    return fx_reverb(s, 0.55, 1.8, 0.5, 0.16);
+}
+
+sound heavy_bass(int pairs) {
+    guitar b = bass_guitar();
+    b.fingers = 0;                                                 /* a pick, for this part */
+    b.tone = 0.8;
+    for (int p = 0; p < pairs; p++) {
+        int v = p == pairs - 1 ? 1 : 0;
+        for (int k = 0; k < 15; k++) {
+            char c = k < 8 ? RIFF_44[v][k] : RIFF_78[v][k - 8];
+            if (c == '.') continue;
+            note n = c == 'M' || c == 'A' ? A1 : c == 'C' ? C2 : c == 'B' ? B1 : c == 'b' ? A#1
+                   : c == 'F' ? F1 : c == 'E' ? E1 : c == 'G' ? G1 : F#1;
+            bass_note(&b, n, eighth(p, k), 0.45b, c == 'M' ? 92 : 112);
+        }
+    }
+    bass_note(&b, A1, pairs * PAIR, 2b, 120);
+    finish(&b, pairs * PAIR + 2b, 1b);
+    sound s = fx_drive(perform(&b), 10, 0.4, 0.35);
+    s = fx_eq(s, EQ_LOWPASS, 2500, 0, 0.7);
+    return fx_compress(s, -16, 4, 5, 100, 6);
+}
+
+sound heavy_drums(int pairs) {
+    part d = part_new(pairs * PAIR);
+    for (int p = 0; p < pairs; p++) {
+        /* 4/4: kick with the chugs, snare on 2 and 4 */
+        const int kick44[4] = { 0, 1, 4, 7 };
+        for (int i = 0; i < 4; i++) part_note(&d, eighth(p, kick44[i]), 0.5b, KICK, 112);
+        part_note(&d, eighth(p, 2), 0.5b, SNARE, 116);
+        part_note(&d, eighth(p, 6), 0.5b, SNARE, 116);
+        /* 7/8 as 2+2+3: kick, snare, kick, snare on the long group's end */
+        part_note(&d, eighth(p, 8), 0.5b, KICK, 112);
+        part_note(&d, eighth(p, 10), 0.5b, SNARE, 112);
+        part_note(&d, eighth(p, 12), 0.5b, KICK, 110);
+        part_note(&d, eighth(p, 13), 0.5b, KICK, 100);
+        part_note(&d, eighth(p, 14), 0.5b, SNARE, 118);
+        for (int k = 0; k < 15; k++) part_note(&d, eighth(p, k), 0.5b, OPEN_HAT, k % 2 ? 60 : 84);
+        if (p % 2 == 0) part_note(&d, eighth(p, 0), 1b, CRASH, 110);
+    }
+    part_note(&d, pairs * PAIR, 2b, CRASH, 124);
+    part_note(&d, pairs * PAIR, 0.5b, KICK, 124);
+    return fx_compress(drum_machine(KIT_PUNCHY, d), -14, 3, 5, 80, 4);
+}
+
+sound heavy(void) {
+    tempo(96bpm);
+    int pairs = 8;
+    sound left  = sound_pan(riff_take(1, pairs), -0.85);
+    sound right = sound_pan(riff_take(2, pairs), 0.85);
+    sound gtr = sound_gain(mix(left, right), -4);
+    sound band = mix(mix(gtr, heavy_bass(pairs)), heavy_drums(pairs));
+    /* the lead comes in for the second half */
+    return mix(band, sound_then(sound_silence(4 * PAIR), sound_gain(lead(4), -3)));
+} //viz
+
+/* ------------------------------------------------------------------ */
+/*  Outro and the song                                                 */
+/* ------------------------------------------------------------------ */
+
+sound outro(void) {
+    tempo(70bpm);
+    sound s = mix(sound_pan(arp_guitar(4, 8, 70), -0.3), sound_pan(sound_gain(pad(8), 2), 0.2));
+    s = fx_delay(s, 0.75b, 0.35, 0.4, 0.2, true);
+    s = fx_reverb(sound_gain(s, 3), 0.7, 2.8, 0.5, 0.28);
+    return fade_out(s, 8, 20);
+} //viz
+
+void main() {
+    play(intro());
+    play(verse());
+    play(heavy());
+    play(outro());
+}

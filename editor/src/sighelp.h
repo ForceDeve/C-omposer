@@ -4,6 +4,7 @@
  * (types and names) with the one being typed highlighted.
  */
 #pragma once
+#include "symbols.h"
 
 #include <gtk/gtk.h>
 #include "language.h"
@@ -17,7 +18,7 @@ void     sighelp_free(SigHelp *s);
 
 /* Look at the cursor and show, update or hide the popup. */
 void sighelp_update(SigHelp *s, const Language *lang, const char *text, GArray *tokens,
-                    int cursor_char, const src_function *funcs, int n_funcs);
+                    int cursor_char, const src_function *funcs, int n_funcs, const SymbolTable *syms);
 void sighelp_hide(SigHelp *s);
 gboolean sighelp_visible(SigHelp *s);
 

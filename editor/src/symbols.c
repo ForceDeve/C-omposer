@@ -8,6 +8,9 @@
 #include "symbols.h"
 #include "lexer.h"
 
+#include "cm7lang.h"
+
+#include <glib/gstdio.h>
 #include <string.h>
 
 typedef struct {
@@ -21,6 +24,7 @@ typedef struct {
     int            *match;   /* per sig index: the matching bracket, or -1 */
     int            *brace;   /* per sig index: innermost enclosing '{', or -1 */
     int            *paren;   /* per sig index: innermost enclosing '(', or -1 */
+    const char     *origin;  /* NULL: the document; else an included library / file */
 } Scan;
 
 #define TOK(sc, i) (&(sc)->toks[(sc)->sig[(i)]])
@@ -32,6 +36,9 @@ static void symbol_free(gpointer p)
         return;
     g_free(s->name);
     g_free(s->type_name);
+    g_free(s->params);
+    g_free(s->doc);
+    g_free(s->origin);
     if (s->members)
         g_ptr_array_unref(s->members);
     g_free(s);
@@ -63,7 +70,9 @@ static void add_symbol(Scan *sc, char *name, SymbolKind kind, char *type_name, G
             g_ptr_array_unref(members);
         return;
     }
-    g_hash_table_insert(sc->table->by_name, name, symbol_new(name, kind, type_name, members));
+    Symbol *n = symbol_new(name, kind, type_name, members);
+    n->origin = g_strdup(sc->origin);
+    g_hash_table_insert(sc->table->by_name, name, n);
 }
 
 static gboolean is_text(Scan *sc, guint i, const char *s)
@@ -326,6 +335,58 @@ static void add_var(Scan *sc, guint k, const char *type)
     g_array_append_val(sc->table->vars, v);
 }
 
+/* "(guitar *g, int s)" from the '(' at sig index open, on one line */
+static char *params_text(Scan *sc, guint open)
+{
+    int close = sc->match[open];
+    if (close < 0)
+        return NULL;
+    const char *p = sc->text + TOK(sc, open)->start, *e = sc->text + TOK(sc, close)->start + 1;
+    GString *g = g_string_new(NULL);
+    for (; p < e; p++) {
+        if (g_ascii_isspace(*p)) {
+            if (g->len && g->str[g->len - 1] != ' ' && g->str[g->len - 1] != '(') g_string_append_c(g, ' ');
+        } else g_string_append_c(g, *p);
+    }
+    return g_string_free(g, FALSE);
+}
+
+/* The comment just above the declaration starting at sig index i, without its markers */
+static char *doc_above(Scan *sc, guint i)
+{
+    int r = (int)sc->sig[i] - 1;
+    if (r < 0 || sc->toks[r].category != TOK_COMMENT)
+        return NULL;
+    /* only if it ends on the line before (or the same line) */
+    const char *between = sc->text + sc->toks[r].start + sc->toks[r].length, *decl = sc->text + sc->toks[r + 1].start;
+    int nl = 0;
+    for (const char *q = between; q < decl; q++) nl += *q == '\n';
+    if (nl > 1)
+        return NULL;
+    int first = r;
+    while (first > 0 && sc->toks[first - 1].category == TOK_COMMENT && r - first < 6) first--;
+    GString *g = g_string_new(NULL);
+    for (int k = first; k <= r; k++) {
+        char *c = g_strndup(sc->text + sc->toks[k].start, sc->toks[k].length);
+        char **lines = g_strsplit(c, "\n", -1);
+        for (char **l = lines; *l; l++) {
+            char *t = g_strstrip(*l);
+            if (g_str_has_prefix(t, "/*")) t += 2;
+            else if (g_str_has_prefix(t, "//")) t += 2;
+            else if (*t == '*' && t[1] != '/') t += 1;
+            if (g_str_has_suffix(t, "*/")) t[strlen(t) - 2] = 0;
+            t = g_strstrip(t);
+            if (!*t || !strncmp(t, "----", 4)) continue;
+            if (g->len) g_string_append_c(g, '\n');
+            g_string_append(g, t);
+        }
+        g_strfreev(lines);
+        g_free(c);
+    }
+    if (g->len > 700) { g_string_truncate(g, 700); g_string_append(g, "…"); }
+    return g_string_free(g, g->len == 0);
+}
+
 static gboolean is_decl_type(Scan *sc, guint i)
 {
     return has_cat(sc, i, TOK_TYPE) || has_cat(sc, i, TOK_MUSIC_TYPE) || has_cat(sc, i, TOK_USER_TYPE);
@@ -343,14 +404,36 @@ static void parse_declarations(Scan *sc)
         if (!is_name(sc, k))
             continue;
 
+        gboolean global = sc->brace[k] < 0 && sc->paren[k] < 0;
+        if (sc->origin && !global)
+            continue;                                   /* an included file's insides aren't ours */
         char *base = tok_dup(sc, i);
         if (is_text(sc, k + 1, "(")) {
-            add_symbol(sc, tok_dup(sc, k), SYM_FUNCTION, with_stars(base, stars), NULL);
+            char *name = tok_dup(sc, k);
+            char *params = global ? params_text(sc, k + 1) : NULL;
+            Symbol *old = g_hash_table_lookup(sc->table->by_name, name);
+            if (old && old->kind == SYM_FUNCTION && params && old->params && strcmp(old->params, params)
+                && !g_strcmp0(old->origin, sc->origin)) {
+                /* an overload: listed under the first */
+                char *d = g_strdup_printf("%s%sor %s%s", old->doc ? old->doc : "", old->doc ? "\n" : "", name, params);
+                g_free(old->doc);
+                old->doc = d;
+            }
+            if (!old) {
+                add_symbol(sc, g_strdup(name), SYM_FUNCTION, with_stars(base, stars), NULL);
+                Symbol *n = g_hash_table_lookup(sc->table->by_name, name);
+                n->params = params;
+                n->doc = global ? doc_above(sc, i) : NULL;
+                params = NULL;
+            }
+            g_free(params);
+            g_free(name);
             g_free(base);
             continue;   /* parameters are found by later iterations */
         }
         char *type = with_stars(base, stars);
-        add_var(sc, k, type);
+        if (!sc->origin)
+            add_var(sc, k, type);
         add_symbol(sc, tok_dup(sc, k), SYM_VARIABLE, type, NULL);
 
         /* more declarators: note a, *b, c = x; */
@@ -374,7 +457,8 @@ static void parse_declarations(Scan *sc)
                 if (!is_name(sc, n) || is_text(sc, n + 1, "("))
                     break;
                 char *t2 = with_stars(base, s2);
-                add_var(sc, n, t2);
+                if (!sc->origin)
+                    add_var(sc, n, t2);
                 add_symbol(sc, tok_dup(sc, n), SYM_VARIABLE, t2, NULL);
                 m = n;
             }
@@ -395,12 +479,157 @@ static const Symbol *lookup_n(const SymbolTable *table, const char *s, int len)
     return g_hash_table_lookup(table->by_name, buf);
 }
 
-SymbolTable *symbols_scan(const Language *lang, const char *text, GArray *tokens)
+static SymbolTable *table_new(void)
 {
     SymbolTable *table = g_new0(SymbolTable, 1);
     table->by_name = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, symbol_free);
     table->vars = g_array_new(FALSE, FALSE, sizeof(VarScope));
+    return table;
+}
 
+static void scan_text(SymbolTable *table, const Language *lang, const char *text, GArray *tokens,
+                      const char *origin, const char *dir, int depth, GPtrArray *private);
+
+/* ---- includes: scanned once, kept while the file doesn't change ---- */
+
+typedef struct {
+    SymbolTable *table;
+    GPtrArray   *private;    /* name prefixes the library keeps to itself */
+    gint64       mtime;      /* local files: when it was scanned (-1: built in) */
+} Included;
+
+static GHashTable *included_cache;   /* "<guitar>" / absolute path -> Included */
+
+static void included_free(gpointer p)
+{
+    Included *in = p;
+    symbols_free(in->table);
+    g_ptr_array_unref(in->private);
+    g_free(in);
+}
+
+static gint64 mtime_of(const char *path)
+{
+    GStatBuf st;
+    return g_stat(path, &st) == 0 ? (gint64)st.st_mtime : -2;
+}
+
+static const Included *include_get(const Language *lang, const char *name, gboolean std, const char *dir, int depth)
+{
+    if (depth > 8)
+        return NULL;
+    if (!included_cache)
+        included_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, included_free);
+    char *key = std ? g_strdup_printf("<%s>", name)
+              : g_path_is_absolute(name) || !dir ? g_strdup(name) : g_build_filename(dir, name, NULL);
+    gint64 mt = std ? -1 : mtime_of(key);
+    Included *in = g_hash_table_lookup(included_cache, key);
+    if (in && in->mtime == mt) { g_free(key); return in; }
+    char *text = NULL;
+    if (std) {
+        const char *t = cm7_std_library(name);
+        text = t ? g_strdup(t) : NULL;
+    } else if (mt != -2 && !g_file_get_contents(key, &text, NULL, NULL)) text = NULL;
+    if (!text) { g_free(key); return NULL; }
+    /* a placeholder first: an include loop finds it and stops */
+    in = g_new0(Included, 1);
+    in->table = table_new();
+    in->private = g_ptr_array_new_with_free_func(g_free);
+    in->mtime = mt;
+    g_hash_table_replace(included_cache, g_strdup(key), in);
+    GArray *toks = lexer_tokenize(lang, text, -1);
+    char *origin = std ? g_strdup(key) : g_path_get_basename(key);
+    char *idir = std ? NULL : g_path_get_dirname(key);
+    scan_text(in->table, lang, text, toks, origin, idir, depth, in->private);
+    g_array_unref(toks);
+    g_free(origin);
+    g_free(idir);
+    g_free(text);
+    g_free(key);
+    return in;
+}
+
+static gboolean is_private(const Included *in, const char *name)
+{
+    for (guint i = 0; i < in->private->len; i++)
+        if (g_str_has_prefix(name, in->private->pdata[i])) return TRUE;
+    return FALSE;
+}
+
+/* what an include declares, into `table` (names already there win) */
+static void include_into(SymbolTable *table, const Included *in, gboolean hide_private)
+{
+    GHashTableIter it;
+    gpointer k, v;
+    g_hash_table_iter_init(&it, in->table->by_name);
+    while (g_hash_table_iter_next(&it, &k, &v)) {
+        const Symbol *s = v;
+        if (g_hash_table_contains(table->by_name, s->name) || (hide_private && is_private(in, s->name)))
+            continue;
+        Symbol *c = symbol_new(g_strdup(s->name), s->kind, g_strdup(s->type_name),
+                               s->members ? g_ptr_array_ref(s->members) : NULL);
+        c->params = g_strdup(s->params);
+        c->doc = g_strdup(s->doc);
+        c->origin = g_strdup(s->origin);
+        g_hash_table_insert(table->by_name, c->name, c);
+    }
+}
+
+/* #include <name> / #include "file" (a preprocessor token), or NULL */
+static char *include_name(const char *text, const Token *t, gboolean *std)
+{
+    const char *p = text + t->start, *e = p + t->length;
+    p++;
+    while (p < e && (*p == ' ' || *p == '\t')) p++;
+    if ((size_t)(e - p) < 8 || strncmp(p, "include", 7)) return NULL;
+    p += 7;
+    while (p < e && (*p == ' ' || *p == '\t')) p++;
+    if (p >= e || (*p != '<' && *p != '"')) return NULL;
+    char close = *p == '<' ? '>' : '"';
+    *std = *p == '<';
+    const char *s = ++p;
+    while (p < e && *p != close) p++;
+    if (p >= e || p == s) return NULL;
+    char *name = g_strndup(s, p - s);
+    if (*std && g_str_has_suffix(name, ".cm7")) name[strlen(name) - 4] = 0;
+    if (*std && (!strcmp(name, "cm7.h") || !strcmp(name, "cm7"))) { g_free(name); return NULL; }   /* the prelude */
+    return name;
+}
+
+/* #pragma private gt_ GT_: the prefixes of a library's own helpers */
+static void pragma_private(const char *text, const Token *t, GPtrArray *private)
+{
+    char *line = g_strndup(text + t->start + 1, t->length - 1);
+    char **w = g_strsplit_set(line, " \t", -1);
+    int n = 0;
+    for (char **q = w; *q; q++) {
+        if (!**q) continue;
+        if (n == 0 && strcmp(*q, "pragma")) break;
+        if (n == 1 && strcmp(*q, "private")) break;
+        if (n >= 2) g_ptr_array_add(private, g_strdup(*q));
+        n++;
+    }
+    g_strfreev(w);
+    g_free(line);
+}
+
+SymbolTable *symbols_scan(const Language *lang, const char *text, GArray *tokens)
+{
+    return symbols_scan_file(lang, text, tokens, NULL);
+}
+
+SymbolTable *symbols_scan_file(const Language *lang, const char *text, GArray *tokens, const char *path)
+{
+    SymbolTable *table = table_new();
+    char *dir = path ? g_path_get_dirname(path) : NULL;
+    scan_text(table, lang, text, tokens, NULL, dir, 0, NULL);
+    g_free(dir);
+    return table;
+}
+
+static void scan_text(SymbolTable *table, const Language *lang, const char *text, GArray *tokens,
+                      const char *origin, const char *dir, int depth, GPtrArray *private)
+{
     Token *toks = (Token *)tokens->data;
     guint *sig = g_new(guint, tokens->len + 1);
     guint nsig = 0;
@@ -409,7 +638,7 @@ SymbolTable *symbols_scan(const Language *lang, const char *text, GArray *tokens
             sig[nsig++] = i;
 
     Scan sc = { lang, text, toks, sig, nsig, table, g_new0(gboolean, nsig + 1),
-                g_new(int, nsig + 1), g_new(int, nsig + 1), g_new(int, nsig + 1) };
+                g_new(int, nsig + 1), g_new(int, nsig + 1), g_new(int, nsig + 1), origin };
 
     /* brackets: which ones match, and what encloses each token */
     {
@@ -451,6 +680,24 @@ SymbolTable *symbols_scan(const Language *lang, const char *text, GArray *tokens
         }
     }
 
+    /* includes: after this file's own types (they win), before its identifiers are coloured */
+    for (guint i = 0; i < nsig; i++) {
+        Token *t = TOK(&sc, i);
+        gboolean std = FALSE;
+        char *name = NULL;
+        if (t->category == TOK_PREPROCESSOR) {
+            if (private) pragma_private(text, t, private);
+            name = include_name(text, t, &std);
+        } else if (is_text(&sc, i, "import") && i + 1 < nsig && TOK(&sc, i + 1)->category == TOK_STRING
+                   && TOK(&sc, i + 1)->length > 2) {
+            name = g_strndup(text + TOK(&sc, i + 1)->start + 1, TOK(&sc, i + 1)->length - 2);
+        }
+        if (!name) continue;
+        const Included *in = include_get(lang, name, std, dir, depth + 1);
+        if (in) include_into(table, in, !origin);
+        g_free(name);
+    }
+
     /* re-categorise identifiers that name user types / constants */
     for (guint i = 0; i < tokens->len; i++) {
         Token *t = &toks[i];
@@ -471,7 +718,6 @@ SymbolTable *symbols_scan(const Language *lang, const char *text, GArray *tokens
     g_free(sc.in_body);
     g_free(sc.match); g_free(sc.brace); g_free(sc.paren);
     g_free(sig);
-    return table;
 }
 
 void symbols_free(SymbolTable *table)

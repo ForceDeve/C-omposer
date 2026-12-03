@@ -94,7 +94,7 @@ static GPtrArray *split_params(const char *params)
 }
 
 void sighelp_update(SigHelp *s, const Language *lang, const char *text, GArray *tokens,
-                    int cursor_char, const src_function *funcs, int n_funcs)
+                    int cursor_char, const src_function *funcs, int n_funcs, const SymbolTable *syms)
 {
     if (!tokens || !text) { sighelp_hide(s); return; }
 
@@ -135,6 +135,15 @@ void sighelp_update(SigHelp *s, const Language *lang, const char *text, GArray *
             ret = g_strdup(funcs[k].ret_type);
             params = g_strdup(funcs[k].param_text);
         }
+    if (!params) {                                      /* from an #include */
+        const Symbol *sym = symbols_lookup(syms, fname);
+        if (sym && sym->kind == SYM_FUNCTION && sym->params && sym->params[0] == '(') {
+            size_t n = strlen(sym->params);
+            ret = g_strdup(sym->type_name);
+            params = g_strndup(sym->params + 1, n >= 2 ? n - 2 : 0);
+            doc = sym->doc ? g_strdup(sym->doc) : NULL;
+        }
+    }
     if (!params) {
         const LangWord *w = language_lookup(lang, fname, strlen(fname));
         const char *detail = w ? w->detail : NULL;

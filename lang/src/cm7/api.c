@@ -126,6 +126,19 @@ int cm7_functions(const cm7_program *p, cm7_function *out, int max)
 
 bool cm7_has_loop(const cm7_program *p) { return program_find((cm7_program *)p, "loop") != NULL; }
 
+typedef struct { const char *name, *text; } StdLib;
+extern const StdLib cm7_std_libs[];
+const char *cm7_std_library(const char *name)
+{
+    for (int i = 0; name && cm7_std_libs[i].name; i++) if (!strcmp(cm7_std_libs[i].name, name)) return cm7_std_libs[i].text;
+    return NULL;
+}
+const char *cm7_std_library_name(int i)
+{
+    for (int k = 0; cm7_std_libs[k].name; k++) if (k == i) return cm7_std_libs[k].name;
+    return NULL;
+}
+
 /* ---- running ------------------------------------------------------ */
 
 static bool fail(cm7_program *p, Ctx *x)

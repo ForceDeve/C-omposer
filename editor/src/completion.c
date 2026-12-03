@@ -321,20 +321,23 @@ static void collect_words(Completion *c, const SymbolTable *syms, const char *pr
             switch (s->kind) {
             case SYM_TYPE:
                 category_badge(TOK_USER_TYPE, &glyph, &rank);
-                it = item_new(s->name, NULL, "user type", NULL, glyph, "user-type", rank);
+                char *det = s->origin ? g_strdup_printf("type · %s", s->origin) : g_strdup("user type");
+                it = item_new(s->name, NULL, det, s->doc, glyph, "user-type", rank);
+                g_free(det);
                 break;
             case SYM_FUNCTION: {
                 category_badge(TOK_FUNCTION, &glyph, &rank);
                 char *ins = g_strdup_printf("%s($0)", s->name);
-                char *det = g_strdup_printf("%s %s()", s->type_name ? s->type_name : "", s->name);
-                it = item_new(s->name, ins, det, NULL, glyph, "function", rank);
+                char *det = g_strdup_printf("%s %s%s%s%s", s->type_name ? s->type_name : "", s->name,
+                                            s->params ? s->params : "()", s->origin ? "  · " : "", s->origin ? s->origin : "");
+                it = item_new(s->name, ins, det, s->doc, glyph, "function", rank);
                 g_free(ins);
                 g_free(det);
                 break;
             }
             case SYM_VARIABLE:
                 category_badge(TOK_IDENTIFIER, &glyph, &rank);
-                it = item_new(s->name, NULL, s->type_name, NULL, glyph, "identifier", rank);
+                it = item_new(s->name, NULL, s->type_name, s->doc, glyph, "identifier", rank);
                 break;
             case SYM_CONSTANT:
             case SYM_MACRO:
