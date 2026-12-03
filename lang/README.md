@@ -70,6 +70,32 @@ Language extras are translated to C on the same lines (`src/source.c`): note lit
 
 Maths is Cm7's own (`src/cm7math.c`, `include/cm7math.h`): sin, exp, pow, tanh ... built only from + − × ÷ √, which IEEE 754 rounds identically everywhere, and compiled with `-ffp-contract=off`, so no machine or C library changes a sample. Within 2 ulp of glibc (`test_math`), inaudible against it (`tools/null_test.py`: below −120 dB), and as fast. Tables come from `tools/gen_cm7math_tables.py`.
 
+## Libraries: `#include`
+
+`#include <name>` brings in a standard library; they are built into `cm7` and the editor (`lib/std/*.cm7`, embedded at build time like the prelude), so a song needs no files beside it. `#include "drums.cm7"` (or `import "drums.cm7";`) brings in a file next to the song. Either is read once however many times it is included, before the file that includes it, so its types can be used there. `#include <cm7.h>` is the prelude, which is always there.
+
+### `<guitar>`
+
+Guitars played as a guitarist plays them: an acoustic (steel strings), a classical (nylon), an electric with any pickup (single coils at neck, neck+middle, middle, middle+bridge, bridge; humbuckers at neck, both, bridge) and a five-string banjo.
+
+```c
+#include <guitar>
+
+sound verse(void) {
+    guitar g = acoustic();                               /* classical(), electric(HUMBUCKER_BRIDGE), banjo() */
+    strum_pattern(&g, "C",  0,    "D.DU.UDU", 0.5b);     /* D U down/up, d u lighter, X a muted chuck */
+    strum_pattern(&g, "Am", 1bar, "D.DU.UDU", 0.5b);
+    fingerpick(&g, "F", 2bars, "B 3 b 2 B 1 b 2", 0.5b);  /* B b the bass strings, 1-6 the strings, "B1" a pinch */
+    tab(&g, 3bars, 0.25b, "e|-0-3h5-|\nB|-1-----|\nG|-------|");
+    finish(&g, 4bars);
+    return perform(&g);                                  /* an electric: amp(perform(&g), AMP_CRUNCH) */
+}
+```
+
+Chords are given by name; `voicing()` finds the shape a guitarist would hold (open chords in first position, barres, power chords for `E5`, the root in the bass). Also `pick`, `strum` (shape or name, `DOWN`/`UP`), `ghost` (a dead note), `harmonic`, `hammer`/`pull`, `slide`, `bend`/`release`, `shake` (vibrato), `mute`, `roll` (banjo), `tune(&g, TUNING_DROP_D)`, `capo`, `take` (another take for double tracking), and the fields `palm` (palm mute), `fingers` (pick to fingertips), `vibrato`, `loose_ms` (how much the timing breathes), `let_ring`, `tone`/`volume` (electric). Tabs understand frets, `h p / \ b r ~ x` and bar lines.
+
+The strings are physical models: a delay line per direction of vibration (two, a hair apart: the beating and two-stage decay of real strings), stiffness allpasses, frequency-dependent loss, a pluck shaped by what plucks it and where, pitch bending of the string that is ringing. An acoustic's body is eight wooden resonances heard by two mics, a classical's is smaller and warmer, a banjo's is a drum head; an electric hears the string where its pickups sit, through the coil. Measured: every kind in tune within 2 cents; a bend from C4 lands on D4 within 3 cents; the bridge pickup hears the 4th harmonic 10+ dB more than the neck. Fast because everything that doesn't change is worked out once per note, pitch moves are followed every 16 samples, and the body and coil run once on the whole guitar: `demo/guitars.cm7` (78 s of music) renders in 17 s on 2 threads and every piece starts playing within 45 ms.
+
 ## Program structure
 
 A song is a C-style program. `main()` takes no arguments (nothing to pass to an mp3); it plays sections in order. Sections, instruments and effects are ordinary functions, and they compose:

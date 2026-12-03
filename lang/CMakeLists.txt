@@ -21,6 +21,7 @@ add_library(cm7_runtime STATIC
         src/cm7/jit.c
         src/cm7/voices.c
         ${CMAKE_CURRENT_BINARY_DIR}/prelude_text.c
+        ${CMAKE_CURRENT_BINARY_DIR}/std_libs.c
 )
 target_include_directories(cm7_runtime PUBLIC include)
 find_package(PkgConfig REQUIRED)
@@ -34,6 +35,15 @@ add_custom_command(
                 -DOUT=${CMAKE_CURRENT_BINARY_DIR}/prelude_text.c -P ${CMAKE_CURRENT_SOURCE_DIR}/embed_prelude.cmake
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/lib/prelude.cm7 ${CMAKE_CURRENT_SOURCE_DIR}/embed_prelude.cmake
         COMMENT "Embedding the Cm7 prelude")
+
+# The standard libraries (#include <guitar> ...), built in the same way.
+file(GLOB CM7_STD_LIBS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/lib/std/*.cm7)
+add_custom_command(
+        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/std_libs.c
+        COMMAND ${CMAKE_COMMAND} -DDIR=${CMAKE_CURRENT_SOURCE_DIR}/lib/std
+                -DOUT=${CMAKE_CURRENT_BINARY_DIR}/std_libs.c -P ${CMAKE_CURRENT_SOURCE_DIR}/embed_std.cmake
+        DEPENDS ${CM7_STD_LIBS} ${CMAKE_CURRENT_SOURCE_DIR}/embed_std.cmake
+        COMMENT "Embedding the Cm7 standard libraries")
 
 # Programs that run Cm7 code: the interpreter finds library functions by
 # name (dlsym), so the whole runtime is linked in and its symbols exported.

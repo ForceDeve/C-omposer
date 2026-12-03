@@ -7,6 +7,8 @@
 #include "../src/cm7/cm7i.h"
 
 #include <locale.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -255,6 +257,105 @@ static void test_effects(void)
     cm7_free(p);
 }
 
+/* the strongest frequency within +-60 cents of hz, in cents (0.5 c steps), over [a, a+n) */
+static double peak_cents(const sound *s, uint32_t a, uint32_t n, double hz)
+{
+    double best = -1, at = 0;
+    for (int k = -120; k <= 120; k++) {
+        double f = hz * pow(2, k / 2400.0), w = 2 * M_PI * f / audio.rate, c = 2 * cos(w), s1 = 0, s2 = 0;
+        for (uint32_t i = 0; i < n && a + i < s->frames; i++) {
+            double h = 0.5 - 0.5 * cos(2 * M_PI * i / n);
+            double s0 = (s->l[a + i] + s->r[a + i]) * h + c * s1 - s2; s2 = s1; s1 = s0;
+        }
+        double m = s1 * s1 + s2 * s2 - c * s1 * s2;
+        if (m > best) { best = m; at = k / 2.0; }
+    }
+    return at;
+}
+static double level_at(const sound *s, uint32_t a, uint32_t n, double hz)
+{
+    double w = 2 * M_PI * hz / audio.rate, c = 2 * cos(w), s1 = 0, s2 = 0;
+    for (uint32_t i = 0; i < n && a + i < s->frames; i++) {
+        double h = 0.5 - 0.5 * cos(2 * M_PI * i / n);
+        double s0 = (s->l[a + i] + s->r[a + i]) * h + c * s1 - s2; s2 = s1; s1 = s0;
+    }
+    return sqrt(fabs(s1 * s1 + s2 * s2 - c * s1 * s2));
+}
+
+/* #include <guitar>, and the library itself */
+static void test_guitar(void)
+{
+    /* the frets of a shape as one number: (fret + 1) per string, low E first */
+    const char *shapes =
+        "#include <guitar>\n"
+        "int frets(string name) { guitar g = acoustic(); int f[6]; if (!voicing(&g, name, f)) return -1;\n"
+        "    int n = 0; for (int s = 0; s < 6; s++) n = n * 10 + f[s] + 1; return n; }\n"
+        "int g_major(void) { return frets(\"G\"); }\n"
+        "int b_minor(void) { return frets(\"Bm\"); }\n"
+        "int e_power(void) { return frets(\"E5\"); }\n";
+    num(shapes, "g_major", 431114, "G is 3 2 0 0 0 3");
+    num(shapes, "b_minor", 35543, "Bm is the barre x 2 4 4 3 2");
+    num(shapes, "e_power", 133000, "E5 is a power chord 0 2 2 x x x");
+    compile_error("#include <nope>\nint f(void) { return 0; }\n", "there is no standard library <nope>", "an unknown library");
+
+    /* #include "file.cm7": next to the song */
+    char dir[] = "/tmp/cm7incXXXXXX", path[64];
+    if (mkdtemp(dir)) {
+        snprintf(path, sizeof path, "%s/lib.cm7", dir);
+        FILE *f = fopen(path, "w");
+        if (f) { fputs("typedef struct { int x; } thing;\nint seven(void) { return 7; }\n", f); fclose(f); }
+        snprintf(path, sizeof path, "%s/song.cm7", dir);
+        cm7_program *p = cm7_compile("#include \"lib.cm7\"\nint f(void) { thing t = { seven() }; return t.x; }\n", path);
+        double got = 0;
+        CHECK(cm7_ok(p) && cm7_call_number(p, "f", &got) && got == 7, "#include \"lib.cm7\" (its types too): %s", cm7_errors(p));
+        cm7_free(p);
+        snprintf(path, sizeof path, "%s/lib.cm7", dir);
+        remove(path);
+        rmdir(dir);
+    }
+
+    const char *src =
+        "#include <guitar>\n"
+        "sound open_a(guitar g) { tempo(120bpm); pick(&g, 1, 0, 0, 100); finish(&g, 4b, 0); return perform(&g); }\n"
+        "sound ac(void) { return open_a(acoustic()); }\n"
+        "sound neck(void) { return open_a(electric(PICKUP_NECK)); }\n"
+        "sound bridge(void) { return open_a(electric(PICKUP_BRIDGE)); }\n"
+        "sound bent(void) { tempo(120bpm); guitar g = electric(PICKUP_NECK);\n"
+        "    tab(&g, 0, 1b, \"e|----|\\nB|----|\\nG|5b7-|\"); finish(&g, 6b, 0); return perform(&g); }\n";
+    cm7_program *p = cm7_compile(src, "t.cm7");
+    CHECK(cm7_ok(p), "guitar program: %s", cm7_errors(p));
+    if (!cm7_ok(p)) { cm7_free(p); return; }
+    sound a, b;
+    uint32_t r = audio.rate;
+    if (cm7_render(p, "ac", &a)) {
+        float pk = 0;
+        bool finite = true;
+        for (uint32_t i = 0; i < a.frames; i++) { finite &= isfinite(a.l[i]) && isfinite(a.r[i]); pk = fmaxf(pk, fmaxf(fabsf(a.l[i]), fabsf(a.r[i]))); }
+        CHECK(finite && pk > 0.05f && pk < 0.8f, "an acoustic note: finite, a sane level (peak %.3f)", pk);
+        double c = peak_cents(&a, r / 2, r, 110);
+        CHECK(fabs(c) <= 4, "the open A is in tune: %+.1f cents", c);
+        if (cm7_render(p, "ac", &b)) {
+            CHECK(b.frames == a.frames && !memcmp(a.l, b.l, a.frames * sizeof *a.l), "the same note renders the same bits");
+            sound_free(&b);
+        }
+        sound_free(&a);
+    } else CHECK(0, "render ac: %s", cm7_last_error(p));
+    if (cm7_render(p, "neck", &a) && cm7_render(p, "bridge", &b)) {
+        /* a neck pickup sits near a node of the 4th harmonic; the bridge one hears it strongly */
+        double n4 = level_at(&a, r / 4, r / 2, 440) / level_at(&a, r / 4, r / 2, 110);
+        double b4 = level_at(&b, r / 4, r / 2, 440) / level_at(&b, r / 4, r / 2, 110);
+        CHECK(20 * log10(b4 / n4) > 10, "the bridge pickup hears the 4th harmonic more than the neck: %+.1f dB", 20 * log10(b4 / n4));
+        sound_free(&a);
+        sound_free(&b);
+    } else CHECK(0, "render pickups: %s", cm7_last_error(p));
+    if (cm7_render(p, "bent", &a)) {
+        double before = peak_cents(&a, r / 10, r / 4, 261.63), after = peak_cents(&a, (uint32_t)(1.2 * r), r / 2, 293.66);
+        CHECK(fabs(before) <= 8 && fabs(after) <= 8, "a bend from C4 lands on D4: %+.1f c then %+.1f c", before, after);
+        sound_free(&a);
+    } else CHECK(0, "render bent: %s", cm7_last_error(p));
+    cm7_free(p);
+}
+
 /* GTK puts the editor in the user's locale; Romanian writes 0,5 */
 static void test_locale(void)
 {
@@ -278,6 +379,7 @@ int main(void)
     test_sound();
     test_voice_globals();
     test_effects();
+    test_guitar();
     printf("%d/%d checks passed\n", checks - failures, checks);
     return failures ? 1 : 0;
 }

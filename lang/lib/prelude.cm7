@@ -254,7 +254,7 @@ extern sound fx_shimmer(sound s, float32 size, float32 decay, float32 shimmer, f
 struct stereo { float32 l, r; };
 struct voice_state {
     float32 hz; float32 vel; note pitch; uint8_t edo; bool gate; float t;
-    float32 held; float32 from_hz; uint32_t index; float32 rate; float32 knob[8]; bool done;
+    float32 held; float32 from_hz; uint32_t index; uint32_t id; float32 rate; float32 knob[8]; bool done;
     stereo in;                 /* in an effect: the sound coming in, this sample */
     handle user_;              /* the interpreter's */
 };

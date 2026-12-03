@@ -49,7 +49,8 @@ typedef struct voice_state {
     double   t;               /* seconds since the note started                */
     float    held;            /* seconds the key is held for                   */
     float    from_hz;         /* the previous note (0 for the first): glide    */
-    uint32_t index;           /* which note of the part: 0, 1, 2, ...          */
+    uint32_t index;           /* which note of the part: 0, 1, 2, ... by start */
+    uint32_t id;              /* ... and by where it was written in the part   */
     float    rate;            /* samples per second the voice runs at          */
     float    knob[VOICE_KNOBS]; /* the instrument's knobs                      */
     bool     done;            /* set it to end the note now                    */

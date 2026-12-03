@@ -451,7 +451,7 @@ const voice_hooks *audio_voice_hooks;
 
 typedef struct {
     note_event e;
-    uint32_t at, gate, last, seed, index;
+    uint32_t at, gate, last, seed, index, id;
     float    from_hz;
 } instr_note_par;
 
@@ -478,10 +478,14 @@ typedef struct {
     float    bl[IGRID], br[IGRID];
 } instr_st;
 
+/* notes by start; at the same start, as written (qsort isn't stable, and
+ * C libraries differ: the order must not depend on which one) */
+typedef struct { note_event e; uint32_t id; } note_at;
 static int by_start(const void *a, const void *b)
 {
-    const note_event *x = a, *y = b;
-    return (x->start > y->start) - (x->start < y->start);
+    const note_at *x = a, *y = b;
+    if (x->e.start != y->e.start) return (x->e.start > y->e.start) - (x->e.start < y->e.start);
+    return (x->id > y->id) - (x->id < y->id);
 }
 
 static bool instr_start(sinst *I, void *vst)
@@ -573,6 +577,7 @@ static void instr_start_notes(const instr_par *p, instr_st *st, int64_t F)
         v->held = (float)(np->gate / p->rate);
         v->from_hz = np->from_hz;
         v->index = np->index;
+        v->id = np->id;
         v->rate = p->rate;
         memcpy(v->knob, p->ins.knob, sizeof v->knob);
         v->user = p->ins.user;
@@ -720,23 +725,24 @@ sound instrument_render(const instrument *ins, const part *notes)
     p->quiet_max = (uint32_t)(0.05f * p->rate);         /* 50 ms of silence after release: done */
     p->count = notes->count;
     if (notes->count && (ins->voice || ins->voice_stereo)) {
-        note_event *ev = malloc(notes->count * sizeof *ev);
+        note_at *ev = malloc(notes->count * sizeof *ev);
         p->n = calloc(notes->count, sizeof *p->n);
         if (!ev || !p->n) { free(ev); free(p->n); free(p); return (sound){ 0 }; }
-        memcpy(ev, notes->events, notes->count * sizeof *ev);
+        for (uint32_t i = 0; i < notes->count; i++) { ev[i].e = notes->events[i]; ev[i].id = i; }
         qsort(ev, notes->count, sizeof *ev, by_start);
         float prev_hz = 0;
         for (uint32_t i = 0; i < notes->count; i++) {
             instr_note_par *np = &p->n[i];
-            np->e = ev[i];
+            np->e = ev[i].e;
             np->index = i;
-            np->at = ticks_to_frames(ev[i].start);
-            np->gate = 2 * ticks_to_frames(ev[i].length);
+            np->id = ev[i].id;
+            np->at = ticks_to_frames(ev[i].e.start);
+            np->gate = 2 * ticks_to_frames(ev[i].e.length);
             if (np->gate < 2) np->gate = 2;
             np->last = np->gate + p->tail;                 /* internal samples */
-            np->seed = i + ev[i].pitch * 977u + ev[i].start;
+            np->seed = i + ev[i].e.pitch * 977u + ev[i].e.start;
             np->from_hz = prev_hz;
-            prev_hz = (float)note_freq_edo(ev[i].pitch, ev[i].edo);
+            prev_hz = (float)note_freq_edo(ev[i].e.pitch, ev[i].e.edo);
         }
         free(ev);
     } else {
@@ -756,7 +762,7 @@ sound instrument_render(const instrument *ins, const part *notes)
     shash_u64(&h, audio.rate);
     for (uint32_t i = 0; i < p->count; i++) {
         const instr_note_par *np = &p->n[i];
-        shash_u64(&h, np->at); shash_u64(&h, np->gate); shash_u64(&h, np->seed); shash_f32(&h, np->from_hz);
+        shash_u64(&h, np->at); shash_u64(&h, np->gate); shash_u64(&h, np->seed); shash_f32(&h, np->from_hz); shash_u64(&h, np->id);
         shash_u64(&h, (uint64_t)np->e.pitch << 16 | (uint64_t)np->e.velocity << 8 | np->e.edo);
     }
     /* a voice running song code keeps what it reads with the recipe */

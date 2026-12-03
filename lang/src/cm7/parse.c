@@ -937,8 +937,41 @@ static Ast *directive(P *p)
         p->i = end;
         return d;
     }
-    if (t->k == TK_IDENT && ((t->len == 7 && !strncmp(t->s, "include", 7)) || (t->len == 6 && !strncmp(t->s, "pragma", 6)))) {
-        skip_line(p, line);                   /* the prelude is always there */
+    if (t->k == TK_IDENT && t->len == 7 && !strncmp(t->s, "include", 7)) {
+        next(p);
+        Token *w = peek(p);
+        /* #include "drums.cm7": a file next to this one */
+        if (w->k == TK_STRING && w->pos.line == line) {
+            next(p);
+            Ast *a = node(p, D_IMPORT, w->pos);
+            a->name = arena_strdup(p->prog, w->str, -1);
+            skip_line(p, line);
+            return a;
+        }
+        /* #include <guitar>: a standard library (built into the compiler) */
+        if (is_p(w, '<') && w->pos.line == line) {
+            next(p);
+            char name[128];
+            int n = 0;
+            while (peek(p)->k != TK_EOF && peek(p)->pos.line == line && !is_p(peek(p), '>')) {
+                Token *k = next(p);
+                if (n + k->len < (int)sizeof name - 1) { memcpy(name + n, k->s, (size_t)k->len); n += k->len; }
+            }
+            name[n] = 0;
+            if (!is_p(peek(p), '>')) diag(p->d, w->pos, "#include <name> needs a closing >");
+            skip_line(p, line);
+            if (n > 4 && !strcmp(name + n - 4, ".cm7")) name[n -= 4] = 0;
+            if (!strcmp(name, "cm7.h") || !strcmp(name, "cm7")) return NULL;   /* the prelude: always there */
+            Ast *a = node(p, D_IMPORT, w->pos);
+            a->name = arena_strdup(p->prog, name, -1);
+            a->ival = 1;                      /* standard library */
+            return a;
+        }
+        skip_line(p, line);
+        return NULL;
+    }
+    if (t->k == TK_IDENT && t->len == 6 && !strncmp(t->s, "pragma", 6)) {
+        skip_line(p, line);
         return NULL;
     }
     diag(p->d, t->pos, "unknown directive (Cm7 knows #include and #define)");

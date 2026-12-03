@@ -1,0 +1,15 @@
+# Turns lib/std/*.cm7 into cm7_std_libs[] = { { "guitar", "<text>" }, ..., { 0 } }:
+# the standard libraries a song gets with #include <name>, built into the compiler.
+file(GLOB libs "${DIR}/*.cm7")
+list(SORT libs)
+set(out "/* generated from the files in lib/std */\ntypedef struct { const char *name, *text; } StdLib;\nconst StdLib cm7_std_libs[] = {\n")
+foreach(f ${libs})
+    get_filename_component(name "${f}" NAME_WE)
+    file(READ "${f}" content)
+    string(REPLACE "\\" "\\\\" content "${content}")
+    string(REPLACE "\"" "\\\"" content "${content}")
+    string(REPLACE "\n" "\\n\"\n\"" content "${content}")
+    string(APPEND out "    { \"${name}\",\n\"${content}\" },\n")
+endforeach()
+string(APPEND out "    { 0, 0 }\n};\n")
+file(WRITE "${OUT}" "${out}")
