@@ -9,6 +9,7 @@
 #include "cm7math.h"
 #include "stream.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -814,4 +815,233 @@ snode *snode_limit(snode *in, float ceiling_db)
     out.node = NULL;
     sound_free(&out);
     return n;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Convolution: a sound through an impulse response                   */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The mid of the input, (L + R) / 2, is convolved with the IR's left and
+ * right channels (two mics on one source: a guitar body, a room, a
+ * cabinet): out = dry * in + wet * (mid ⊗ ir). Uniformly partitioned
+ * overlap-save in blocks of CV_B: the IR's left and right go into one
+ * complex FFT (h_l + i h_r), and since the input is real, one forward and
+ * one inverse FFT per block give both outputs (real part left, imaginary
+ * right). The node reads a block ahead, so the output isn't delayed. Its
+ * own FFT, twiddles from Cm7's maths and a fixed order of operations: the
+ * same samples on any machine.
+ */
+#define CV_B 256
+#define CV_N (2 * CV_B)
+
+typedef struct {
+    int      parts;
+    float   *hre, *him;      /* parts x CV_N: the IR's spectrum, partition by partition */
+    float    wet, dry;
+    uint32_t irlen;
+} conv_par;
+
+static float cv_cos[CV_N / 2], cv_sin[CV_N / 2];
+static uint16_t cv_rev[CV_N];
+static pthread_once_t cv_once = PTHREAD_ONCE_INIT;
+
+static void cv_tables(void)
+{
+    for (int k = 0; k < CV_N / 2; k++) {
+        cv_cos[k] = (float)cm7_cos(2.0 * M_PI * k / CV_N);
+        cv_sin[k] = (float)cm7_sin(2.0 * M_PI * k / CV_N);
+    }
+    int bits = 0;
+    while ((1 << bits) < CV_N) bits++;
+    for (int i = 0; i < CV_N; i++) {
+        int r = 0;
+        for (int b = 0; b < bits; b++) if (i & (1 << b)) r |= 1 << (bits - 1 - b);
+        cv_rev[i] = (uint16_t)r;
+    }
+}
+
+/* in place, radix 2; inverse: conjugate twiddles (the 1/N is the caller's) */
+static void cv_fft(float *re, float *im, bool inverse)
+{
+    for (int i = 0; i < CV_N; i++) {
+        int j = cv_rev[i];
+        if (j > i) { float t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+    }
+    for (int len = 2; len <= CV_N; len <<= 1) {
+        int half = len >> 1, step = CV_N / len;
+        for (int i = 0; i < CV_N; i += len)
+            for (int k = 0; k < half; k++) {
+                float wr = cv_cos[k * step], wi = inverse ? cv_sin[k * step] : -cv_sin[k * step];
+                int a = i + k, b = a + half;
+                float xr = re[b] * wr - im[b] * wi, xi = re[b] * wi + im[b] * wr;
+                re[b] = re[a] - xr; im[b] = im[a] - xi;
+                re[a] += xr;        im[a] += xi;
+            }
+    }
+}
+
+typedef struct {
+    float   *xre, *xim;      /* the input's spectra, the last `parts` blocks (a ring) */
+    int      head;
+    float    prev[CV_B];     /* the block before (overlap-save) */
+    float    dl[CV_B], dr[CV_B], wl[CV_B], wr[CV_B];
+    int64_t  block;          /* the block in dl..wr, or -1 */
+} conv_st;
+
+static bool conv_start(sinst *I, void *vst)
+{
+    conv_st *st = vst;
+    const conv_par *p = I->n->par;
+    st->xre = calloc((size_t)p->parts * CV_N, sizeof(float));
+    st->xim = calloc((size_t)p->parts * CV_N, sizeof(float));
+    st->block = -1;
+    return st->xre && st->xim;
+}
+
+static void conv_stop(sinst *I, void *vst)
+{
+    (void)I;
+    conv_st *st = vst;
+    free(st->xre); free(st->xim);
+    st->xre = st->xim = NULL;
+}
+
+static void conv_block(sinst *I, conv_st *st, const conv_par *p, int64_t b)
+{
+    sinst_read(I, 0, b * CV_B, CV_B, st->dl, st->dr);
+    float re[CV_N], im[CV_N];
+    for (int i = 0; i < CV_B; i++) { re[i] = st->prev[i]; re[CV_B + i] = 0.5f * (st->dl[i] + st->dr[i]); }
+    memcpy(st->prev, re + CV_B, sizeof st->prev);
+    memset(im, 0, sizeof im);
+    cv_fft(re, im, false);
+    st->head = (st->head + p->parts - 1) % p->parts;
+    memcpy(st->xre + (size_t)st->head * CV_N, re, sizeof re);
+    memcpy(st->xim + (size_t)st->head * CV_N, im, sizeof im);
+    memset(re, 0, sizeof re);
+    memset(im, 0, sizeof im);
+    for (int q = 0; q < p->parts; q++) {
+        size_t at = (size_t)((st->head + q) % p->parts) * CV_N;
+        const float *xr = st->xre + at, *xi = st->xim + at;
+        const float *hr = p->hre + (size_t)q * CV_N, *hi = p->him + (size_t)q * CV_N;
+        for (int k = 0; k < CV_N; k++) {
+            re[k] += xr[k] * hr[k] - xi[k] * hi[k];
+            im[k] += xr[k] * hi[k] + xi[k] * hr[k];
+        }
+    }
+    cv_fft(re, im, true);
+    const float scale = 1.0f / CV_N;
+    for (int i = 0; i < CV_B; i++) { st->wl[i] = re[CV_B + i] * scale; st->wr[i] = im[CV_B + i] * scale; }
+    st->block = b;
+}
+
+static void conv_run(sinst *I, void *vst, float *L, float *R, uint32_t frames)
+{
+    conv_st *st = vst;
+    const conv_par *p = I->n->par;
+    for (uint32_t n = 0; n < frames; n++) {
+        int64_t t = I->pos + n, b = t / CV_B;
+        while (st->block < b) conv_block(I, st, p, st->block + 1);
+        int i = (int)(t - b * CV_B);
+        L[n] = p->dry * st->dl[i] + p->wet * st->wl[i];
+        R[n] = p->dry * st->dr[i] + p->wet * st->wr[i];
+    }
+    int64_t e = sinst_kid_end(I, 0);
+    if (e >= 0) I->end = e + p->irlen;
+}
+
+static void conv_par_free(conv_par *p)
+{
+    if (p) { free(p->hre); free(p->him); }
+    free(p);
+}
+static void conv_drop(snode *n) { conv_par_free(n->par); }
+
+static const snode_ops conv_ops = { "fx_convolve", sizeof(conv_st), conv_start, conv_run, conv_stop, conv_drop, CV_B, NULL };
+
+sound fx_convolve(sound s, sound ir, float wet, float dry)
+{
+    audio_fp_setup();
+    pthread_once(&cv_once, cv_tables);
+    if (empty(&s) || !sound_materialize(&ir) || !ir.frames) { sound_free(&ir); return s; }
+    conv_par *p = calloc(1, sizeof *p);
+    if (!p) { sound_free(&ir); return s; }
+    p->irlen = ir.frames;
+    p->parts = (int)((ir.frames + CV_B - 1) / CV_B);
+    p->wet = wet;
+    p->dry = dry;
+    p->hre = calloc((size_t)p->parts * CV_N, sizeof(float));
+    p->him = calloc((size_t)p->parts * CV_N, sizeof(float));
+    if (!p->hre || !p->him) { conv_par_free(p); sound_free(&ir); return s; }
+    for (int q = 0; q < p->parts; q++) {
+        float *re = p->hre + (size_t)q * CV_N, *im = p->him + (size_t)q * CV_N;
+        for (int i = 0; i < CV_B; i++) {
+            uint32_t k = (uint32_t)q * CV_B + (uint32_t)i;
+            re[i] = k < ir.frames ? ir.l[k] : 0;
+            im[i] = k < ir.frames ? ir.r[k] : 0;
+        }
+        cv_fft(re, im, false);
+    }
+    shash h;
+    shash_init(&h, conv_ops.name);
+    shash_f32(&h, wet);
+    shash_f32(&h, dry);
+    shash_u64(&h, ir.frames);
+    shash_bytes(&h, ir.l, ir.frames * sizeof(float));
+    shash_bytes(&h, ir.r, ir.frames * sizeof(float));
+    sound_free(&ir);
+
+    sound_marks *m = s.marks;
+    s.marks = NULL;
+    uint32_t len = s.length;
+    snode *in = sound_node(&s);
+    sound_free(&s);
+    snode *n = in ? snode_new(&conv_ops, p, len, 1) : NULL;
+    if (!n) { conv_par_free(p); snode_unref(in); sound out = { 0 }; out.marks = m; return out; }
+    n->kid[0] = in;
+    shash_done(&h, n);
+    return sound_finish(sound_of_node(n, m));
+}
+
+/* ------------------------------------------------------------------ */
+/*  Modes: an impulse response made of decaying sines                  */
+/* ------------------------------------------------------------------ */
+
+/* Every mode struck at once at time 0: mode k rings at hz[k] with quality
+ * q[k] (it decays by e every q / (pi hz) seconds), and gl[k], gr[k] are
+ * its peak gains (its height in the frequency response) at each side. The
+ * direct parts are a click at time 0. The last fifth fades out. Bodies,
+ * rooms' low ends, bells, plates: for fx_convolve. */
+sound modal_ir(const modal_bank *b, float seconds)
+{
+    audio_fp_setup();
+    if (!b || !(seconds > 0)) return (sound){ 0 };
+    uint32_t n = (uint32_t)(seconds * audio.rate);
+    sound s = sound_new(n ? n : 1);
+    if (!s.l) return s;
+    const double rate = audio.rate;
+    int count = b->n < 0 ? 0 : b->n > MODAL_MAX ? MODAL_MAX : b->n;
+    for (int k = 0; k < count; k++) {
+        double hz = b->hz[k], q = b->q[k] > 0.5f ? b->q[k] : 0.5;
+        if (!(hz > 0) || hz >= 0.45 * rate) continue;
+        double sigma = M_PI * hz / (q * rate), w = 2 * M_PI * hz / rate, r = cm7_exp(-sigma);
+        double cr = r * cm7_cos(w), ci = r * cm7_sin(w), zr = 1, zi = 0;
+        double al = b->gl[k] * 2 * sigma, ar = b->gr[k] * 2 * sigma;
+        for (uint32_t i = 1; i < s.frames; i++) {
+            double t = zr * cr - zi * ci;
+            zi = zr * ci + zi * cr;
+            zr = t;
+            s.l[i] += (float)(al * zi);
+            s.r[i] += (float)(ar * zi);
+        }
+    }
+    s.l[0] += b->direct_l;
+    s.r[0] += b->direct_r;
+    uint32_t from = s.frames - s.frames / 5;
+    for (uint32_t i = from; i < s.frames; i++) {
+        float g = (float)(0.5 + 0.5 * cm7_cos(M_PI * (double)(i - from) / (double)(s.frames - from)));
+        s.l[i] *= g;
+        s.r[i] *= g;
+    }
+    return s;
 }

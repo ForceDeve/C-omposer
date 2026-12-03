@@ -2,6 +2,7 @@
  * test_cm7.c — the Cm7 language: front end, interpreter, safety, library.
  */
 #include "cm7lang.h"
+#include "audio.h"
 #include "music.h"
 #include "voice.h"
 #include "../src/cm7/cm7i.h"
@@ -282,6 +283,85 @@ static double level_at(const sound *s, uint32_t a, uint32_t n, double hz)
     return sqrt(fabs(s1 * s1 + s2 * s2 - c * s1 * s2));
 }
 
+/* level of a stretch (seconds), dB */
+static double rms_db(const sound *s, double a, double b)
+{
+    uint32_t i0 = (uint32_t)(a * audio.rate), i1 = (uint32_t)(b * audio.rate);
+    double e = 0;
+    uint32_t n = 0;
+    for (uint32_t i = i0; i < i1 && i < s->frames; i++, n++) e += 0.25 * (s->l[i] + s->r[i]) * (s->l[i] + s->r[i]);
+    return 10 * log10(n ? e / n + 1e-30 : 1e-30);
+}
+/* how bright a stretch is: the energy of its 2nd difference over its energy, dB */
+static double bright_db(const sound *s, double a, double b)
+{
+    uint32_t i0 = (uint32_t)(a * audio.rate) + 1, i1 = (uint32_t)(b * audio.rate);
+    double e = 0, h = 0;
+    for (uint32_t i = i0; i + 1 < i1 && i + 1 < s->frames; i++) {
+        double x = 0.5 * (s->l[i] + s->r[i]), d = 0.5 * (s->l[i + 1] + s->r[i + 1]) - 2 * x + 0.5 * (s->l[i - 1] + s->r[i - 1]);
+        e += x * x; h += d * d;
+    }
+    return 10 * log10((h + 1e-30) / (e + 1e-30));
+}
+
+/* modal_ir: each mode's peak gain is what was asked, at each side */
+static void test_modal(void)
+{
+    modal_bank b = { 0 };
+    b.n = 2;
+    b.hz[0] = 1000; b.q[0] = 50; b.gl[0] = 0.5f; b.gr[0] = 0.25f;
+    b.hz[1] = 3000; b.q[1] = 30; b.gl[1] = -0.2f; b.gr[1] = 0.4f;
+    b.direct_l = 0; b.direct_r = 0;
+    sound ir = modal_ir(&b, 0.4f);
+    CHECK(ir.frames == (uint32_t)(0.4f * audio.rate), "modal_ir: %u frames", ir.frames);
+    double worst = 0;
+    for (int k = 0; k < 2; k++) {
+        double w = 2 * M_PI * b.hz[k] / audio.rate;
+        for (int side = 0; side < 2; side++) {
+            const float *x = side ? ir.r : ir.l;
+            double c = 0, sn = 0;
+            for (uint32_t i = 0; i < ir.frames; i++) { c += x[i] * cos(w * i); sn += x[i] * sin(w * i); }
+            double want = fabs(side ? b.gr[k] : b.gl[k]);
+            worst = fmax(worst, fabs(20 * log10(hypot(c, sn) / want)));
+        }
+    }
+    CHECK(worst < 1.0, "modal_ir: modes peak at their gains (worst %.2f dB off)", worst);
+    sound_free(&ir);
+}
+
+/* fx_convolve: the same as convolving directly, both channels, any length */
+static void test_convolve(void)
+{
+    uint32_t n = 3000, m = 1300;
+    sound x = sound_new(n), ir = sound_new(m);
+    uint32_t seed = 1;
+    for (uint32_t i = 0; i < n; i++) {
+        seed = seed * 1664525u + 1013904223u; x.l[i] = (seed >> 8) / 8388608.0f - 1;
+        seed = seed * 1664525u + 1013904223u; x.r[i] = (seed >> 8) / 8388608.0f - 1;
+    }
+    for (uint32_t i = 0; i < m; i++) {
+        seed = seed * 1664525u + 1013904223u; ir.l[i] = ((seed >> 8) / 8388608.0f - 1) * expf(-(float)i / 300);
+        seed = seed * 1664525u + 1013904223u; ir.r[i] = ((seed >> 8) / 8388608.0f - 1) * expf(-(float)i / 200);
+    }
+    sound xc = sound_copy(&x), irc = sound_copy(&ir);
+    sound y = fx_convolve(xc, irc, 0.7f, 0.3f);
+    CHECK(sound_materialize(&y) && y.frames >= n + m - 1, "convolve: %u frames, want %u", y.frames, n + m - 1);
+    double worst = 0, peak = 0;
+    for (uint32_t t = 0; t < n + m - 1 && t < y.frames; t++) {
+        double wl = 0, wr = 0;
+        for (uint32_t k = 0; k < m; k++) {
+            if (k > t || t - k >= n) continue;
+            double mid = 0.5 * ((double)x.l[t - k] + x.r[t - k]);
+            wl += mid * ir.l[k]; wr += mid * ir.r[k];
+        }
+        double el = 0.3 * (t < n ? x.l[t] : 0) + 0.7 * wl, er = 0.3 * (t < n ? x.r[t] : 0) + 0.7 * wr;
+        worst = fmax(worst, fmax(fabs(el - y.l[t]), fabs(er - y.r[t])));
+        peak = fmax(peak, fmax(fabs(el), fabs(er)));
+    }
+    CHECK(worst < 1e-5 * peak * 100, "convolve matches direct convolution: worst error %.2g of peak %.2g (%.0f dB)", worst, peak, 20 * log10(worst / peak));
+    sound_free(&y); sound_free(&x); sound_free(&ir);
+}
+
 /* humanize(): timing a person's way; 1 = within a tick */
 static void test_humanize(void)
 {
@@ -379,6 +459,47 @@ static void test_guitar(void)
         sound_free(&a);
     } else CHECK(0, "render bent: %s", cm7_last_error(p));
     cm7_free(p);
+
+    /* sympathetic strings: a fretted A, stopped after a second. The open
+     * strings that share its partials ring on; not when sympathy is off,
+     * nor when the hand holds them all quiet */
+    const char *sym =
+        "#include <guitar>\n"
+        "sound fretted_a(float amount) { tempo(60bpm); guitar g = acoustic(); sympathy(&g, amount);\n"
+        "    pick(&g, 0, 5, 0, 100); mute(&g, 0, 1b); finish(&g, 4b, 0); return perform(&g); }\n"
+        "sound on(void) { return fretted_a(1); }\n"
+        "sound off(void) { return fretted_a(0); }\n"
+        "sound held(void) { tempo(60bpm); guitar g = acoustic(); pick(&g, 0, 5, 0, 100);\n"
+        "    for (int s = 1; s < 6; s++) ghost(&g, s, 0, 1);\n"
+        "    mute(&g, 0, 1b); finish(&g, 4b, 0); return perform(&g); }\n"
+        "sound strum_at(float mm) { tempo(60bpm); guitar g = acoustic(); action(&g, mm);\n"
+        "    int e[6] = { 0, 2, 2, 1, 0, 0 }; strum(&g, e, 0, DOWN, 120); finish(&g, 3b); return perform(&g); }\n"
+        "sound normal(void) { return strum_at(2.3); }\n"
+        "sound low(void) { return strum_at(1.2); }\n";
+    p = cm7_compile(sym, "s.cm7");
+    CHECK(cm7_ok(p), "sympathy program: %s", cm7_errors(p));
+    if (!cm7_ok(p)) { cm7_free(p); return; }
+    sound c;
+    if (cm7_render(p, "on", &a) && cm7_render(p, "off", &b) && cm7_render(p, "held", &c)) {
+        double ra = rms_db(&a, 1.1, 1.5) - rms_db(&a, 0.1, 0.9);
+        double rb = rms_db(&b, 1.1, 1.5) - rms_db(&b, 0.1, 0.9);
+        double rc = rms_db(&c, 1.1, 1.5) - rms_db(&c, 0.1, 0.9);
+        CHECK(ra > -30 && ra < -10, "the open strings ring on after a fretted A: %.1f dB", ra);
+        CHECK(rb < -45 && rc < -45, "not with sympathy off (%.1f dB), nor with the strings held (%.1f dB)", rb, rc);
+        double a2 = level_at(&a, (uint32_t)(1.2 * r), r, 220), e1 = level_at(&a, (uint32_t)(1.2 * r), r, 82.41);
+        CHECK(20 * log10(a2 / e1) > 20, "what rings is the A's partials, not the low E's: %+.1f dB", 20 * log10(a2 / e1));
+        sound_free(&a); sound_free(&b); sound_free(&c);
+    } else CHECK(0, "render sympathy: %s", cm7_last_error(p));
+
+    /* fret buzz: a low action rattles on a hard strum, a normal one doesn't */
+    if (cm7_render(p, "normal", &a) && cm7_render(p, "low", &b)) {
+        double d = bright_db(&b, 0.15, 0.5) - bright_db(&a, 0.15, 0.5);
+        CHECK(d > 6, "a low action buzzes on a hard strum: %+.1f dB of highs", d);
+        double lv = rms_db(&a, 0.0, 1.0);
+        CHECK(lv > -40 && lv < -10, "the body's level is sane: %.1f dB", lv);
+        sound_free(&a); sound_free(&b);
+    } else CHECK(0, "render buzz: %s", cm7_last_error(p));
+    cm7_free(p);
 }
 
 /* GTK puts the editor in the user's locale; Romanian writes 0,5 */
@@ -406,6 +527,8 @@ int main(void)
     test_effects();
     test_guitar();
     test_humanize();
+    test_convolve();
+    test_modal();
     printf("%d/%d checks passed\n", checks - failures, checks);
     return failures ? 1 : 0;
 }

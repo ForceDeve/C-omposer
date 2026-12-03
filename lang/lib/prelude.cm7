@@ -320,6 +320,13 @@ extern sound fx_compress(sound s, float32 threshold_db, float32 ratio, float32 a
 extern sound fx_pump(sound s, uint32_t every, float32 depth, float32 release);
 extern sound fx_limit(sound s, float32 ceiling_db);
 extern sound fx_shimmer(sound s, float32 size, float32 decay, float32 shimmer, float32 mix);
+/* the mid of s through an impulse response (left and right: two mics): dry * s + wet * (mid conv ir) */
+extern sound fx_convolve(sound s, sound ir, float32 wet = 1, float32 dry = 0);
+/* an impulse response made of modes (decaying sines struck at once): mode k at
+ * hz[k], quality q[k], peak gain gl[k] / gr[k] at each side, plus a click at 0 */
+#define MODAL_MAX 256
+struct modal_bank { int32_t n; float32 hz[256]; float32 q[256]; float32 gl[256]; float32 gr[256]; float32 direct_l; float32 direct_r; };
+extern sound modal_ir(const modal_bank *b, float32 seconds);
 
 /* ---- your own synths: voices ------------------------------------- */
 

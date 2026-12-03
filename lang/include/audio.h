@@ -351,6 +351,20 @@ sound fx_limit(sound s, float ceiling_db);                                 /* tr
 /* A reverb whose tail climbs in octaves (each trip round adds the octave
  * above): shimmer 0..0.85 is how much climbs back in. */
 sound fx_shimmer(sound s, float size, float decay_seconds, float shimmer, float mix);
+/* The mid of s through an impulse response (its left and right: two mics):
+ * out = dry * s + wet * (mid convolved with ir). Partitioned FFT, no latency. */
+sound fx_convolve(sound s, sound ir, float wet, float dry);
+
+/* An impulse response made of modes (decaying sines struck at once): mode k
+ * at hz[k], quality q[k], peak gain gl[k] / gr[k] at each side; plus a click
+ * at time 0. The last fifth fades. For fx_convolve: bodies, plates, bells. */
+#define MODAL_MAX 256
+typedef struct {
+    int32_t n;
+    float   hz[MODAL_MAX], q[MODAL_MAX], gl[MODAL_MAX], gr[MODAL_MAX];
+    float   direct_l, direct_r;
+} modal_bank;
+sound modal_ir(const modal_bank *b, float seconds);
 
 /* ------------------------------------------------------------------ */
 /*  Song: the timeline main() plays onto                               */

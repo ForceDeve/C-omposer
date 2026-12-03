@@ -24,19 +24,24 @@
  *   bridge: thin and bright; near the neck: round). Hard plucks go a little
  *   sharp and settle. Bends, slides, hammer-ons and pull-offs change the
  *   length of the string that is already ringing, as a real hand does.
- *   Then the instrument: an acoustic's body is a set of wooden resonances
- *   picked up by two mics; a classical's body is smaller and warmer; an
+ *   Then the instrument: an acoustic's body is its impulse response, a
+ *   few strong low modes and a dense forest of wooden ones above, heard by
+ *   two mics, through which the strings are convolved; a classical's body
+ *   is smaller and warmer; a banjo's bridge stands on a drum head; an
  *   electric's pickups hear the string at their place on it (each pickup
- *   position has its own colour) through the coil's resonance; a banjo's
- *   bridge stands on a drum head.
+ *   position has its own colour) through the coil's resonance. The strings
+ *   not being played ring along through the bridge (sympathetic strings),
+ *   and a string that swings closer to the frets than the action slaps
+ *   them (fret buzz).
  *
  * How it stays fast
  *   Everything a note needs that doesn't change (filter coefficients, the
  *   tuning of the loop) is worked out once when the note starts. Pitch
  *   moves are followed every 16 samples and glided in between. The pluck
- *   costs nothing once it is over. The body, the pickup coil and the mics
- *   are linear, so they run once on the whole instrument instead of on
- *   every string.
+ *   costs nothing once it is over. The body, the sympathetic strings, the
+ *   pickup coil and the mics are linear, so they run once on the whole
+ *   instrument instead of on every string; the body's impulse response is
+ *   made once per kind (in C, by modal_ir) and convolved by FFT.
  */
 
 #pragma private gt_ GT_
@@ -82,6 +87,7 @@ typedef struct {
     float32 attack;          /* 1 plucked; 0.3 a tap; 0 a dead note (x)         */
     float32 vibrato;         /* cents, once the note has settled                */
     float32 harmonic;        /* 0, or the harmonic touched (2: 12th fret ...)   */
+    int32_t fret;            /* where it is fretted (0: open)                   */
     int32_t nmoves;
     gt_move move[GT_MOVES];
 } gt_note;
@@ -89,6 +95,15 @@ typedef struct {
 /* The notes of the guitar being rendered, by v->id (copied in by perform) */
 #define GT_MAX 1024
 gt_note gt_tab[GT_MAX];
+
+/* When each string is being played or held by the hand, in seconds (for the
+ * sympathetic strings: a string in use doesn't ring along). Per string, in
+ * order; written by perform. */
+#define GT_BUSY 2048
+float gt_busy_a[6][GT_BUSY], gt_busy_b[6][GT_BUSY];
+int   gt_busy_n[6];
+float gt_tune_hz[6];               /* the open strings (with the capo) */
+int   gt_nstrings;
 
 /* ------------------------------------------------------------------ */
 /*  Small maths (when a note starts: never per sample)                 */
@@ -149,6 +164,9 @@ float gt_smooth(float x) { x = x < 0 ? 0 : x > 1 ? 1 : x; return x * x * (3 - 2 
 /*  One string                                                         */
 /* ------------------------------------------------------------------ */
 
+#define GT_BODY_GAIN 0.85           /* the body's level */
+#define GT_RATTLE 2.0               /* how loud the slap against the fret is */
+#define GT_BUZZ_K 0.042             /* swing per mm of action: at 2.3 mm the hardest strum just misses */
 #define GT_CTRL 16                 /* samples between pitch updates */
 #define GT_COMB 768                /* pluck-position delay, samples (down to ~60 Hz at 2 x 48k) */
 
@@ -178,6 +196,9 @@ typedef struct {
     /* electric pickups: where they hear the string (fraction of a trip), how much */
     int   npu;
     float pu_at[4], pu_g[4];
+    /* the frets: how far the string swings towards them before it hits one */
+    float buzz_h, disp, disp_c;    /* the fret's gap; where the string is (its loop, smoothed at the note's pitch) */
+    uint32_t rng;                  /* the rattle's noise */
 } gt_string_st;
 
 /* the model of each kind, for string s at hz */
@@ -299,6 +320,14 @@ gt_string_st gt_setup(voice v, int kind) {
         st.npu = k;
         for (int i = 0; i < k; i++) { st.pu_at[i] = at[i]; st.pu_g[i] = g[i] * 0.55 / k; }
     }
+    /* fret buzz: the gap to the frets, from the action (mm at the 12th fret);
+     * the string sits higher further up the neck */
+    float act = v->knob[1] > 0 ? v->knob[1] : 2.3;
+    st.buzz_h = act * GT_BUZZ_K * (1 + 0.02 * n.fret);
+    if (n.harmonic > 1) st.buzz_h *= 4;                    /* touched: it hardly swings */
+    st.rng = v->id * 2654435761u + 12345;
+    st.disp = 0;
+    st.disp_c = exp(-2 * GT_PI * hz / rate);
     st.ready = true;
     return st;
 }
@@ -378,6 +407,17 @@ stereo gt_string(voice v, int kind) {
     float pa = st.a.p + (st.a.pd - st.a.p) * st.damp, ga = st.a.g + (st.a.gd - st.a.g) * st.damp;
     st.a.lp = (1 - pa) * x + pa * st.a.lp;
     float ya = e * 0.62 + ga * st.a.lp;
+    /* the frets: the loop carries the string's speed; where it is, is that
+     * smoothed. Past the gap it lands on a fret: a slap (as loud as the
+     * string is fast, i.e. its whole swing), and it is pushed back */
+    float rattle = 0;
+    st.disp = st.disp_c * st.disp + (1 - st.disp_c) * ya;
+    if (st.disp < -st.buzz_h) {
+        float pen = -st.buzz_h - st.disp;
+        st.rng = st.rng * 1664525u + 1013904223u;
+        rattle = ((st.rng >> 8) / 8388608.0 - 1.0) * (st.buzz_h + (pen < st.buzz_h ? pen : st.buzz_h)) * GT_RATTLE;
+        ya += 0.3 * pen + rattle;
+    }
     feed(da, ya);
 
     /* direction b: a hair sharp, rings longer */
@@ -392,9 +432,10 @@ stereo gt_string(voice v, int kind) {
         float out = 0;
         for (int i = 0; i < st.npu; i++)
             out += st.pu_g[i] * ((ya + 0.4 * yb) - tap(da, st.pu_at[i] * st.per / rate));
+        out += 0.3 * rattle;
         return stereo_of(out, 0);
     }
-    return stereo_of(0.5 * (ya + st.mix_b * yb), 0.5 * air);
+    return stereo_of(0.5 * (ya + st.mix_b * yb), 0.5 * air + 0.5 * rattle);
 }
 
 /* the voices: one per kind (the instrument's sound is added after, once) */
@@ -424,23 +465,137 @@ const float gt_head[8][3] = {
 
 float gt_res(float q) { return (2.0 - 1.0 / q) / 1.98; }
 
-/* bridge in, two mics out: one at the lower bout (body), one at the 12th fret (string) */
-stereo gt_body(voice v) {
+/* -1..1 from a number (the same everywhere) */
+float gt_hash(uint32_t x) {
+    x ^= x >> 15; x *= 0x2c1b3c6du; x ^= x >> 12; x *= 0x297a2d39u; x ^= x >> 15;
+    return (x >> 8) / 8388608.0 - 1.0;
+}
+
+/* --- sympathetic strings --------------------------------------------- */
+
+/* The strings not being played hang off the same bridge: every note shakes
+ * them, and those whose partials it shares ring along (play an A anywhere
+ * and the open A and E strings answer). One loop per open string, driven by
+ * the bridge and heard through it. A string being played, or held quiet by
+ * the hand, doesn't: its loop is stopped while it is busy. */
+#define GT_SYM_LEN 4096
+
+typedef struct {
+    bool  ready;
+    int   ns, w;
+    float buf[6 * GT_SYM_LEN];
+    float per[6], g[6], p[6], lp[6], until[6];
+    int   at[6];
+    float drive;
+} gt_sym_st;
+
+/* strings in, strings and their sympathy out (and the pick's noise, for the body) */
+stereo gt_bridge(voice v) {
+    keep gt_sym_st st;
     int kind = (int)v->knob[0];
-    float bridge = v->in.l, air = v->in.r;
-    float body = 0;
-    for (int m = 0; m < 8; m++) {
+    float rate = v->rate, t = v->t;
+    if (!st.ready) {
+        st.ns = gt_nstrings;
+        for (int s = 0; s < 6; s++) {
+            float hz = gt_tune_hz[s] > 20 ? gt_tune_hz[s] : 82.4, low = 82.4 / hz;
+            gt_pol q = gt_loss(hz, gt_ring(kind, low), gt_ring_hi(kind, low), 0.05, 0.02, rate, 0);
+            st.per[s] = rate / hz - q.comp;
+            if (st.per[s] > GT_SYM_LEN - 2) st.per[s] = GT_SYM_LEN - 2;
+            st.g[s] = q.g; st.p[s] = q.p; st.lp[s] = 0; st.until[s] = -1; st.at[s] = 0;
+        }
+        for (int i = 0; i < 6 * GT_SYM_LEN; i++) st.buf[i] = 0;
+        st.w = 0;
+        st.drive = v->knob[1] * (kind == GUITAR_ELECTRIC ? 0.0012 : kind == GUITAR_BANJO ? 0.003 : 0.004);
+        st.ready = true;
+    }
+    float bridge = v->in.l, air = v->in.r, ring = 0;
+    for (int s = 0; s < st.ns; s++) {
+        while (st.at[s] < gt_busy_n[s] && gt_busy_a[s][st.at[s]] <= t) {
+            if (gt_busy_b[s][st.at[s]] > st.until[s]) st.until[s] = gt_busy_b[s][st.at[s]];
+            st.at[s] += 1;
+        }
+        int base = s * GT_SYM_LEN;
+        float rp = st.w - st.per[s];
+        if (rp < 0) rp += GT_SYM_LEN;
+        int i = (int)rp;
+        float f = rp - i;
+        int j = i + 1 == GT_SYM_LEN ? 0 : i + 1;
+        float x = st.buf[base + i] + f * (st.buf[base + j] - st.buf[base + i]);
+        st.lp[s] = (1 - st.p[s]) * x + st.p[s] * st.lp[s];
+        float y = t < st.until[s] ? 0 : st.g[s] * st.lp[s];
+        ring += y;
+        st.buf[base + st.w] = y + st.drive * bridge;
+    }
+    st.w = st.w + 1 == GT_SYM_LEN ? 0 : st.w + 1;
+    if (kind == GUITAR_ELECTRIC) return stereo_of(bridge + ring, 0);
+    float x = bridge + ring + 1.6 * air;
+    return stereo_of(x, x);
+}
+
+/* --- the body ---------------------------------------------------------- */
+
+/* A real guitar body is hundreds of wooden resonances overlapping: a few
+ * strong low ones (the air in the box ~100 Hz, the top ~200 Hz) and above
+ * ~400 Hz a dense, irregular forest whose shape differs at every point of
+ * the top. Its impulse response is made from those (modal_ir: deterministic,
+ * the same body every time), heard by two mics (lower bout, 12th fret: each
+ * hears the modes with its own strengths), and the strings go through it by
+ * convolution. A mode's level is its peak gain. */
+
+/* add a mode: hz, quality, peak gain at each mic */
+void gt_mode(modal_bank *b, float hz, float q, float gl, float gr) {
+    if (b->n >= MODAL_MAX) return;
+    b->hz[b->n] = hz; b->q[b->n] = q; b->gl[b->n] = gl; b->gr[b->n] = gr;
+    b->n += 1;
+}
+
+modal_bank gt_body_modes(guitar_kind kind) {
+    modal_bank b;
+    b.n = 0;
+    /* the strong low modes (the tables' last entry, a broad lump up top, is the forest's now) */
+    for (int m = 0; m < 7; m++) {
         float hz = kind == GUITAR_CLASSICAL ? gt_classic[m][0] : kind == GUITAR_BANJO ? gt_head[m][0] : gt_dread[m][0];
         float q  = kind == GUITAR_CLASSICAL ? gt_classic[m][1] : kind == GUITAR_BANJO ? gt_head[m][1] : gt_dread[m][1];
         float lv = kind == GUITAR_CLASSICAL ? gt_classic[m][2] : kind == GUITAR_BANJO ? gt_head[m][2] : gt_dread[m][2];
-        body += lv * bandpass(bridge, hz, gt_res(q));
+        gt_mode(&b, hz, q, 2.0 * lv, (1.1 + 0.3 * gt_hash(m * 7 + 3)) * lv);
     }
-    float direct = highpass(bridge, kind == GUITAR_BANJO ? 180 : 90, 0.0);
-    if (kind == GUITAR_BANJO) {                    /* the head: bright, little low end */
-        body = highpass(body, 160, 0.1);
-        return stereo_of(0.75 * body + 0.55 * direct + air * 0.9, 0.55 * body + 0.8 * direct + air * 1.1);
+    /* the forest: modes closer together the higher they go (about 60 per
+     * octave), each with its own strength at each mic */
+    float lo = kind == GUITAR_BANJO ? 520 : 330, hi = kind == GUITAR_CLASSICAL ? 7000 : 11000;
+    float top = kind == GUITAR_CLASSICAL ? 1800 : kind == GUITAR_BANJO ? 4500 : 3200;
+    float lvl = kind == GUITAR_BANJO ? 0.42 : kind == GUITAR_CLASSICAL ? 0.30 : 0.34;
+    float f = lo;
+    uint32_t k = 1;
+    while (f < hi && b.n < 220) {
+        float hz = f * (1 + 0.006 * gt_hash(k * 3 + 1));
+        float env = lvl * (f < 500 ? 0.4 + 0.6 * (f - lo) / (500 - lo) : 1) * (f > top ? pow(top / f, 1.3) : 1);
+        /* a mode's strength at a point: roughly Gaussian (a sum of three), any sign */
+        float x = 0.58 * (gt_hash(k * 11 + 2) + gt_hash(k * 13 + 5) + gt_hash(k * 17 + 7));
+        float y = 0.58 * (gt_hash(k * 19 + 4) + gt_hash(k * 23 + 6) + gt_hash(k * 29 + 8));
+        float q = (kind == GUITAR_BANJO ? 35 : 28) * (1 + 0.5 * gt_hash(k * 31 + 9)) * (f > 2000 ? pow(2000 / f, 0.3) : 1);
+        gt_mode(&b, hz, q, env * x, env * (0.75 * y + 0.25 * x));
+        f *= exp2(1.0 / 60.0) * (1 + 0.25 * gt_hash(k * 37 + 10));
+        k += 1;
     }
-    return stereo_of(0.80 * body + 0.45 * direct + air * 0.7, 0.50 * body + 0.75 * direct + air * 1.2);
+    /* the string heard straight, not through the wood */
+    b.direct_l = kind == GUITAR_BANJO ? 0.35 : 0.22;
+    b.direct_r = kind == GUITAR_BANJO ? 0.55 : 0.42;
+    return b;
+}
+
+/* the body's impulse response, made once per kind */
+sound gt_ir[4];
+bool  gt_ir_made[4];
+
+sound gt_body_ir(guitar_kind kind) {
+    int k = (int)kind;
+    if (k < 0 || k > 3) k = 0;
+    if (!gt_ir_made[k]) {
+        modal_bank b = gt_body_modes(kind);
+        gt_ir[k] = modal_ir(&b, kind == GUITAR_BANJO ? 0.3 : 0.4);
+        gt_ir_made[k] = true;
+    }
+    return gt_ir[k];
 }
 
 /* an electric's pickup coil and cable: a resonance, lower and broader for
@@ -472,6 +627,8 @@ typedef struct {
     float    human;                /* humanize(&g, tightness): -1 off */
     float    palm;                 /* palm mute on what's picked now, 0..1 */
     float    vibrato;              /* cents on held notes */
+    float    action;               /* string height at the 12th fret, mm: low buzzes */
+    float    sympathy;             /* how much the open strings ring along, 0..1 */
     bool     let_ring;             /* tabs: notes ring under the next (else the hand stops them) */
     uint32_t take;                 /* another take: other small differences */
     uint32_t seed;
@@ -499,6 +656,8 @@ guitar guitar_new(guitar_kind kind) {
     g.fingers = kind == GUITAR_CLASSICAL ? 1.0 : 0.0;
     g.loose_ms = kind == GUITAR_ELECTRIC ? 4 : 7;
     g.palm = 0; g.vibrato = 0;
+    g.action = kind == GUITAR_CLASSICAL ? 3.2 : kind == GUITAR_ELECTRIC ? 2.0 : kind == GUITAR_BANJO ? 2.4 : 2.3;
+    g.sympathy = 1;
     g.let_ring = kind != GUITAR_ELECTRIC;
     g.take = 1;
     g.seed = 747796405u;
@@ -516,6 +675,12 @@ guitar banjo(void)                  { return guitar_new(GUITAR_BANJO); }
 
 void tune(guitar *g, const note t[6]) { for (int s = 0; s < 6; s++) g->tuning[s] = t[s]; }
 void capo(guitar *g, int fret)        { g->capo = fret < 0 ? 0 : fret; }
+/* How high the strings sit (mm at the 12th fret; acoustic 2.3, classical
+ * 3.2, electric 2.0). Lower is easier to play and buzzes against the frets
+ * when played hard: 1.2 rattles on a strum, 0.8 on everything. */
+void action(guitar *g, float mm)      { g->action = mm < 0.3 ? 0.3 : mm; }
+/* How much the strings not being played ring along (0 none, 1 a real guitar) */
+void sympathy(guitar *g, float amount) { g->sympathy = amount < 0 ? 0 : amount > 2 ? 2 : amount; }
 /* another take of the same part (double tracking): other small mistakes */
 void take(guitar *g, uint32_t n)      { g->take = n; g->seed = 747796405u + n * 2891336453u; }
 
@@ -561,6 +726,7 @@ int gt_note_on(guitar *g, int s, int fret, uint32_t at, int vel, float attack, f
     a->attack = attack;
     a->vibrato = g->vibrato;
     a->harmonic = harmonic;
+    a->fret = fret;
     a->nmoves = 0;
     g->on[s] = (int)g->notes.count - 1;
     g->on_fret[s] = fret;
@@ -942,6 +1108,7 @@ sound perform(guitar *g) {
     ins.voice_stereo = g->kind == GUITAR_CLASSICAL ? gt_voice_classical : g->kind == GUITAR_ELECTRIC ? gt_voice_electric
                      : g->kind == GUITAR_BANJO ? gt_voice_banjo : gt_voice_acoustic;
     ins.knob[0] = g->pickup;
+    ins.knob[1] = g->action;
     ins.knob[7] = g->take;
     ins.tail = 12;
     /* the notes, GT_MAX at a time: each lot is played with its own copy of the table */
@@ -974,18 +1141,40 @@ sound perform(guitar *g) {
         }
         out = mix(out, synth(ins, p));
     }
-    instrument fx;
+
+    /* the open strings, and when each string is busy (played, or held by the hand) */
+    uint32_t ticks_per_second = SECONDS(1);                 /* (as a float it would be seconds) */
+    float per_second = ticks_per_second;
+    gt_nstrings = g->strings;
+    for (int s = 0; s < 6; s++) {
+        gt_busy_n[s] = 0;
+        int pn = (int)g->tuning[s] + (g->kind != GUITAR_BANJO || s != 4 ? g->capo : 0);
+        gt_tune_hz[s] = 440 * exp2((pn - 69) / 12.0);
+    }
+    for (int i = 0; i < n; i++) {
+        int s = g->art[i % GT_MAX].string;
+        if (s < 0 || s >= 6 || gt_busy_n[s] >= GT_BUSY) continue;
+        note_event e = played.events[i];
+        gt_busy_a[s][gt_busy_n[s]] = e.start / per_second;
+        gt_busy_b[s][gt_busy_n[s]] = (e.start + e.length) / per_second + 0.03;
+        gt_busy_n[s] += 1;
+    }
+    instrument br;
+    br.voice_stereo = gt_bridge;
+    br.knob[0] = g->kind;
+    br.knob[1] = g->sympathy;
+    br.tail = 4;
+    out = effect(out, br);
+
     if (g->kind == GUITAR_ELECTRIC) {
+        instrument fx;
         fx.voice_stereo = gt_coil;
         fx.knob[0] = g->pickup;
         fx.knob[1] = g->tone;
         fx.knob[2] = g->volume;
-    } else {
-        fx.voice_stereo = gt_body;
-        fx.knob[0] = g->kind;
-        fx.tail = 0.5;
+        return effect(out, fx);
     }
-    return effect(out, fx);
+    return fx_convolve(out, gt_body_ir(g->kind), GT_BODY_GAIN, 0);
 }
 
 /* ------------------------------------------------------------------ */

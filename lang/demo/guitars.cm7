@@ -10,6 +10,12 @@
  *   ▶ banjo_roll                    a five-string banjo
  *   ▶ main                          everything
  *
+ * What a guitar does by itself (listen for it, then hear it taken away):
+ *   ▶ sympathy_ab                   notes stopped short: the open strings
+ *                                   ring on in the gaps; then without
+ *   ▶ buzz                          the same hard strums at three actions
+ *   ▶ fingerpicking_low             a low action: buzzes only where you dig in
+ *
  * The strings, bodies and pickups are physical models; see the top of the
  * library (lib/std/guitar.cm7) for how they work. What's here is playing:
  * chords by name (the library finds the shape), strum patterns, picking
@@ -165,6 +171,53 @@ sound banjo_roll(void) {
     for (int bar = 0; bar < 4; bar++) roll(&g, chords[bar], bar * 1bar, 0.5b, 8);
     finish(&g, 4bars, 2b);
     return fx_reverb(sound_gain(perform(&g), 3), 0.3, 1.0, 0.6, 0.12);
+} //viz
+
+/* ------------------------------------------------------------------ */
+/*  What a guitar does by itself                                       */
+/* ------------------------------------------------------------------ */
+
+/* Four fretted notes, each the pitch of the next open string up (the way a
+ * guitarist tunes), each stopped after a beat. In the gaps the open string
+ * it matches is still ringing, shaken by the bridge. */
+sound stopped_notes(float amount) {
+    tempo(80bpm);
+    guitar g = acoustic();
+    sympathy(&g, amount);
+    const int strs[4] = { 0, 1, 2, 3 }, frets[4] = { 5, 5, 5, 4 };     /* A2 D3 G3 B3 */
+    for (int i = 0; i < 4; i++) {
+        pick(&g, strs[i], frets[i], i * 2b, 100);
+        mute(&g, strs[i], i * 2b + 1b);
+    }
+    finish(&g, 8b, 0);
+    return acoustic_mix(perform(&g));
+}
+sound sympathy_ab(void) { return sound_then(stopped_notes(1), stopped_notes(0)); } //viz
+
+/* The same hard strums at 2.3 mm (a normal set-up), 1.2 (low: it buzzes
+ * when you dig in) and 0.8 (too low: it rattles). */
+sound strums_at(float mm) {
+    tempo(100bpm);
+    guitar g = acoustic();
+    action(&g, mm);
+    strum_pattern(&g, "E", 0, "D.DU.UDU", 0.5b);
+    strum(&g, "E", 1bar, DOWN, 124, 12);
+    finish(&g, 2bars, 0);
+    return acoustic_mix(perform(&g));
+}
+sound buzz(void) { return sound_then(sound_then(strums_at(2.3), strums_at(1.2)), strums_at(0.8)); } //viz
+
+/* Travis picking on a guitar set up low: the thumb's accents buzz a little */
+sound fingerpicking_low(void) {
+    tempo(92bpm);
+    guitar g = acoustic();
+    action(&g, 1.1);
+    g.fingers = 0.8;
+    const string chords[4] = { "C", "Am", "Fmaj7", "G" };
+    for (int bar = 0; bar < 4; bar++)
+        fingerpick(&g, chords[bar], bar * 1bar, "B1 3 b 2 B 1 b 2", 0.5b);
+    finish(&g, 4bars);
+    return acoustic_mix(perform(&g));
 } //viz
 
 void main() {

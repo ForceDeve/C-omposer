@@ -27,7 +27,9 @@ waveshapers at 1× rate and an EQ "cabinet". Timing: `humanize()` (1/f drift
    the bridge with strings damped, by inverse-filtering a recorded note
    through the fitted string (the residual is excitation ⊗ body; Välimäki et
    al., JAES 1996), or synthesise: 2–3 low modes (air ~100 Hz, top ~200 Hz)
-   plus decaying filtered noise above ~500 Hz.
+   plus decaying filtered noise above ~500 Hz. *Done: a synthesised modal
+   IR (7 strong low modes, ~200 above 330 Hz with random strengths per
+   mic), `modal_ir` + `fx_convolve` (partitioned FFT).*
 2. **Playing noises and transitions** (what makes sample libraries sound real
    alongside round robins):
    - Wound-string squeak/slide noise is harmonic at f = |finger speed| /
@@ -60,7 +62,10 @@ waveshapers at 1× rate and an EQ "cabinet". Timing: `humanize()` (1/f drift
    matrix C (off-diagonal 0.001–0.01) adding each string's bridge output to
    the others' loops, with loop gains reduced to stay under 1 (Karjalainen,
    Välimäki & Tolonen, CMJ 22(3) 1998). Muted strings get a very lossy loop.
-   Cost: N adds and a small filter per sample.
+   Cost: N adds and a small filter per sample. *Done, one-way: open-string
+   loops (tuning + capo) driven by the summed bridge signal and fed back to
+   it; a string in use (played or held quiet) is stopped. Not done: the
+   two-way junction (the played strings feeling the others).*
 6. **Amps.** Oversample 4–8× around each nonlinearity, or antiderivative
    antialiasing at 1–2× (Parker et al., DAFx-16). Yeh & Smith's closed-form
    tone stack (DAFx-06; Fender/Marshall/Vox by component values). Dynamics:
@@ -79,6 +84,11 @@ waveshapers at 1× rate and an EQ "cabinet". Timing: `humanize()` (1/f drift
    (Bilbao & Torin, DAFx-14); real-time modal versions exist (Bilbao, Russo,
    Webb & Ducceschi, DAFx-24). Waveguide shortcut: at 1–3 points read
    y = y⁺ + y⁻; if below the fret height, reflect the excess back (unverified).
+   *Done: the loop carries velocity, so the position is the loop smoothed
+   at f0; past the gap (`action` mm × 0.042, higher up the neck) a noise
+   slap as loud as the swing is fed back into the loop and out. Reflecting
+   the excess alone only rounds the wave and is inaudible: it needs the
+   slap.*
 9. **Longitudinal "zing" / phantom partials** (Bank & Sujbert, JASA 117(4)
    2005): square the bridge displacement, pass through 1–3 resonators at the
    longitudinal frequencies. Small on guitar; wound strings and slides.
