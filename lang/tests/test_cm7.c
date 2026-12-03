@@ -217,6 +217,44 @@ static void test_voice_globals(void)
     cm7_free(p);
 }
 
+/* Effects written in Cm7: a voice reading v->in, streamed */
+static void test_effects(void)
+{
+    const char *src =
+        "float tone(voice v) { return sine(v->hz) * adsr(0.01, 0.1, 0.6, 0.1) * 0.3; }\n"
+        "stereo half(voice v) { return stereo_scale(v->in, 0.5); }\n"
+        "float late(voice v) { keep float prev = 0; float y = prev; prev = v->in.l; return y; }\n"
+        "sound plain(void) { part p = part_new(1b); part_note(&p, 0, 1b, A4); part_note(&p, 0, 1b, E5);\n"
+        "    return sound_pan(synth(tone, p), 0.3); }\n"
+        "sound halved(void) { return effect(plain(), half); }\n"
+        "sound delayed(void) { return effect(plain(), late); }\n"
+        "sound tailed(void) { instrument fx = { .voice_stereo = half }; fx.tail = 0.5; return effect(plain(), fx); }\n";
+    cm7_program *p = cm7_compile(src, "t.cm7");
+    CHECK(cm7_ok(p), "effects program: %s", cm7_errors(p));
+    if (!cm7_ok(p)) { cm7_free(p); return; }
+    sound a, b;
+    if (cm7_render(p, "plain", &a)) {
+        if (cm7_render(p, "halved", &b)) {
+            bool same = b.frames == a.frames;
+            for (uint32_t i = 0; same && i < a.frames; i++) same = b.l[i] == a.l[i] * 0.5f && b.r[i] == a.r[i] * 0.5f;
+            CHECK(same, "a stereo effect sees every sample: exactly half (%u vs %u frames)", b.frames, a.frames);
+            sound_free(&b);
+        } else CHECK(0, "render halved: %s", cm7_last_error(p));
+        if (cm7_render(p, "delayed", &b)) {
+            bool same = b.frames == a.frames && b.l[0] == 0 && b.r[0] == 0;
+            for (uint32_t i = 1; same && i < a.frames; i++) same = b.l[i] == a.l[i - 1] && b.r[i] == a.r[i - 1];
+            CHECK(same, "a mono effect runs on each side, keep holds across samples: one sample late");
+            sound_free(&b);
+        } else CHECK(0, "render delayed: %s", cm7_last_error(p));
+        if (cm7_render(p, "tailed", &b)) {
+            CHECK(b.frames == a.frames + audio.rate / 2, "its tail plays on: %u frames, want %u", b.frames, a.frames + audio.rate / 2);
+            sound_free(&b);
+        } else CHECK(0, "render tailed: %s", cm7_last_error(p));
+        sound_free(&a);
+    } else CHECK(0, "render plain: %s", cm7_last_error(p));
+    cm7_free(p);
+}
+
 /* GTK puts the editor in the user's locale; Romanian writes 0,5 */
 static void test_locale(void)
 {
@@ -239,6 +277,7 @@ int main(void)
     test_layouts();
     test_sound();
     test_voice_globals();
+    test_effects();
     printf("%d/%d checks passed\n", checks - failures, checks);
     return failures ? 1 : 0;
 }

@@ -272,10 +272,14 @@ float electric_guitar(voice v) {
 /*  The amp: effects on the whole guitar sound                         */
 /* ------------------------------------------------------------------ */
 
-/* add a DC bias: the tube then clips one side first (even harmonics) */
+/* add a DC bias: the tube then clips one side first (even harmonics).
+ * An effect: it runs on each sample as the sound streams, so the amp
+ * plays at once instead of waiting for the whole guitar. */
+stereo bias_fx(voice v) { return stereo_of(v->in.l + v->knob[0], v->in.r + v->knob[0]); }
 sound bias(sound s, float amount) {
-    for (uint32_t i = 0; i < s.frames; i++) { s.l[i] += amount; s.r[i] += amount; }
-    return s;
+    instrument b = { .voice_stereo = bias_fx };
+    b.knob[0] = amount;
+    return effect(s, b);
 }
 
 sound amp(sound di, float gain_db) {

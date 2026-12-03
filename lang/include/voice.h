@@ -53,6 +53,7 @@ typedef struct voice_state {
     float    rate;            /* samples per second the voice runs at          */
     float    knob[VOICE_KNOBS]; /* the instrument's knobs                      */
     bool     done;            /* set it to end the note now                    */
+    stereo   in;              /* an effect's input sample (effect_render)      */
     void    *user;            /* the instrument's user pointer (interpreters)  */
 
     /* the engine's */
@@ -77,6 +78,9 @@ typedef struct {
 } instrument;
 
 sound instrument_render(const instrument *ins, const part *notes);
+/* The voice as an effect on s (consumed): each sample of s is v->in, what
+ * it returns is the output. Streams like any effect; see voice.c. */
+sound effect_render(const instrument *ins, sound s);
 
 /* ---- building blocks: only inside a voice function ------------------ */
 

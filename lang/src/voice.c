@@ -767,3 +767,157 @@ sound instrument_render(const instrument *ins, const part *notes)
     marks_from_part(&out, notes, MARK_NOTE);
     return sound_finish(out);
 }
+
+/* ------------------------------------------------------------------ */
+/*  Effects written in the song: a voice run on a sound                */
+/* ------------------------------------------------------------------ */
+
+/* The voice reads the sound coming in as v->in and returns what goes out,
+ * sample by sample, as the sound streams: an amp or a pedal plays live,
+ * nothing waits for the whole sound. Its blocks (svf, onepole, line ...)
+ * and keep variables hold their state across samples as in a note. A mono
+ * voice runs once per side (v->index 0 left, 1 right, v->in both that side).
+ * It runs at audio.rate; its tail (instrument.tail, seconds) plays on after
+ * the sound ends, gate false. */
+typedef struct {
+    instrument ins;
+    uint32_t extra;          /* tail frames past the input's end */
+    float    g;
+    void    *cap;            /* what the runtime kept for the voice (Cm7) */
+} eff_par;
+
+typedef struct {
+    voice_state v[2];        /* stereo: v[0]; mono: one per side */
+    int64_t ended_at;        /* the voice said done (frame), or -1 */
+} eff_st;
+
+static bool eff_start(sinst *I, void *vst)
+{
+    eff_st *st = vst;
+    const eff_par *p = I->n->par;
+    st->ended_at = -1;
+    for (int c = 0; c < 2; c++) {
+        voice_state *v = &st->v[c];
+        v->vel = 1;
+        v->gate = true;
+        v->index = (uint32_t)c;
+        v->rate = (float)audio.rate;
+        memcpy(v->knob, p->ins.knob, sizeof v->knob);
+        v->user = p->ins.user;
+        v->seed_ = 0x5eed0000u + (uint32_t)c;
+        v->rng_ = v->seed_ * 2654435761u + 1;
+    }
+    return true;
+}
+
+static void eff_stop(sinst *I, void *vst)
+{
+    eff_st *st = vst;
+    const eff_par *p = I->n->par;
+    for (int c = 0; c < 2; c++) {
+        voice_state *v = &st->v[c];
+        for (uint32_t k = 0; k < v->slot_count_; k++) slot_clear(&v->slot_[k]);
+        free(v->slot_);
+        v->slot_ = NULL;
+    }
+    if (p->cap && audio_voice_hooks && audio_voice_hooks->inst_done) audio_voice_hooks->inst_done(I, p->cap);
+}
+
+/* one sample of v: false when it blew up or said done */
+static inline bool eff_call(const instrument *ins, voice_state *v, double t, bool gate, stereo in, stereo *out)
+{
+    v->in = in;
+    v->t = t;
+    v->gate = gate;
+    v->slot_at_ = 0;
+    cur = v;
+    if (ins->voice) { float y = ins->voice(v); out->l = out->r = y; }
+    else *out = ins->voice_stereo(v);
+    cur = NULL;
+    if (!isfinite(out->l) || !isfinite(out->r)) {
+        if (!warned_nan) fprintf(stderr, "effect: its output went to inf/NaN (a filter blew up?); it was cut\n");
+        warned_nan = true;
+        return false;
+    }
+    return !v->done;
+}
+
+static void eff_run(sinst *I, void *vst, float *L, float *R, uint32_t n)
+{
+    eff_st *st = vst;
+    const eff_par *p = I->n->par;
+    const instrument *ins = &p->ins;
+    sinst_read(I, 0, I->pos, n, L, R);
+    int64_t in_end = sinst_kid_end(I, 0);            /* -1: not known yet */
+    const voice_hooks *hk = p->cap ? audio_voice_hooks : NULL;
+    if (hk) { hk->enter(I, p->cap); if (hk->share_in) hk->share_in(I, p->cap); }
+    const double rate = audio.rate;
+    for (uint32_t i = 0; i < n; i++) {
+        int64_t f = I->pos + i;
+        if (st->ended_at >= 0) { L[i] = R[i] = 0; continue; }
+        bool gate = in_end < 0 || f < in_end;
+        double t = f / rate;
+        stereo y;
+        bool ok;
+        if (ins->voice) {                            /* mono: each side on its own */
+            stereo yr;
+            ok = eff_call(ins, &st->v[0], t, gate, (stereo){ L[i], L[i] }, &y)
+               & eff_call(ins, &st->v[1], t, gate, (stereo){ R[i], R[i] }, &yr);
+            y.r = yr.l;
+        } else {
+            ok = eff_call(ins, &st->v[0], t, gate, (stereo){ L[i], R[i] }, &y);
+        }
+        if (!ok) {
+            st->ended_at = f;
+            if (!isfinite(y.l) || !isfinite(y.r)) y.l = y.r = 0;
+        }
+        L[i] = y.l * p->g;
+        R[i] = y.r * p->g;
+    }
+    if (hk) { if (hk->share_out) hk->share_out(I, p->cap); hk->leave(I, p->cap); }
+    if (st->ended_at >= 0) I->end = st->ended_at + 1;
+    else if (in_end >= 0) I->end = in_end + p->extra;
+}
+
+static void eff_drop(snode *n)
+{
+    eff_par *p = n->par;
+    if (!p) return;
+    if (p->cap && audio_voice_hooks) audio_voice_hooks->release(p->cap);
+    free(p);
+}
+
+static const snode_ops eff_ops = { "effect", sizeof(eff_st), eff_start, eff_run, eff_stop, eff_drop, 0, NULL };
+
+sound effect_render(const instrument *ins, sound s)
+{
+    audio_fp_setup();
+    dsp_tables_init();
+    if (!ins->voice && !ins->voice_stereo) return s;
+    eff_par *p = calloc(1, sizeof *p);
+    if (!p) return s;
+    p->ins = *ins;
+    p->g = db_to_gain(ins->gain);
+    p->extra = (uint32_t)((ins->tail > 0 ? ins->tail : 0) * audio.rate);
+    sound_marks *m = s.marks;
+    s.marks = NULL;
+    uint32_t len = s.length;
+    snode *in = sound_node(&s);
+    sound_free(&s);
+    snode *n = in ? snode_new(&eff_ops, p, len, 1) : NULL;
+    if (!n) { free(p); snode_unref(in); sound out = { 0 }; out.marks = m; return out; }
+    n->kid[0] = in;
+    shash h;
+    shash_init(&h, "effect");
+    shash_u64(&h, (uint64_t)(uintptr_t)ins->voice);
+    shash_u64(&h, (uint64_t)(uintptr_t)ins->voice_stereo);
+    shash_u64(&h, (uint64_t)(uintptr_t)ins->user);
+    for (int k = 0; k < VOICE_KNOBS; k++) shash_f32(&h, ins->knob[k]);
+    shash_f32(&h, ins->gain);
+    shash_f32(&h, ins->tail);
+    shash_u64(&h, audio.rate);
+    if (audio_voice_hooks && audio_voice_hooks->capture)
+        p->cap = audio_voice_hooks->capture(ins, &h, &n->flags);
+    shash_done(&h, n);
+    return sound_finish(sound_of_node(n, m));
+}

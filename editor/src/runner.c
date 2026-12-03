@@ -524,6 +524,10 @@ gboolean runner_play(Runner *r, const char *path, RunnerPlayDone done, gpointer 
  */
 #define LIVE_PIECE  1024                     /* frames per read and per write */
 #define LIVE_START  (2 * LIVE_PIECE)         /* frames ready before the first sound */
+/* ... unless the start renders slower than 1.25 x real time: then a quarter
+ * second first, so a heavy start doesn't stutter while the cores spin up */
+#define LIVE_START_HEAVY 0.25
+#define LIVE_FAST        1.25
 #define LIVE_RING   (6 * 48000)              /* frames rendered ahead, at most */
 /* Render threads by how much sound is ready: short of it, every core (a
  * heavy start still starts at once, with a head start); then 3, then the
@@ -550,6 +554,7 @@ typedef struct Live {
     float   *ring;
     guint    cap, head, count;               /* frames */
     gboolean rendered_all, failed;
+    guint    start_need;                     /* frames ready before the first sound */
     GThread *render, *writer;
     gint     refs;                           /* the two threads */
 } Live;
@@ -656,6 +661,8 @@ static gpointer live_render(gpointer data)
     gboolean more_passes = pl && cm7_player_loops(pl);
     if (pl && !more_passes) audio_stream_close(st);
     float *piece = g_new(float, 2 * LIVE_PIECE), *pl_l = g_new(float, LIVE_PIECE), *pl_r = g_new(float, LIVE_PIECE);
+    gint64 render_us = 0;                     /* time spent rendering, for how fast the start is */
+    guint64 rendered = 0;
     gboolean ok = pl != NULL;
     while (ok && !g_atomic_int_get(&L->stop)) {
         /* loop() passes a few seconds ahead of what has been rendered */
@@ -683,7 +690,10 @@ static gpointer live_render(gpointer data)
         while (L->cap - L->count < LIVE_PIECE && !g_atomic_int_get(&L->stop)) g_cond_wait(&L->cv, &L->m);
         g_mutex_unlock(&L->m);
         if (g_atomic_int_get(&L->stop)) break;
+        gint64 r0 = g_get_monotonic_time();
         uint32_t k = audio_stream_read(st, pl_l, pl_r, LIVE_PIECE);
+        render_us += g_get_monotonic_time() - r0;
+        rendered += k;
         for (uint32_t i = 0; i < k; i++) { piece[2 * i] = pl_l[i]; piece[2 * i + 1] = pl_r[i]; }
         g_mutex_lock(&L->m);
         for (uint32_t i = 0; i < k; i++) {
@@ -692,6 +702,10 @@ static gpointer live_render(gpointer data)
             L->ring[2 * at + 1] = piece[2 * i + 1];
         }
         L->count += k;
+        if (!L->start_need && rendered >= LIVE_START) {   /* how fast did the start render? */
+            double speed = rendered / (double)audio.rate / (render_us > 0 ? render_us / 1e6 : 1e-9);
+            L->start_need = speed >= LIVE_FAST ? LIVE_START : (guint)(LIVE_START_HEAVY * audio.rate);
+        }
         double ahead = L->count / (double)audio.rate;
         g_cond_broadcast(&L->cv);
         g_mutex_unlock(&L->m);
@@ -734,7 +748,7 @@ static gpointer live_write(gpointer data)
         g_mutex_lock(&L->m);
         /* the first sound waits for two pieces (43 ms): a heavy start then
          * has a piece in hand while the next renders */
-        while ((L->count == 0 || (!started && L->count < LIVE_START)) && !L->rendered_all
+        while ((L->count == 0 || (!started && (!L->start_need || L->count < L->start_need))) && !L->rendered_all
                && !g_atomic_int_get(&L->stop))
             g_cond_wait(&L->cv, &L->m);
         guint k = L->count < LIVE_PIECE ? L->count : LIVE_PIECE;

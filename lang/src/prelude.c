@@ -104,6 +104,8 @@ sound cm7_synth_instrument(instrument ins, part p)
     return s;
 }
 
+sound cm7_effect_instrument(sound s, instrument fx) { return effect_render(&fx, s); }
+
 sound cm7_synth_voice(voice_fn fn, part p)               { return cm7_synth_instrument(cm7_instrument_mono(fn), p); }
 sound cm7_synth_voice_stereo(voice_fn_stereo fn, part p) { return cm7_synth_instrument(cm7_instrument_stereo(fn), p); }
 

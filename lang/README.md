@@ -152,6 +152,16 @@ Rules: return a `float` (mono) or a `stereo`. ±1 is full scale, and chords add 
 
 `demo/guitars.cm7` builds a physically modelled acoustic and electric guitar from these blocks alone (waveguide strings with stiffness and two polarisations, a dreadnought body, a humbucker, an amp and cab written as effects, strumming and picking hands, bends). In measurements its notes are in tune within 0.5 cent, and the partials stretch like steel strings (low E +6.5 cents at the 16th partial).
 
+**Your own effects**: `effect(sound, fn)` runs a voice function on a sound. Each sample of the sound comes in as `v->in` (a `stereo`); what the function returns goes out. It streams like the built-in effects (live play starts at once, nothing waits for the whole sound), and blocks, `keep` and knobs work as in a note: an amp or a pedal is a few lines.
+
+```c
+stereo fuzz(voice v) { return stereo_of(drive(v->in.l, v->knob[0]), drive(v->in.r, v->knob[0])); }
+instrument f = { .voice_stereo = fuzz }; f.knob[0] = 6; f.tail = 0.2;   /* tail: seconds it plays on */
+s = effect(s, f);
+```
+
+A mono function (`float f(voice v)`) runs on each side separately (`v->index` 0 left, 1 right). `v->gate` turns false when the sound ends; `v->done = true` ends the effect. Effects run at `audio.rate` (voices run at twice that).
+
 The editor's ▶ plays a voice function (`float f(voice v)` / `stereo f(voice v)`) on a short phrase (`cm7_audition()`). Measured: a voice's saw aliases −56 dB at A7, the same as the stock synth's; comb strings are in tune within 0.2 cents from A2 to A5; `patch_voice(p)` matches `synth_render(p)` to −100 dB.
 
 ## Planned

@@ -251,12 +251,13 @@ extern sound fx_shimmer(sound s, float32 size, float32 decay, float32 shimmer, f
 
 /* ---- your own synths: voices ------------------------------------- */
 
+struct stereo { float32 l, r; };
 struct voice_state {
     float32 hz; float32 vel; note pitch; uint8_t edo; bool gate; float t;
     float32 held; float32 from_hz; uint32_t index; float32 rate; float32 knob[8]; bool done;
+    stereo in;                 /* in an effect: the sound coming in, this sample */
     handle user_;              /* the interpreter's */
 };
-struct stereo { float32 l, r; };
 typedef float32 (*voice_fn)(voice v);
 typedef stereo (*voice_fn_stereo)(voice v);
 struct instrument {
@@ -325,6 +326,11 @@ extern "cm7_synth_patch" sound synth(synth_patch patch, part p);
 extern "cm7_synth_instrument" sound synth(instrument ins, part p);
 sound synth(voice_fn fn, part p) { instrument i = { .voice = fn }; return synth(i, p); }
 sound synth(voice_fn_stereo fn, part p) { instrument i = { .voice_stereo = fn }; return synth(i, p); }
+/* Your own effect: a voice that reads the sound as v->in, sample by sample,
+ * as it streams (an amp, a pedal). A mono voice runs on each side. */
+extern "cm7_effect_instrument" sound effect(sound s, instrument fx);
+sound effect(sound s, voice_fn fn) { instrument i = { .voice = fn }; return effect(s, i); }
+sound effect(sound s, voice_fn_stereo fn) { instrument i = { .voice_stereo = fn }; return effect(s, i); }
 extern sound drum_machine(kit_preset kit, part p);
 extern sound load_sample(string path);
 extern part pattern(string steps, note n);
