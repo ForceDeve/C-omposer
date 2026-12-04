@@ -248,7 +248,7 @@ sound lead_at(int bar0) {
     guitar g = electric(HUMBUCKER_NECK);
     take(&g, 31);
     humanize(&g, 0.8);
-    pick_attack(&g, PICK);
+    pick_attack(&g, PICK * 0.5);                     /* half: a held note's warble is the strings' own beating */
     bend_miss(&g, 10);
     g.tone = 0.55;
     g.vibrato = 14;
@@ -389,6 +389,15 @@ sound ab_lead_before(void) {
     return sound_gain(room(s), AB_LEAD_BEFORE);
 } //viz
 sound ab_lead_after(void) { tempo(80bpm); return sound_gain(room(lead_at(0)), AB_LEAD_AFTER); } //viz
+/* which one changed the warble on the held notes: only the power stage, only the pick */
+sound lead_only(float power, float pick, float gain) {
+    tempo(80bpm); amp_power(power); amp_noise(0); PICK = pick;
+    sound s = lead_at(0);
+    amp_power(1); amp_noise(1); PICK = 0.6;
+    return sound_gain(room(s), gain);
+}
+sound ab_lead_power_only(void) { return lead_only(1, 0, AB_LEAD_AFTER); } //viz
+sound ab_lead_pick_only(void)  { return lead_only(0, 1.2, AB_LEAD_BEFORE); } //viz
 
 /* ------------------------------------------------------------------ */
 /*  The squeal: a microphonic pickup feeding back in the gaps           */
@@ -413,7 +422,7 @@ sound stops(float squeal_amount) {
     }
     finish(&g, 4bars, 1b);
     sound di = perform(&g);
-    if (squeal_amount > 0) di = squeal(di, squeal_amount, 2900);
+    if (squeal_amount > 0) di = squeal(&g, di, squeal_amount, 2200);
     return room(fx_eq(amp_miked(di, AMP_CRUNCH), EQ_HIGHPASS, 90, 0, 0.7));
 }
 sound squeal_demo(void) { tempo(80bpm); return stops(1.2); } //viz

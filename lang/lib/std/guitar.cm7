@@ -1984,9 +1984,10 @@ stereo gt_power(voice v) {
     keep gt_pow_st st;
     float rate = v->rate, sag = v->knob[0], drive = v->knob[1];
     float l = v->in.l, r = v->in.r;
-    /* the supply: charged slowly back, drained fast by a loud chord */
+    /* the supply: drained in tens of ms by a loud chord, charged back over
+     * hundreds: too slow to follow a note's own beating (it would iron it out) */
     float p = 0.5 * (l * l + r * r);
-    float k = p > st.env ? 1 - exp(-1 / (0.004 * rate)) : 1 - exp(-1 / (0.14 * rate));
+    float k = p > st.env ? 1 - exp(-1 / (0.02 * rate)) : 1 - exp(-1 / (0.45 * rate));
     st.env += (p - st.env) * k;
     float level = sqrt(st.env);
     float gs = 1 / (1 + sag * 1.6 * level);
@@ -2023,40 +2024,96 @@ sound gt_with_noise(sound s, float amount, float hum_hz) {
     return effect(s, b);
 }
 
-/* A microphonic pickup: its cover or windings are loose, so they hear the
- * speaker, which plays them back louder: a loop at the pickup's own
- * resonance. While you play, the amp is full of the strings and the loop
- * gives back less than it takes; stop, and it blooms into a squeal out of
- * the noise. A broken cheap guitar did this on records people love. Put it
- * on the guitar's sound before the amp: amp(squeal(perform(&g)), ...).
- * amount 0..2 (1: it squeals in gaps of a beat or so; 2: almost at once),
- * hz where the pickup rings (2-4 kHz). */
-typedef struct { float x1, x2, y1, y2, env; } gt_fb_st;
+/* Feedback through the strings: the speaker shakes the guitar, the
+ * strings ring along at their own frequencies, and the pickups hear them,
+ * louder: a loop. It can only grow where a string can ring, at the
+ * harmonics of the strings (the open ones, as the hand lets go), and most
+ * where the pickup hears best; several grow at once and trade places as
+ * the guitar moves in front of the speaker: a high, shifting chord of the
+ * strings' own overtones. While you play, the amp is full of the notes and
+ * the loop gives back less than it takes; stop, and it swells out of the
+ * hiss. (A cheap guitar with loose, microphonic pickups did this on records
+ * people love: its pickups heard the speaker even better.) Put it on the
+ * guitar's sound before the amp: amp(squeal(&g, perform(&g)), ...).
+ * amount 0..2 (1: it swells in gaps of a beat or so; 2: almost at once),
+ * hz where the pickup hears best (2-4 kHz). */
+#define GT_FB_MODES 28
+typedef struct {
+    bool  made;
+    int   n;
+    float f[GT_FB_MODES], w[GT_FB_MODES], rate_k[GT_FB_MODES], ph[GT_FB_MODES];
+    float x1[GT_FB_MODES], x2[GT_FB_MODES], y1[GT_FB_MODES], y2[GT_FB_MODES];
+    float env, out;
+} gt_fb_st;
 stereo gt_feedback(voice v) {
     keep gt_fb_st st;
     float rate = v->rate, amount = v->knob[0], hz = v->knob[1], t = v->t;
+    if (!st.made) {
+        /* the candidates: every string's harmonics from 700 Hz to 6 kHz,
+         * kept by how well the pickup hears them */
+        float cf[160], cw[160];
+        int nc = 0;
+        for (int s = 0; s < 6; s++) {
+            float f0 = 440 * exp2((v->knob[2 + s] - 69) / 12.0);
+            for (int h = 2; h <= 40 && nc < 160; h++) {
+                float f = h * f0 * (1 + 0.00004 * h * h);          /* a string's overtones run a little sharp */
+                if (f < 700 || f > 6000) continue;
+                float d = (f - hz) / (0.9 * hz);
+                cf[nc] = f;
+                cw[nc] = 1 / (1 + d * d) / (1 + 0.02 * h);           /* high overtones are weaker on the string */
+                nc++;
+            }
+        }
+        st.n = 0;
+        for (int k = 0; k < GT_FB_MODES && k < nc; k++) {
+            int best = 0;
+            for (int i = 1; i < nc; i++) if (cw[i] > cw[best]) best = i;
+            st.f[k] = cf[best];
+            st.w[k] = cw[best];
+            st.rate_k[k] = 0.04 + 0.25 * (0.5 + 0.5 * sin(k * 12.9898));    /* how fast its coupling drifts */
+            st.ph[k] = 6.2831853 * (0.5 + 0.5 * sin(k * 78.233));
+            cw[best] = -1;
+            st.n++;
+        }
+        float top = st.w[0];
+        for (int k = 0; k < st.n; k++) { st.w[k] /= top; st.x1[k] = 0; st.x2[k] = 0; st.y1[k] = 0; st.y2[k] = 0; }
+        st.made = true;
+    }
     float x = v->in.l + v->in.r;
     float a = fabs(x);
     float k = a > st.env ? 1 - exp(-1 / (0.002 * rate)) : 1 - exp(-1 / (0.09 * rate));
     st.env += (a - st.env) * k;
     /* what goes round the loop: more when the strings are quiet */
-    float G = (1 + 0.35 * amount) / (1 + st.env / (0.006 + 0.006 * amount));
-    /* the pickup's resonance, wandering as the guitar moves in front of the speaker */
-    float f = hz * (1 + 0.004 * sin(6.2831853 * 0.23 * t) + 0.0025 * sin(6.2831853 * 0.61 * t + 1));
-    float w = 6.2831853 * f / rate, al = sin(w) / (2 * 28);
-    float u = 0.03 * tanh(G * st.y1 / 0.03) + 1e-5 * noise();    /* the amp: it limits the loop; its hiss starts it */
-    float y = (al * u - al * st.x2 - (-2 * cos(w)) * st.y1 - (1 - al) * st.y2) / (1 + al);
-    st.x2 = st.x1; st.x1 = u;
-    st.y2 = st.y1; st.y1 = y;
-    return stereo_of(v->in.l + y, v->in.r + y);
+    float G = (1 + 0.6 * amount) / (1 + st.env / (0.006 + 0.006 * amount));
+    /* each overtone is its own loop (a string's vibration saturates on its
+     * own); the amp squeezes them all together a little */
+    float squeeze = 1 / (1 + fabs(st.out) / 0.05);
+    float sum = 0;
+    for (int m = 0; m < st.n; m++) {
+        /* its coupling: the guitar's distance and angle to the speaker keep changing */
+        float c = st.w[m] * (0.7 + 0.4 * sin(6.2831853 * st.rate_k[m] * t + st.ph[m]));
+        float u = 0.012 * tanh(G * c * squeeze * st.y1[m] / 0.012) + 1e-5 * noise();
+        float w = 6.2831853 * st.f[m] / rate, al = sin(w) / (2 * 220);
+        float y = (al * u - al * st.x2[m] + 2 * cos(w) * st.y1[m] - (1 - al) * st.y2[m]) / (1 + al);
+        st.x2[m] = st.x1[m]; st.x1[m] = u;
+        st.y2[m] = st.y1[m]; st.y1[m] = y;
+        sum += y;
+    }
+    st.out = sum;
+    return stereo_of(v->in.l + 0.7 * sum, v->in.r + 0.7 * sum);
 }
-sound squeal(sound di, float amount = 1, float hz = 2700) {
+sound gt_squeal(sound di, const note tuning[6], int capo, float amount, float hz) {
     instrument b;
     b.voice_stereo = gt_feedback;
     b.knob[0] = amount;
     b.knob[1] = hz;
+    for (int s = 0; s < 6; s++) b.knob[2 + s] = (int)tuning[s] + capo;
     return effect(di, b);
 }
+/* this guitar's strings, as tuned (and capoed) */
+sound squeal(guitar *g, sound di, float amount = 1, float hz = 2700) { return gt_squeal(di, g->tuning, g->capo, amount, hz); }
+/* a guitar in standard tuning */
+sound squeal(sound di, float amount = 1, float hz = 2700) { return gt_squeal(di, TUNING_STANDARD, 0, amount, hz); }
 
 /* The head: the rig's noise, two tube stages, a power stage; gain_db drives it */
 sound amp_head(sound di, float gain_db) {
