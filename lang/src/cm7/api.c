@@ -30,6 +30,8 @@ typedef struct { bool globals_done; char err[600]; } RunState;
 
 /* voices.c / prelude.c */
 void cm7_voices_install(void);
+float  cm7_voice_mono(voice_state *v);       /* native.c: the engine calls Cm7 voices through these */
+stereo cm7_voice_stereo(voice_state *v);
 void cm7_globals_lock(void);
 void cm7_globals_unlock(void);
 void cm7_rand_reset(void);
@@ -123,6 +125,19 @@ int cm7_functions(const cm7_program *p, cm7_function *out, int max)
 }
 
 bool cm7_has_loop(const cm7_program *p) { return program_find((cm7_program *)p, "loop") != NULL; }
+
+typedef struct { const char *name, *text; } StdLib;
+extern const StdLib cm7_std_libs[];
+const char *cm7_std_library(const char *name)
+{
+    for (int i = 0; name && cm7_std_libs[i].name; i++) if (!strcmp(cm7_std_libs[i].name, name)) return cm7_std_libs[i].text;
+    return NULL;
+}
+const char *cm7_std_library_name(int i)
+{
+    for (int k = 0; cm7_std_libs[k].name; k++) if (k == i) return cm7_std_libs[k].name;
+    return NULL;
+}
 
 /* ---- running ------------------------------------------------------ */
 
@@ -227,10 +242,11 @@ static bool render_impl(cm7_program *p, const char *function, sound *out)
         jmp_buf trap;
         x->trap = &trap;
         if (setjmp(trap)) { x->trap = NULL; return fail(p, x); }
+        /* the same trampoline a song's instrument gets: the engine then knows
+         * it's Cm7 code (what it reads, whether its notes can run in parallel) */
         Type *r = type_unconst(f->sig->ret);
-        Type *vf = program_type(p, r->k == T_STRUCT ? "voice_fn_stereo" : "voice_fn");
-        void *cp = func_c_pointer_sig(x, f, vf->sig);
-        if (r->k == T_STRUCT) ins.voice_stereo = cp; else ins.voice = cp;
+        if (r->k == T_STRUCT) ins.voice_stereo = cm7_voice_stereo; else ins.voice = cm7_voice_mono;
+        ins.user = f;
         part phrase = cm7_audition();
         *out = instrument_render(&ins, &phrase);
         part_free(&phrase);

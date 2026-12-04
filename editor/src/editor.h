@@ -73,6 +73,8 @@ void composer_editor_shows_end(ComposerEditor *editor);
 
 /* The autocompletion popup (tests look at what it offers). */
 struct Completion *composer_editor_completion(ComposerEditor *editor);
+/* The file being edited (NULL: not saved yet): #include "x.cm7" is looked up next to it. */
+void composer_editor_set_path(ComposerEditor *editor, const char *path);
 
 /* What's drawn behind the code (live mode). */
 Visuals *composer_editor_visuals(ComposerEditor *editor);

@@ -3,6 +3,7 @@
  */
 #pragma once
 
+#include "cm7math.h"
 #include "audio.h"
 
 #include <math.h>
@@ -32,7 +33,7 @@ static inline uint32_t rng_next(rng *r)
 static inline float rng_float(rng *r)  { return (rng_next(r) >> 8) * (1.0f / 16777216.0f); } /* 0..1 */
 static inline float rng_bipolar(rng *r) { return rng_float(r) * 2.0f - 1.0f; }             /* -1..1 */
 
-static inline float db_to_gain(float db) { return powf(10.0f, db / 20.0f); }
+static inline float db_to_gain(float db) { return cm7_powf(10.0f, db / 20.0f); }
 static inline float clampf(float x, float lo, float hi) { return x < lo ? lo : x > hi ? hi : x; }
 
 /* Band-limited interpolation (windowed sinc), shared by the sampler,
@@ -49,7 +50,7 @@ float *resample_channel(const float *src, uint32_t n, double speed, uint32_t *ou
 static inline float env_coef(float seconds, float rate)
 {
     if (seconds < 0.0005f) seconds = 0.0005f;
-    return expf(-6.9077553f / (seconds * rate));
+    return cm7_expf(-6.9077553f / (seconds * rate));
 }
 
 /* For //midi: record a part's notes on the sound rendered from it. */

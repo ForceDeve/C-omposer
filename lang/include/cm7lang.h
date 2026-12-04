@@ -76,6 +76,11 @@ bool cm7_call_number(cm7_program *p, const char *function, double *out);
 
 /* Live play: run one pass of loop() (pass 0, 1, ...). */
 bool cm7_has_loop(const cm7_program *p);
+
+/* The standard libraries (#include <name>): the text of <name>, or NULL;
+ * and the name of the i-th one (NULL past the last). */
+const char *cm7_std_library(const char *name);
+const char *cm7_std_library_name(int i);
 bool cm7_render_loop_pass(cm7_program *p, int pass, sound *out);
 
 /* printf output: to the hook instead of stdout. */

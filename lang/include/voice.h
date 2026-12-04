@@ -49,10 +49,12 @@ typedef struct voice_state {
     double   t;               /* seconds since the note started                */
     float    held;            /* seconds the key is held for                   */
     float    from_hz;         /* the previous note (0 for the first): glide    */
-    uint32_t index;           /* which note of the part: 0, 1, 2, ...          */
+    uint32_t index;           /* which note of the part: 0, 1, 2, ... by start */
+    uint32_t id;              /* ... and by where it was written in the part   */
     float    rate;            /* samples per second the voice runs at          */
     float    knob[VOICE_KNOBS]; /* the instrument's knobs                      */
     bool     done;            /* set it to end the note now                    */
+    stereo   in;              /* an effect's input sample (effect_render)      */
     void    *user;            /* the instrument's user pointer (interpreters)  */
 
     /* the engine's */
@@ -77,6 +79,9 @@ typedef struct {
 } instrument;
 
 sound instrument_render(const instrument *ins, const part *notes);
+/* The voice as an effect on s (consumed): each sample of s is v->in, what
+ * it returns is the output. Streams like any effect; see voice.c. */
+sound effect_render(const instrument *ins, sound s);
 
 /* ---- building blocks: only inside a voice function ------------------ */
 

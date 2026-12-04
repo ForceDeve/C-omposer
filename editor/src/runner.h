@@ -29,6 +29,12 @@ void runner_build(Runner *r, const char *text, const char *label,
 /* Render one function of the last successful build to `path`. */
 void runner_render(Runner *r, const char *function, const char *path,
                    RunnerRenderDone done, gpointer data, GDestroyNotify free_data);
+/* The same, for something nobody is waiting to hear (//viz panels): it gives
+ * way to live play. Pressing play stops it at once (it holds the song lock
+ * and render threads play needs), and it runs again when playing ends;
+ * `done` is called once, with the finished render. */
+void runner_render_background(Runner *r, const char *function, const char *path,
+                              RunnerRenderDone done, gpointer data, GDestroyNotify free_data);
 
 /* Where a render of `path` leaves its //midi and //show side files
  * (<prefix>.notes, <prefix>.show): next to renders in the scratch

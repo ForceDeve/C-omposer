@@ -277,7 +277,15 @@ typedef struct {
     RunnerRenderDone done;
     gpointer data;
     GDestroyNotify free_data;
+    gboolean background;     /* gives way to live play */
+    volatile int cancel;     /* set: live play started, stop (it runs again later) */
 } RenderJob;
+
+/* Background renders and live play (main thread only) */
+static int        lives;                     /* live plays not ended yet */
+static GPtrArray *bg_running;                /* background RenderJobs in flight */
+static GQueue     bg_parked = G_QUEUE_INIT;  /* ... stopped for live play, to run again */
+static void render_start(RenderJob *j);
 
 static void on_print(void *ctx, const char *text) { g_string_append((GString *)ctx, text); }
 
@@ -323,6 +331,7 @@ static void render_thread(GTask *task, gpointer src, gpointer task_data, GCancel
     RenderJob *j = task_data;
     cm7_program *p = j->prog->p;
     gint64 t0 = g_get_monotonic_time();
+    if (j->background) audio_set_cancel(&j->cancel);   /* this thread's renders stop when it is set */
     audio_stream *st = audio_stream_new(TRUE);
 
     g_mutex_lock(&cm7_lock);
@@ -369,18 +378,33 @@ static void render_thread(GTask *task, gpointer src, gpointer task_data, GCancel
     cm7_player_free(pl);
     g_mutex_unlock(&cm7_lock);
     audio_stream_free(st);
+    audio_set_cancel(NULL);                    /* the pool thread does other work next */
     j->ok = ok;
     g_task_return_boolean(task, ok);
 }
 
+static void render_job_free(gpointer p);
+
 static void render_finished(GObject *src, GAsyncResult *res, gpointer user)
 {
-    (void)src; (void)user;
-    RenderJob *j = g_task_get_task_data(G_TASK(res));
+    (void)src;
+    RenderJob *j = user;
+    (void)res;
+    if (j->background) g_ptr_array_remove(bg_running, j);
+    if (j->background && j->cancel && !g_cancellable_is_cancelled(j->r->cancel)) {
+        /* stopped for live play: again once it ends */
+        j->cancel = 0;
+        j->ok = FALSE;
+        g_string_truncate(j->out, 0);
+        if (lives) g_queue_push_tail(&bg_parked, j);
+        else render_start(j);
+        return;
+    }
     if (!g_cancellable_is_cancelled(j->r->cancel)) {
         j->done(j->ok, j->out->str, j->path, j->data);
         j->data = NULL;
     }
+    render_job_free(j);
 }
 
 static void render_job_free(gpointer p)
@@ -394,11 +418,25 @@ static void render_job_free(gpointer p)
     g_free(j);
 }
 
-void runner_render(Runner *r, const char *function, const char *path,
-                   RunnerRenderDone done, gpointer data, GDestroyNotify free_data)
+static void render_start(RenderJob *j)
+{
+    if (j->background) {
+        if (!bg_running) bg_running = g_ptr_array_new();
+        if (lives) { g_queue_push_tail(&bg_parked, j); return; }   /* after live play */
+        g_ptr_array_add(bg_running, j);
+    }
+    GTask *task = g_task_new(NULL, NULL, render_finished, j);
+    g_task_set_task_data(task, j, NULL);        /* render_finished frees it (or parks it) */
+    g_task_run_in_thread(task, render_thread);
+    g_object_unref(task);
+}
+
+static void render_new(Runner *r, const char *function, const char *path, gboolean background,
+                       RunnerRenderDone done, gpointer data, GDestroyNotify free_data)
 {
     if (!r->prog) {
-        done(FALSE, "nothing compiled yet\n", path, data);
+        done(FALSE, "nothing compiled yet\n", path, data);   /* done owns data now */
+        (void)free_data;
         return;
     }
     RenderJob *j = g_new0(RenderJob, 1);
@@ -412,10 +450,20 @@ void runner_render(Runner *r, const char *function, const char *path,
     j->done = done;
     j->data = data;
     j->free_data = free_data;
-    GTask *task = g_task_new(NULL, NULL, render_finished, NULL);
-    g_task_set_task_data(task, j, render_job_free);
-    g_task_run_in_thread(task, render_thread);
-    g_object_unref(task);
+    j->background = background;
+    render_start(j);
+}
+
+void runner_render(Runner *r, const char *function, const char *path,
+                   RunnerRenderDone done, gpointer data, GDestroyNotify free_data)
+{
+    render_new(r, function, path, FALSE, done, data, free_data);
+}
+
+void runner_render_background(Runner *r, const char *function, const char *path,
+                              RunnerRenderDone done, gpointer data, GDestroyNotify free_data)
+{
+    render_new(r, function, path, TRUE, done, data, free_data);
 }
 
 /* ------------------------------------------------------------------ */
@@ -475,7 +523,21 @@ gboolean runner_play(Runner *r, const char *path, RunnerPlayDone done, gpointer 
  * is rendered, and the samples are the ones cm7_master() would write.
  */
 #define LIVE_PIECE  1024                     /* frames per read and per write */
-#define LIVE_RING   (2 * 48000)              /* frames rendered ahead, at most */
+#define LIVE_START  (2 * LIVE_PIECE)         /* frames ready before the first sound */
+/* ... unless the start renders slower than 1.25 x real time: then a quarter
+ * second first, so a heavy start doesn't stutter while the cores spin up */
+#define LIVE_START_HEAVY 0.25
+#define LIVE_FAST        1.25
+#define LIVE_RING   (6 * 48000)              /* frames rendered ahead, at most */
+/* Render threads by how much sound is ready: short of it, every core (a
+ * heavy start still starts at once, with a head start); then 3, then the
+ * usual 2 once comfortably ahead. A full ring renders nothing at all. */
+#define LIVE_BURST_BELOW  1.0                /* seconds ahead: under this, every core */
+#define LIVE_THREE_BELOW  3.0                /* ... under this, 3 threads */
+static void live_threads(double ahead)
+{
+    audio_render_burst(ahead < LIVE_BURST_BELOW ? 64 : ahead < LIVE_THREE_BELOW ? 3 : 0);
+}
 #define LIVE_PASSES_AHEAD 3.0                /* seconds of loop() passes added ahead */
 
 typedef struct Live {
@@ -492,6 +554,7 @@ typedef struct Live {
     float   *ring;
     guint    cap, head, count;               /* frames */
     gboolean rendered_all, failed;
+    guint    start_need;                     /* frames ready before the first sound */
     GThread *render, *writer;
     gint     refs;                           /* the two threads */
 } Live;
@@ -522,7 +585,12 @@ static gboolean live_deliver(gpointer data)
     Live *L = m->L;
     if (!g_cancellable_is_cancelled(L->r->cancel) && L->gen == L->r->player_gen)
         L->cb(m->ev, m->text, m->l, m->r, m->frames, L->data);
-    if (m->ev == RUNNER_LIVE_ENDED && L->r->live == L) L->r->live = NULL;
+    if (m->ev == RUNNER_LIVE_ENDED) {
+        if (L->r->live == L) L->r->live = NULL;
+        /* nothing plays any more: the background renders it stopped run again */
+        if (lives > 0 && --lives == 0)
+            while (!g_queue_is_empty(&bg_parked)) render_start(g_queue_pop_head(&bg_parked));
+    }
     g_free(m->text); g_free(m->l); g_free(m->r);
     live_free(L);
     g_free(m);
@@ -589,9 +657,12 @@ static gpointer live_render(gpointer data)
     if (out->len) live_post(L, RUNNER_LIVE_OUTPUT, out->str, NULL, 0);
     g_string_truncate(out, 0);
 
+    live_threads(0);                           /* nothing ready yet: everything we have */
     gboolean more_passes = pl && cm7_player_loops(pl);
     if (pl && !more_passes) audio_stream_close(st);
     float *piece = g_new(float, 2 * LIVE_PIECE), *pl_l = g_new(float, LIVE_PIECE), *pl_r = g_new(float, LIVE_PIECE);
+    gint64 render_us = 0;                     /* time spent rendering, for how fast the start is */
+    guint64 rendered = 0;
     gboolean ok = pl != NULL;
     while (ok && !g_atomic_int_get(&L->stop)) {
         /* loop() passes a few seconds ahead of what has been rendered */
@@ -619,7 +690,10 @@ static gpointer live_render(gpointer data)
         while (L->cap - L->count < LIVE_PIECE && !g_atomic_int_get(&L->stop)) g_cond_wait(&L->cv, &L->m);
         g_mutex_unlock(&L->m);
         if (g_atomic_int_get(&L->stop)) break;
+        gint64 r0 = g_get_monotonic_time();
         uint32_t k = audio_stream_read(st, pl_l, pl_r, LIVE_PIECE);
+        render_us += g_get_monotonic_time() - r0;
+        rendered += k;
         for (uint32_t i = 0; i < k; i++) { piece[2 * i] = pl_l[i]; piece[2 * i + 1] = pl_r[i]; }
         g_mutex_lock(&L->m);
         for (uint32_t i = 0; i < k; i++) {
@@ -628,13 +702,20 @@ static gpointer live_render(gpointer data)
             L->ring[2 * at + 1] = piece[2 * i + 1];
         }
         L->count += k;
+        if (!L->start_need && rendered >= LIVE_START) {   /* how fast did the start render? */
+            double speed = rendered / (double)audio.rate / (render_us > 0 ? render_us / 1e6 : 1e-9);
+            L->start_need = speed >= LIVE_FAST ? LIVE_START : (guint)(LIVE_START_HEAVY * audio.rate);
+        }
+        double ahead = L->count / (double)audio.rate;
         g_cond_broadcast(&L->cv);
         g_mutex_unlock(&L->m);
+        live_threads(ahead);
         if (k < LIVE_PIECE) {
             if (audio_stream_error(st)) { g_string_append_printf(out, "%s\n", audio_stream_error(st)); ok = FALSE; }
             break;                             /* the end */
         }
     }
+    audio_render_burst(0);
     if (out->len) live_post(L, RUNNER_LIVE_OUTPUT, out->str, NULL, 0);
     g_mutex_lock(&L->m);
     L->rendered_all = TRUE;
@@ -665,7 +746,11 @@ static gpointer live_write(gpointer data)
     if (!ao) { live_post(L, RUNNER_LIVE_OUTPUT, err, NULL, 0); g_free(err); g_atomic_int_set(&L->stop, 1); }
     while (ao && !g_atomic_int_get(&L->stop)) {
         g_mutex_lock(&L->m);
-        while (L->count == 0 && !L->rendered_all && !g_atomic_int_get(&L->stop)) g_cond_wait(&L->cv, &L->m);
+        /* the first sound waits for two pieces (43 ms): a heavy start then
+         * has a piece in hand while the next renders */
+        while ((L->count == 0 || (!started && (!L->start_need || L->count < L->start_need))) && !L->rendered_all
+               && !g_atomic_int_get(&L->stop))
+            g_cond_wait(&L->cv, &L->m);
         guint k = L->count < LIVE_PIECE ? L->count : LIVE_PIECE;
         for (guint i = 0; i < k; i++) {
             guint at = (L->head + i) % L->cap;
@@ -732,6 +817,11 @@ gboolean runner_live(Runner *r, const char *function, const char *info_path, Run
     g_cond_init(&L->cv);
     L->refs = 2;
     r->live = L;
+    /* play comes first: background renders stop now (they hold the song lock
+     * and the render threads), and run again when it ends */
+    lives++;
+    for (guint i = 0; bg_running && i < bg_running->len; i++)
+        ((RenderJob *)g_ptr_array_index(bg_running, i))->cancel = 1;
     L->render = g_thread_new("live-render", live_render, L);
     L->writer = g_thread_new("live-audio", live_write, L);
     g_thread_unref(L->render);

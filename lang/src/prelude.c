@@ -1,6 +1,7 @@
 /*
  * prelude.c — the language's built-in functions (see cm7.h).
  */
+#include "cm7math.h"
 #include "cm7.h"
 
 #include <stdarg.h>
@@ -102,6 +103,8 @@ sound cm7_synth_instrument(instrument ins, part p)
     part_free(&p);
     return s;
 }
+
+sound cm7_effect_instrument(sound s, instrument fx) { return effect_render(&fx, s); }
 
 sound cm7_synth_voice(voice_fn fn, part p)               { return cm7_synth_instrument(cm7_instrument_mono(fn), p); }
 sound cm7_synth_voice_stereo(voice_fn_stereo fn, part p) { return cm7_synth_instrument(cm7_instrument_stereo(fn), p); }
@@ -257,7 +260,7 @@ void cm7_show_sound(int line, const char *name, sound s)
 {
     float peak = sound_peak(&s);
     show_add(line, name, "%.2f s · peak %.1f dBFS%s", (double)s.length / audio.rate,
-             peak > 0 ? 20 * log10(peak) : -120.0, sound_frames(&s) > s.length ? " · rings on" : "");
+             peak > 0 ? 20 * cm7_log10(peak) : -120.0, sound_frames(&s) > s.length ? " · rings on" : "");
 }
 
 void cm7_show_patch(int line, const char *name, synth_patch p)

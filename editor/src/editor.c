@@ -53,6 +53,7 @@ typedef struct { int line; graphene_rect_t r; } ShowPill;   /* drawn this frame 
 
 struct ComposerEditor {
     const Language *lang;
+    char           *path;            /* the file (for #include "x.cm7" next to it), or NULL */
     GtkWidget      *scroller;
     GtkTextView    *view;
     GtkTextBuffer  *buffer;
@@ -219,7 +220,7 @@ static void relex(ComposerEditor *ed)
     ed->text    = gtk_text_buffer_get_text(ed->buffer, &start, &end, TRUE);
     ed->n_chars = gtk_text_buffer_get_char_count(ed->buffer);
     ed->tokens  = lexer_tokenize(ed->lang, ed->text, -1);
-    ed->symbols = symbols_scan(ed->lang, ed->text, ed->tokens);   /* may recolour identifiers */
+    ed->symbols = symbols_scan_file(ed->lang, ed->text, ed->tokens, ed->path);   /* may recolour identifiers */
 
     const Token *n = (const Token *)ed->tokens->data;
     int nn = (int)ed->tokens->len;
@@ -512,7 +513,7 @@ static gboolean update_idle(gpointer data)
         GtkTextIter c;
         gtk_text_buffer_get_iter_at_mark(ed->buffer, &c, gtk_text_buffer_get_insert(ed->buffer));
         sighelp_update(ed->sighelp, ed->lang, ed->text, ed->tokens, gtk_text_iter_get_offset(&c),
-                       ed->funcs, ed->n_funcs);
+                       ed->funcs, ed->n_funcs, ed->symbols);
     }
 
     if (ed->cursor_cb) {
@@ -1439,6 +1440,7 @@ static void editor_free(gpointer data)
     if (ed->tokens)
         g_array_unref(ed->tokens);
     g_free(ed->text);
+    g_free(ed->path);
     g_free(ed);
 }
 
@@ -1787,3 +1789,11 @@ const char *composer_editor_playing(ComposerEditor *ed) { return ed->playing_fn;
 Visuals *composer_editor_visuals(ComposerEditor *ed) { return ed->visuals; }
 
 struct Completion *composer_editor_completion(ComposerEditor *ed) { return ed->completion; }
+
+void composer_editor_set_path(ComposerEditor *ed, const char *path)
+{
+    if (!g_strcmp0(ed->path, path)) return;
+    g_free(ed->path);
+    ed->path = g_strdup(path);
+    relex(ed);                      /* what its includes declare may differ now */
+}

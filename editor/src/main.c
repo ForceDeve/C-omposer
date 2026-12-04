@@ -89,6 +89,14 @@ static void    schedule_live_update(Doc *d, guint delay_ms);
 /*  Small helpers                                                      */
 /* ------------------------------------------------------------------ */
 
+/* the editor looks up #include "x.cm7" next to the file */
+static void doc_sync_path(Doc *d)
+{
+    char *path = d->file ? g_file_get_path(d->file) : NULL;
+    composer_editor_set_path(d->editor, path);
+    g_free(path);
+}
+
 static Doc *doc_of_page(GtkWidget *page) { return page ? g_object_get_data(G_OBJECT(page), "doc") : NULL; }
 
 static Doc *current_doc(Window *w)
@@ -201,6 +209,7 @@ static gboolean load_into(Doc *d, GFile *file)
     composer_editor_set_text(d->editor, contents);
     g_free(contents);
     g_set_object(&d->file, file);
+    doc_sync_path(d);
     g_clear_pointer(&d->export_path, g_free);
     update_tab(d);
     set_status(d->w, NULL);
@@ -220,6 +229,7 @@ static gboolean save_doc(Doc *d, GFile *file)
         return FALSE;
     }
     g_set_object(&d->file, file);
+    doc_sync_path(d);
     gtk_text_buffer_set_modified(d->buffer, FALSE);
     update_tab(d);
     set_status(d->w, "Saved");
@@ -1237,7 +1247,7 @@ static void render_next_viz(Doc *d, guint gen)
     char *path = g_build_filename(runner_dir(d->runner), file, NULL);
     VizJob *j = g_new0(VizJob, 1);
     *j = (VizJob){ d, gen, name };
-    runner_render(d->runner, name, path, viz_rendered, j, viz_job_free);
+    runner_render_background(d->runner, name, path, viz_rendered, j, viz_job_free);
     g_free(file); g_free(path);
 }
 

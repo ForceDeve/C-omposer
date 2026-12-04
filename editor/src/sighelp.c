@@ -94,7 +94,7 @@ static GPtrArray *split_params(const char *params)
 }
 
 void sighelp_update(SigHelp *s, const Language *lang, const char *text, GArray *tokens,
-                    int cursor_char, const src_function *funcs, int n_funcs)
+                    int cursor_char, const src_function *funcs, int n_funcs, const SymbolTable *syms)
 {
     if (!tokens || !text) { sighelp_hide(s); return; }
 
@@ -124,6 +124,18 @@ void sighelp_update(SigHelp *s, const Language *lang, const char *text, GArray *
     if (open < 1) { sighelp_hide(s); return; }
 
     const Token *paren = &g_array_index(tokens, Token, open);
+    /* out of the way while typing inside a string (a tab, a pattern), and
+     * once the call has gone on to later lines: there it would sit on top
+     * of what's being written (GTK flips it below when there's no room) */
+    for (guint k = 0; k < tokens->len; k++) {
+        const Token *t = &g_array_index(tokens, Token, k);
+        if (t->char_start >= cursor_char) break;
+        if (t->category == TOK_STRING && cursor_char < t->char_start + t->char_length) { sighelp_hide(s); return; }
+    }
+    if (i >= 0) {
+        const Token *last = &g_array_index(tokens, Token, i);
+        if (memchr(text + paren->start, '\n', (size_t)(last->start + last->length - paren->start))) { sighelp_hide(s); return; }
+    }
     const Token *name = &g_array_index(tokens, Token, open - 1);
     char *fname = g_strndup(text + name->start, name->length);
     if (!g_ascii_isalpha(fname[0]) && fname[0] != '_') { g_free(fname); sighelp_hide(s); return; }
@@ -135,6 +147,15 @@ void sighelp_update(SigHelp *s, const Language *lang, const char *text, GArray *
             ret = g_strdup(funcs[k].ret_type);
             params = g_strdup(funcs[k].param_text);
         }
+    if (!params) {                                      /* from an #include */
+        const Symbol *sym = symbols_lookup(syms, fname);
+        if (sym && sym->kind == SYM_FUNCTION && sym->params && sym->params[0] == '(') {
+            size_t n = strlen(sym->params);
+            ret = g_strdup(sym->type_name);
+            params = g_strndup(sym->params + 1, n >= 2 ? n - 2 : 0);
+            doc = sym->doc ? g_strdup(sym->doc) : NULL;
+        }
+    }
     if (!params) {
         const LangWord *w = language_lookup(lang, fname, strlen(fname));
         const char *detail = w ? w->detail : NULL;

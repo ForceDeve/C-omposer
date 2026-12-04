@@ -156,6 +156,7 @@ typedef struct ssession {
     char     err[600];                        /* the first failure's reason */
     bool     parallel;                        /* children render ahead on the pool */
     atomic_int inflight;                      /* pool tasks of this session not finished */
+    const volatile int *cancel;               /* set (non-zero) by the caller: stop, it isn't wanted */
 } ssession;
 
 /* ------------------------------------------------------------------ */
@@ -207,9 +208,13 @@ static void batch_unref(pbatch *b)
 static struct {
     pthread_mutex_t m;
     pthread_cond_t  cv;
+    pthread_cond_t  help;                     /* readers waiting on a busy instance: work came, or a run ended */
     ptask *head, *tail;
-    int    threads;
-} pool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, 0 };
+    int    threads;                           /* made so far (they stay, asleep when not allowed) */
+    int    active;                            /* how many of them may work now */
+    int    base;                              /* ... normally (render threads - 1: the reader works too) */
+    int    max;                               /* ... at most: the machine's threads - 1 */
+} pool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, 0, 0, 0, 0 };
 
 static void produce(sinst *I, int64_t upto);
 
@@ -222,14 +227,15 @@ void audio_render_thread_priority(void)
 
 static void *pool_main(void *arg)
 {
-    (void)arg;
+    int index = (int)(intptr_t)arg;
     audio_render_thread_priority();
     audio_fp_setup();
     audio_in_render = 1;
     in_pool = true;
     for (;;) {
         pthread_mutex_lock(&pool.m);
-        while (!pool.head) pthread_cond_wait(&pool.cv, &pool.m);
+        /* beyond `active`: asleep, no CPU, until a burst wants it again */
+        while (!pool.head || index >= pool.active) pthread_cond_wait(&pool.cv, &pool.m);
         ptask *t = pool.head;
         pool.head = t->next;
         if (!pool.head) pool.tail = NULL;
@@ -252,22 +258,84 @@ static void *pool_main(void *arg)
     return NULL;
 }
 
-static pthread_once_t pool_once = PTHREAD_ONCE_INIT;
-static void pool_start(void)
+/* Threads that render, counting the one that asks for the sound. Two by
+ * default, whatever the machine has: a song plays on a 15-year-old dual
+ * core, and leaves the rest of a newer machine to everything else running.
+ * Set before the first render (cm7 --threads, CM7_THREADS) to use more.
+ * Live play bursts above it for a moment (audio_render_burst). */
+static int render_threads = 2;
+
+void audio_set_render_threads(int n)
 {
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    const char *env = getenv("CM7_THREADS");
-    if (env && atoi(env) > 0) n = atoi(env);
-    if (n > 64) n = 64;
-    for (long i = 0; i + 1 < n; i++) {               /* the reader's thread works too */
+    if (n > 0) render_threads = n > 64 ? 64 : n;
+}
+
+/* pool.m held: make threads until `want` exist */
+static void pool_grow(int want)
+{
+    while (pool.threads < want) {
         pthread_t th;
         pthread_attr_t a;
         pthread_attr_init(&a);
         pthread_attr_setstacksize(&a, 16u << 20);      /* voices can nest calls deeply */
-        if (pthread_create(&th, &a, pool_main, NULL) == 0) { pthread_detach(th); pool.threads++; }
+        bool ok = pthread_create(&th, &a, pool_main, (void *)(intptr_t)pool.threads) == 0;
         pthread_attr_destroy(&a);
+        if (!ok) break;
+        pthread_detach(th);
+        pool.threads++;
     }
+    if (pool.active > pool.threads) pool.active = pool.threads;
 }
+
+static pthread_once_t pool_once = PTHREAD_ONCE_INIT;
+static void pool_start(void)
+{
+    long n = render_threads;
+    const char *env = getenv("CM7_THREADS");
+    if (env && atoi(env) > 0) n = atoi(env) > 64 ? 64 : atoi(env);
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    if (cpus < 1) cpus = 1;
+    if (cpus > 64) cpus = 64;
+    pool.base = (int)n - 1;                          /* the reader's thread works too */
+    pool.max = (int)cpus - 1 > pool.base ? (int)cpus - 1 : pool.base;
+    pthread_mutex_lock(&pool.m);
+    pool.active = pool.base;
+    pool_grow(pool.base);
+    pthread_mutex_unlock(&pool.m);
+}
+
+/* For a while, render on `threads` threads (counting the reader), between
+ * the usual number and every thread the machine has; 0: back to usual.
+ * Live play does this when it is short of sound ahead: a heavy start gets
+ * every core, and gives them back as it gets ahead. The sound is the same
+ * whatever the number. */
+void audio_render_burst(int threads)
+{
+    pthread_once(&pool_once, pool_start);
+    int want = threads <= 0 ? pool.base : threads - 1;
+    if (want < pool.base) want = pool.base;
+    if (want > pool.max) want = pool.max;
+    /* once there are workers, keep one: renders that started with them
+     * queued work for them, and wait for it */
+    if (want < 1 && pool.threads > 0) want = 1;
+    pthread_mutex_lock(&pool.m);
+    if (want != pool.active) {
+        pool_grow(want);
+        pool.active = want < pool.threads ? want : pool.threads;
+        pthread_cond_broadcast(&pool.cv);              /* woken ones find work; the rest sleep again */
+    }
+    pthread_mutex_unlock(&pool.m);
+}
+
+int audio_render_threads_now(void)
+{
+    pthread_once(&pool_once, pool_start);
+    return pool.active + 1;
+}
+
+/* Renders this thread starts stop when *flag becomes non-zero (NULL: never). */
+static __thread const volatile int *tl_cancel;
+void audio_set_cancel(const volatile int *flag) { tl_cancel = flag; }
 
 /* Ask the pool to render I up to `upto` (if it isn't there yet). */
 static void prefetch(sinst *I, int64_t upto)
@@ -288,7 +356,7 @@ static void prefetch(sinst *I, int64_t upto)
     pthread_mutex_lock(&pool.m);
     if (pool.tail) pool.tail->next = t; else pool.head = t;
     pool.tail = t;
-    pthread_cond_signal(&pool.cv);
+    pthread_cond_broadcast(&pool.cv);
     pthread_mutex_unlock(&pool.m);
 }
 
@@ -298,7 +366,8 @@ static void prefetch(sinst *I, int64_t upto)
 void pool_for(int n, void (*fn)(void *ctx, int i), void *ctx)
 {
     pthread_once(&pool_once, pool_start);
-    if (n <= 1 || pool.threads == 0) { for (int i = 0; i < n; i++) fn(ctx, i); return; }
+    int act = pool.active;
+    if (n <= 1 || act == 0) { for (int i = 0; i < n; i++) fn(ctx, i); return; }
     pbatch *b = calloc(1, sizeof *b);
     if (!b) { for (int i = 0; i < n; i++) fn(ctx, i); return; }
     b->n = n;
@@ -306,7 +375,7 @@ void pool_for(int n, void (*fn)(void *ctx, int i), void *ctx)
     b->ctx = ctx;
     pthread_mutex_init(&b->m, NULL);
     pthread_cond_init(&b->cv, NULL);
-    int helpers = n - 1 < pool.threads ? n - 1 : pool.threads;
+    int helpers = n - 1 < act ? n - 1 : act;
     atomic_init(&b->refs, 1 + helpers);
     pthread_mutex_lock(&pool.m);
     for (int h = 0; h < helpers; h++) {              /* at the front: someone is waiting on these */
@@ -318,6 +387,7 @@ void pool_for(int n, void (*fn)(void *ctx, int i), void *ctx)
         if (!pool.tail) pool.tail = t;
     }
     pthread_cond_broadcast(&pool.cv);
+    pthread_cond_broadcast(&pool.help);
     pthread_mutex_unlock(&pool.m);
     batch_work(b);
     pthread_mutex_lock(&b->m);
@@ -335,7 +405,8 @@ static ssession *session_new(void)
     S->tab = calloc((size_t)S->cap, sizeof *S->tab);
     if (!S->tab) { free(S); return NULL; }
     pthread_once(&pool_once, pool_start);
-    S->parallel = pool.threads > 0 && audio_serial == 0;
+    S->parallel = pool.active > 0 && audio_serial == 0;
+    S->cancel = tl_cancel;
     return S;
 }
 
@@ -525,13 +596,45 @@ static void trim(sinst *I)
 
 static void fail(sinst *I) { atomic_store(&I->S->failed, true); }
 
+/* A reader found I being rendered by someone else (I->m held). Rather than
+ * sleep, it takes a share of any pool_for that is waiting for hands (often
+ * that very render's notes), else sleeps until there is some or a run
+ * ends. Returns with I->m held again; the caller looks at I afresh. */
+static void help_while_busy(sinst *I)
+{
+    pthread_mutex_lock(&pool.m);              /* before letting go of I: its end can't be missed */
+    pthread_mutex_unlock(&I->m);
+    ptask *t = pool.head;
+    if (t && t->b) {
+        pool.head = t->next;
+        if (!pool.head) pool.tail = NULL;
+        pthread_mutex_unlock(&pool.m);
+        batch_work(t->b);
+        batch_unref(t->b);
+        free(t);
+    } else {
+        pthread_cond_wait(&pool.help, &pool.m);
+        pthread_mutex_unlock(&pool.m);
+    }
+    pthread_mutex_lock(&I->m);
+}
+
 /* Produce frames until `upto` (or the end). */
 static void produce(sinst *I, int64_t upto)
 {
     pthread_mutex_lock(&I->m);
     for (;;) {
         if (I->pos >= upto || (I->end >= 0 && I->pos >= I->end) || atomic_load(&I->S->failed)) break;
-        if (I->busy) { pthread_cond_wait(&I->cv, &I->m); continue; }
+        if (I->S->cancel && *I->S->cancel) {          /* not wanted any more */
+            pthread_mutex_unlock(&I->m);
+            sinst_fail(I, "cancelled");
+            pthread_mutex_lock(&I->m);
+            break;
+        }
+        if (I->busy) {                               /* pool threads too: a note job never waits */
+            help_while_busy(I);
+            continue;
+        }
         /* a stream's timeline: only frames nothing more can be added to */
         int64_t lim = I->n->ops->avail && !I->n->mat_done ? I->n->ops->avail(I) : INT64_MAX;
         if (I->pos >= lim) {
@@ -583,6 +686,9 @@ static void produce(sinst *I, int64_t upto)
         I->pos = from + n;
         I->busy = false;
         pthread_cond_broadcast(&I->cv);
+        pthread_mutex_lock(&pool.m);              /* readers helping elsewhere: look again */
+        pthread_cond_broadcast(&pool.help);
+        pthread_mutex_unlock(&pool.m);
     }
     pthread_mutex_unlock(&I->m);
 }

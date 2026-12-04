@@ -7,6 +7,12 @@
  *   cm7 song.cm7 --loop-count 8     how many times loop() plays
  *   cm7 song.cm7 --check            only check the program
  *   cm7 song.cm7 --list             the playable functions
+ *   cm7 song.cm7 --hash             a fingerprint of the rendered samples:
+ *                                   the same song gives the same hash on
+ *                                   any x86-64 machine (writes no file
+ *                                   unless -o is given too)
+ *   cm7 song.cm7 --threads 4        render on 4 threads instead of 2 (a
+ *                                   long export; the sound is the same)
  *
  * Self-contained: Cm7's own front end checks the song and its interpreter
  * runs it. No C compiler is needed. (--gcc uses the old route through gcc.)
@@ -38,8 +44,25 @@ static char *read_file(const char *path)
 
 static int usage(void)
 {
-    fprintf(stderr, "usage: cm7 <song.cm7> [-o out.mp3] [--call function] [--loop-count n] [--check] [--list]\n");
+    fprintf(stderr, "usage: cm7 <song.cm7> [-o out.mp3] [--call function] [--loop-count n] [--check] [--list] [--hash] [--threads n]\n");
     return 2;
+}
+
+/* FNV-1a, 64 bits, over the sample rate, the frame count and every sample's
+ * exact bits (left, right, frame by frame). The samples before encoding:
+ * MP3 and Opus encoders don't promise the same bytes everywhere. */
+static uint64_t pcm_hash(const sound *s)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    uint32_t head[2] = { (uint32_t)audio.rate, s->frames };
+    const unsigned char *b = (const unsigned char *)head;
+    for (size_t i = 0; i < sizeof head; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+    for (uint32_t f = 0; f < s->frames; f++) {
+        float lr[2] = { s->l[f], s->r[f] };
+        b = (const unsigned char *)lr;
+        for (size_t i = 0; i < sizeof lr; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+    }
+    return h;
 }
 
 /* the old route: translate to C, build with gcc, run */
@@ -69,7 +92,7 @@ static int via_gcc(const char *text, const char *in, const char *call, const cha
 int main(int argc, char **argv)
 {
     const char *in = NULL, *out = NULL, *call = "main";
-    int list = 0, check = 0, gcc = 0, loops = 0;
+    int list = 0, check = 0, gcc = 0, loops = 0, hash = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--call") && i + 1 < argc) call = argv[++i];
@@ -77,6 +100,12 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--list")) list = 1;
         else if (!strcmp(argv[i], "--check")) check = 1;
         else if (!strcmp(argv[i], "--gcc")) gcc = 1;
+        else if (!strcmp(argv[i], "--hash")) hash = 1;
+        else if (!strcmp(argv[i], "--threads") && i + 1 < argc) {
+            int t = atoi(argv[++i]);
+            if (t < 1) return usage();
+            audio_set_render_threads(t);
+        }
         else if (argv[i][0] == '-') return usage();
         else in = argv[i];
     }
@@ -85,6 +114,8 @@ int main(int argc, char **argv)
     if (!text) { fprintf(stderr, "cm7: cannot read %s: %s\n", in, strerror(errno)); return 1; }
 
     char default_out[4096];
+    if (hash && gcc) { fprintf(stderr, "cm7: --hash needs Cm7's own renderer, not --gcc\n"); free(text); return 2; }
+    bool write_file = !hash || out;
     if (!out) {                                 /* song.cm7 -> song.mp3 */
         snprintf(default_out, sizeof default_out, "%s", in);
         char *dot = strrchr(default_out, '.');
@@ -136,10 +167,11 @@ int main(int argc, char **argv)
         return 3;
     }
     double secs = (double)s.frames / audio.rate;
-    int rc = sound_save(&s, out);
+    if (hash) printf("%016llx  %s(): %.2f s\n", (unsigned long long)pcm_hash(&s), call, secs);
+    int rc = write_file ? sound_save(&s, out) : 0;
     sound_free(&s);
     cm7_free(p);
     if (rc != 0) { fprintf(stderr, "cm7: could not write %s\n", out); return 4; }
-    printf("%s(): %.2f s · wrote %s\n", call, secs, out);
+    if (write_file) printf("%s(): %.2f s · wrote %s\n", call, secs, out);
     return 0;
 }

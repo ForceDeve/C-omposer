@@ -15,6 +15,7 @@
 #define _GNU_SOURCE
 #include "run.h"
 #include "music.h"
+#include "cm7math.h"
 #include "voice.h"
 
 #include <dlfcn.h>
@@ -302,7 +303,8 @@ bool native_bind(Program *p, Func *f, const char *cname, Diags *d)
     {   /* pure maths: no state, results depend only on the argument bits */
         static const char *const pure[] = { "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh",
             "tanh", "exp", "exp2", "log", "log2", "log10", "pow", "cbrt", "hypot", NULL };
-        for (int i = 0; pure[i]; i++) if (!strcmp(cname, pure[i])) f->native->pure = true;
+        const char *bare = strncmp(cname, "cm7_", 4) ? cname : cname + 4;     /* cm7math's */
+        for (int i = 0; pure[i]; i++) if (!strcmp(bare, pure[i])) f->native->pure = true;
     }
     FuncSig *s = f->sig;
     for (int i = 0; i < s->n; i++) {
@@ -759,7 +761,7 @@ static size_t show_into(Ctx *x, Type *t, const void *m, char *buf, size_t size, 
         sound *s = v.p ? OBJ_SOUND_OF((Obj *)v.p) : &empty_sound;
         float peak = sound_peak(s);
         return put(buf, size, at, "%.2f s · peak %.1f dBFS%s", (double)s->length / audio.rate,
-                   peak > 0 ? 20 * log10(peak) : -120.0, sound_frames(s) > s->length ? " · rings on" : "");
+                   peak > 0 ? 20 * cm7_log10(peak) : -120.0, sound_frames(s) > s->length ? " · rings on" : "");
     }
     case T_DURATION: {
         const double *d = m;

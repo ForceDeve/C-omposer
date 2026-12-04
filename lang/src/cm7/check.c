@@ -2459,6 +2459,9 @@ static void typedef_(C *c, Ast *a)
 /* ------------------------------------------------------------------ */
 
 extern const char cm7_prelude_text[];
+/* the standard libraries (the files in lib/std), built in like the prelude */
+typedef struct { const char *name, *text; } StdLib;
+extern const StdLib cm7_std_libs[];
 bool parse(Program *prog, Tokens *t, AstList *out, Diags *d);
 void parse_reset_types(void);
 
@@ -2491,20 +2494,64 @@ static void add_unit(Program *p, Unit **units, int *n, const char *text, const c
     (*n)++;
     int idx = *n - 1;
     lex(text, (*units)[idx].file, &(*units)[idx].toks, &p->diags);
-    parse(p, &(*units)[idx].toks, &(*units)[idx].items, &p->diags);
-    /* imports: relative to this file, parsed before it */
-    for (int i = 0; i < (*units)[idx].items.n; i++) {
-        Ast *a = (*units)[idx].items.v[i];
-        if (a->k != D_IMPORT || !a->name) continue;
+    /* includes and imports first: the types they declare must be known
+     * while this file is parsed (the parser tells types from names) */
+    Tokens *tk = &(*units)[idx].toks;
+    int depth_b = 0;
+    for (int i = 0; i < tk->n; i++) {
+        tk = &(*units)[idx].toks;                 /* add_unit below moves *units */
+        Token *t = &tk->v[i];
+        if (t->k == TK_PUNCT && (t->id == '{' || t->id == '(')) { depth_b++; continue; }
+        if (t->k == TK_PUNCT && (t->id == '}' || t->id == ')')) { depth_b--; continue; }
+        if (depth_b) continue;
+        char name[160];
+        bool std = false;
+        Pos at = t->pos;
+        name[0] = 0;
+        if (t->k == TK_PUNCT && t->id == '#' && i + 2 < tk->n && tk->v[i + 1].k == TK_IDENT
+            && tk->v[i + 1].len == 7 && !strncmp(tk->v[i + 1].s, "include", 7) && tk->v[i + 2].pos.line == t->pos.line) {
+            Token *w = &tk->v[i + 2];
+            at = w->pos;
+            if (w->k == TK_STRING) snprintf(name, sizeof name, "%s", w->str);
+            else if (w->k == TK_PUNCT && w->id == '<') {
+                int n2 = 0;
+                for (int j = i + 3; j < tk->n && tk->v[j].pos.line == t->pos.line && !(tk->v[j].k == TK_PUNCT && tk->v[j].id == '>'); j++)
+                    if (n2 + tk->v[j].len < (int)sizeof name - 1) { memcpy(name + n2, tk->v[j].s, (size_t)tk->v[j].len); n2 += tk->v[j].len; }
+                name[n2] = 0;
+                if (n2 > 4 && !strcmp(name + n2 - 4, ".cm7")) name[n2 - 4] = 0;
+                if (!strcmp(name, "cm7.h") || !strcmp(name, "cm7")) name[0] = 0;   /* the prelude */
+                std = true;
+            }
+        } else if (t->k == TK_KEYWORD && t->id == KW_IMPORT && i + 1 < tk->n && tk->v[i + 1].k == TK_STRING) {
+            at = tk->v[i + 1].pos;
+            snprintf(name, sizeof name, "%s", tk->v[i + 1].str);
+        }
+        if (!name[0]) continue;
+        if (std) {                                /* #include <name> */
+            const StdLib *lib = NULL;
+            for (int k = 0; cm7_std_libs[k].name; k++) if (!strcmp(cm7_std_libs[k].name, name)) lib = &cm7_std_libs[k];
+            if (!lib) {
+                char known[512] = "";
+                for (int k = 0; cm7_std_libs[k].name; k++)
+                    snprintf(known + strlen(known), sizeof known - strlen(known), "%s<%s>", k ? ", " : "", cm7_std_libs[k].name);
+                diag(&p->diags, at, "there is no standard library <%s> (there are: %s)", name, known);
+                continue;
+            }
+            char lf[160];
+            snprintf(lf, sizeof lf, "<%s>", lib->name);
+            add_unit(p, units, n, lib->text, lf, false, depth + 1);
+            continue;
+        }
         char path[4096];
         const char *slash = strrchr(file, '/');
-        if (a->name[0] == '/' || !slash) snprintf(path, sizeof path, "%s", a->name);
-        else snprintf(path, sizeof path, "%.*s/%s", (int)(slash - file), file, a->name);
-        char *t = read_file(path);
-        if (!t) { diag(&p->diags, a->pos, "can't read %s", path); continue; }
-        add_unit(p, units, n, t, path, false, depth + 1);
-        free(t);
+        if (name[0] == '/' || !slash) snprintf(path, sizeof path, "%s", name);
+        else snprintf(path, sizeof path, "%.*s/%s", (int)(slash - file), file, name);
+        char *txt = read_file(path);
+        if (!txt) { diag(&p->diags, at, "can't read %s", path); continue; }
+        add_unit(p, units, n, txt, path, false, depth + 1);
+        free(txt);
     }
+    parse(p, &(*units)[idx].toks, &(*units)[idx].items, &p->diags);
 }
 
 Program *program_build(const char *text, const char *file)
@@ -2594,10 +2641,17 @@ done:
     return p;
 }
 
+/* A function called by name (the API, the editor's play buttons): of its
+ * overloads, the Cm7 one that needs the fewest arguments. Never a native
+ * one: a song's turn() must not find the prelude's turn(note, ...). */
 Func *program_find(Program *p, const char *name)
 {
     Sym *s = map_get(p->scope, name);
-    return s && s->k == SYM_FUNC ? s->f : NULL;
+    if (!s || s->k != SYM_FUNC) return NULL;
+    Func *best = NULL;
+    for (Func *f = s->f; f; f = f->next_overload)
+        if (!f->native && (!best || required_params(f) < required_params(best))) best = f;
+    return best;
 }
 
 Type *program_type(Program *p, const char *name)

@@ -100,6 +100,81 @@ static void done(Run *x)
     g_free(x);
 }
 
+/* 4. a //viz render in the background gives way to play */
+static const char *slow_src =
+    "float pluck(voice v) { float e = adsr(0.001, 0.2, 0.0, 0.1); return lowpass(saw(v->hz), 800 + 4000 * e, 0.3) * e * 0.3; }\n"
+    "void main() { tempo(150bpm); play(synth(pluck, one_chord(make_chord(\"Am7\"), 2b))); }\n"
+    "/* its song code reads every sample: it holds the song lock until all is rendered */\n"
+    "sound slow(void) { tempo(150bpm); part p = part_new(0);\n"
+    "    for (int i = 0; i < 400; i++) for (int k = 0; k < 6; k++) part_note(&p, i * 0.5b, 4b, A2 + k * 5);\n"
+    "    sound s = synth(pluck, p); float acc = 0;\n"
+    "    for (uint32_t i = 0; i < s.frames; i++) acc += s.l[i];\n"
+    "    return sound_gain(s, acc * 0); }\n";
+
+typedef struct { Run *x; gint64 bg_done_at; gboolean bg_ok, bg_called; } Bg;
+
+static void bg_done(gboolean ok, const char *out, const char *path, gpointer data)
+{
+    (void)out; (void)path;
+    Bg *b = data;
+    b->bg_called = TRUE;
+    b->bg_ok = ok;
+    b->bg_done_at = g_get_monotonic_time();
+    if (b->x->freed) g_main_loop_quit(b->x->loop);
+}
+
+static Bg *the_bg;                              /* live play's callbacks get the Run */
+
+static void bg_live_freed(gpointer data)
+{
+    (void)data;
+    Bg *b = the_bg;
+    b->x->freed = TRUE;
+    if (b->bg_called) g_main_loop_quit(b->x->loop);
+}
+
+static gboolean bg_press_play(gpointer data)
+{
+    Bg *b = data;
+    char *err = NULL;
+    char *path = g_build_filename(runner_dir(b->x->r), "play_main.wav", NULL);
+    b->x->asked = g_get_monotonic_time();
+    CHECK(runner_live(b->x->r, "main", path, on_event, b->x, bg_live_freed, &err), "live play starts: %s", err ? err : "");
+    g_free(path);
+    g_free(err);
+    return G_SOURCE_REMOVE;
+}
+
+static void bg_built(gboolean ok, const char *log, gpointer data)
+{
+    Bg *b = data;
+    CHECK(ok, "the song builds: %s", log);
+    if (!ok) { g_main_loop_quit(b->x->loop); return; }
+    char *path = g_build_filename(runner_dir(b->x->r), "viz_slow.wav", NULL);
+    runner_render_background(b->x->r, "slow", path, bg_done, b, NULL);
+    g_free(path);
+    g_timeout_add(300, bg_press_play, b);       /* while slow() holds the song lock */
+}
+
+static void test_background(void)
+{
+    Bg b = { 0 };
+    the_bg = &b;
+    Run *x = b.x = g_new0(Run, 1);
+    x->loop = g_main_loop_new(NULL, FALSE);
+    x->r = runner_new();
+    x->out = g_string_new(NULL);
+    runner_build(x->r, slow_src, "live.cm7", bg_built, &b, NULL);
+    g_main_loop_run(x->loop);
+    double ms = (x->started - x->asked) / 1000.0;
+    printf("  play during a background render: first sound after %.1f ms\n", ms);
+    CHECK(x->started && ms < 400, "play doesn't wait for a background render (%.1f ms)", ms);
+    CHECK(!x->failed && x->ended, "and plays to its end: %s", x->out->str);
+    CHECK(b.bg_called && b.bg_ok, "the background render still finishes, once");
+    CHECK(b.bg_done_at > x->ended, "after play has ended");
+    done(x);
+}
+
 static char *read_file(const char *path)
 {
     char *text = NULL;
@@ -145,6 +220,8 @@ int main(void)
         done(x);
         g_free(showcase);
     }
+
+    test_background();
 
     printf("%d/%d checks passed\n", checks - failures, checks);
     return failures ? 1 : 0;

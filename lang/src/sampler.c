@@ -1,6 +1,7 @@
 /*
  * sampler.c — band-limited sample playback, resampling and chopping.
  */
+#include "cm7math.h"
 #include "audio_internal.h"
 
 #include <stdlib.h>
@@ -29,7 +30,7 @@ static void sinc_init(void)
     const double beta = 9.0;                           /* Kaiser window */
     for (int i = 0; i <= SINC_ZEROS * SINC_RES + 1; i++) {
         double x = (double)i / SINC_RES;
-        double s = i == 0 ? 1.0 : sin(M_PI * x) / (M_PI * x);
+        double s = i == 0 ? 1.0 : cm7_sin(M_PI * x) / (M_PI * x);
         double w = x >= SINC_ZEROS ? 0.0
                  : bessel_i0(beta * sqrt(1.0 - (x / SINC_ZEROS) * (x / SINC_ZEROS))) / bessel_i0(beta);
         sinc_table[i] = (float)(s * w);
@@ -104,9 +105,9 @@ sound sampler_render(const sampler *smp, const part *notes)
     uint32_t end = 0;
 
     float pan = clampf(smp->pan, -1, 1);
-    float pl = cosf((pan + 1) * (float)M_PI / 4) * (float)M_SQRT2;
-    float pr = sinf((pan + 1) * (float)M_PI / 4) * (float)M_SQRT2;
-    float ca = expf(-1.4663371f / (fmaxf(smp->env.attack, 0.0005f) * rate));
+    float pl = cm7_cosf((pan + 1) * (float)M_PI / 4) * (float)M_SQRT2;
+    float pr = cm7_sinf((pan + 1) * (float)M_PI / 4) * (float)M_SQRT2;
+    float ca = cm7_expf(-1.4663371f / (fmaxf(smp->env.attack, 0.0005f) * rate));
     float cd = env_coef(smp->env.decay, rate);
     float cr = env_coef(smp->env.release, rate);
     float sus = smp->env.decay > 0 ? clampf(smp->env.sustain, 0, 1) : 1.0f;
@@ -226,7 +227,7 @@ int sound_chop_onsets(const sound *s, float sensitivity, sound *out, int max)
             prev = x;
             e += d * d;
         }
-        energy[h] = logf((float)(e / hop) + 1e-10f);
+        energy[h] = cm7_logf((float)(e / hop) + 1e-10f);
     }
     float threshold = 3.0f - 2.6f * clampf(sensitivity, 0, 1);    /* nats */
     uint32_t min_gap = (uint32_t)(0.05f * audio.rate / hop) + 1;   /* 50 ms */

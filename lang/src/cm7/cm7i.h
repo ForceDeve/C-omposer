@@ -360,6 +360,7 @@ struct Func {
     int      vg_n;
     int     *vg_idx;        /* indexes into the program's gaddr / gtype */
     bool     vg_rand;       /* calls rand() / srand() */
+    bool     vg_ro;         /* reads its globals, never writes them: its notes can share them */
 };
 
 /* Run-time state of one thread running a program. */

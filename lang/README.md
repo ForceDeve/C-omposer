@@ -66,7 +66,52 @@ Every song gets: `play(sound)`, `layer`, `rest(ticks)`, `tempo(bpm)`, `beep(note
 
 Language extras are translated to C on the same lines (`src/source.c`): note literals `C4 F#3 Bb2` → MIDI numbers, `1b` → `BEATS(1)`, `2bars` → `BARS(2)`, `250ms` → `MS(250)`, `2s` → `SECONDS(2)`, `120bpm` → `120`.
 
-`cm7` (`tools/cm7.c`) builds a song: `cm7 song.cm7 -o song.mp3`, `--call fn`, `--list`, `--emit-c`.
+`cm7` (`tools/cm7.c`) builds a song: `cm7 song.cm7 -o song.mp3`, `--call fn`, `--list`, `--emit-c`, `--hash` (a fingerprint of the rendered samples; the same song gives the same hash on any x86-64 machine), `--threads n` (render on n threads instead of 2; same sound, faster export).
+
+Maths is Cm7's own (`src/cm7math.c`, `include/cm7math.h`): sin, exp, pow, tanh ... built only from + − × ÷ √, which IEEE 754 rounds identically everywhere, and compiled with `-ffp-contract=off`, so no machine or C library changes a sample. Within 2 ulp of glibc (`test_math`), inaudible against it (`tools/null_test.py`: below −120 dB), and as fast. Tables come from `tools/gen_cm7math_tables.py`.
+
+## Libraries: `#include`
+
+`#include <name>` brings in a standard library; they are built into `cm7` and the editor (`lib/std/*.cm7`, embedded at build time like the prelude), so a song needs no files beside it. `#include "drums.cm7"` (or `import "drums.cm7";`) brings in a file next to the song. Either is read once however many times it is included, before the file that includes it, so its types can be used there. `#include <cm7.h>` is the prelude, which is always there. The editor's completion and signature help know what an include declares (with its doc comments); a library keeps its helpers out of them with `#pragma private gt_ GT_` (name prefixes).
+
+### `<guitar>`
+
+Guitars played as a guitarist plays them: an acoustic (steel strings), a classical (nylon), an electric with any pickup (single coils at neck, neck+middle, middle, middle+bridge, bridge; humbuckers at neck, both, bridge) and a five-string banjo.
+
+```c
+#include <guitar>
+
+sound verse(void) {
+    guitar g = acoustic();                               /* classical(), electric(HUMBUCKER_BRIDGE), banjo() */
+    strum_pattern(&g, "C",  0,    "D.DU.UDU", 0.5b);     /* D U down/up, d u lighter, X a muted chuck */
+    strum_pattern(&g, "Am", 1bar, "D.DU.UDU", 0.5b);
+    fingerpick(&g, "F", 2bars, "B 3 b 2 B 1 b 2", 0.5b);  /* B b the bass strings, 1-6 the strings, "B1" a pinch */
+    tab(&g, 3bars, 0.25b, "e|-0-3h5-|\nB|-1-----|\nG|-------|");
+    finish(&g, 4bars);
+    return perform(&g);                                  /* an electric: amp(perform(&g), AMP_CRUNCH) */
+}
+```
+
+Chords are given by name; `voicing()` finds the shape a guitarist would hold. It knows the shapes players use (the open chords, and the E, A and D shapes as barres up the neck), takes the first that gives exactly the chord's notes, and only searches when none does (odd chords, open tunings). A slash chord's note is in the bass (`D/F#` is 2 x 0 2 3 2); in a big chord the 5th, 9th or 11th may go, as players leave them out. It follows the tuning (`tune(&g, TUNING_DROP_D)`: D is 0 0 0 2 3 2; open G's G is the open strings) and the capo, whose chord names are what sounds: with `capo(&g, 2)`, `"A"` is the G shape. `chord_shape()` does the same and moves the hand there, so the next chord is found near it (`hand_at(&g, 7)` puts it somewhere); strumming by name does this. A strum also crosses the strings marked x between the played ones, held dead: a tick.
+
+How a note ends is heard. `mute(&g, s, at)` is the fretting hand letting go: a fretted note gives the small sound of the finger leaving it (for a moment the string is its whole length, still touched: a blip at the open string's pitch), an open string rings on a little (`ring_out(&g, seconds)`, 0.12 by default; 0 stops it), `lift(&g, 0..1)` sets how much of the finger is heard. `mute_all` (a palm or the whole hand) just stops them, and so does playing the string again. Also `pick`, `strum` (shape or name, `DOWN`/`UP`), `ghost` (a dead note), `harmonic`, `hammer`/`pull`, `slide`, `bend`/`release`, `shake` (vibrato), `mute`, `roll` (banjo), `tune(&g, TUNING_DROP_D)` (also `TUNING_DADGAD`, `TUNING_OPEN_G`, `TUNING_OPEN_D`), `capo`, `take` (another take for double tracking), `action(&g, mm)` (how high the strings sit: low buzzes), `sympathy(&g, amount)`, and the fields `palm` (palm mute), `fingers` (pick to fingertips), `vibrato`, `loose_ms` (how much the timing breathes), `let_ring`, `tone`/`volume` (electric). Tabs understand frets, `h p / \ b r ~ x` and bar lines.
+
+The strings are physical models: a delay line per direction of vibration (two, a hair apart: the beating and two-stage decay of real strings), stiffness allpasses, frequency-dependent loss, a pluck shaped by what plucks it and where, pitch bending of the string that is ringing.
+
+What a real guitar does by itself:
+
+- **A body.** An acoustic's body is its impulse response: the strong low modes (the air in the box near 100 Hz, the top near 200 Hz) and above ~330 Hz a dense forest of ~200 modes, about 60 per octave, each with its own strength at each of two mics (lower bout, 12th fret), decaying faster as they go up. The strings go through it by convolution (`fx_convolve`, the IR made by `modal_ir`). A classical's body is smaller and warmer, a banjo's is a drum head. Measured: the air and top modes stand ~10 dB above the midrange, the forest swings ±10 dB mode to mode, as measured bodies do.
+- **Sympathetic strings.** The strings not being played hang off the same bridge: every note shakes them and those that share its partials ring along. Play a fretted A and stop it: the open A rings on at about −20 dB, the low E (which shares nothing) doesn't. A string being played or held quiet by the hand doesn't ring along. `sympathy(&g, 0)` turns it off.
+- **Fret buzz.** When the string swings closer to the frets than the action allows, it slaps one: a rattle at the note's own period, as long as the swing lasts. Most songs want only a touch: at the default action (2.3 mm acoustic, 3.2 classical, 2.0 electric) only the hardest strums graze the frets (+1 dB of highs on the attack); `action(&g, 1.2)` buzzes when you dig in (+5 dB), 0.8 rattles on everything (+7 dB).
+- **A miked speaker.** `amp()` models the cabinet as its smooth average curve, which is what a plugin sounds like. `amp_miked(di, AMP_CRUNCH)` is the same amp heard through a close mic on a speaker: below ~800 Hz the cone moves as one piece and nothing changes, above it the paper breaks up and the response becomes a jagged comb (6 to 13 dB of peaks and dips per third of an octave). `cabinet(s, CAB_4X12 | CAB_1X12)` adds just the breakup. `demo/crumple_zone.cm7` has loudness-matched A/B tests: the cabinet, double-tracking, the room, the amp's noise.
+
+An electric hears the string where its pickups sit, through the coil. Measured: every kind in tune within 2 cents; a bend from C4 lands on D4 within 3 cents; the bridge pickup hears the 4th harmonic 10+ dB more than the neck. A guitar's sound is as long as `finish(&g, at, ring)` says (`at`); what still rings is a tail, under whatever plays next (`sound_until(s, ticks)` does this for any sound). Fast because everything that doesn't change is worked out once per note, pitch moves are followed every 16 samples, and the body, sympathy and coil run once on the whole guitar: `demo/guitars.cm7` (82 s of music) renders in 24 s on 2 threads, the same bits on any number of threads, and every piece starts playing within 250 ms. `sympathy_ab`, `buzz` and `fingerpicking_low` in the demo play each effect and then without it.
+
+### `humanize()` (always there)
+
+`humanize(part, tightness)` plays a part the way a person would: notes off the grid, louder and softer, longer and shorter. `tightness` 0 is a loose amateur (timing spread ~30 ms), 0.5 a good player (~10 ms), 0.8 a tight session pro (~3 ms), 1 the perfect performer: no note further than one tick (1/960 beat, half a millisecond at 120 bpm, the finest time a part has) or one velocity step from where it was written. Most of the error is a drift shared by neighbouring notes at every time scale (1/f, as measured in human players: Hennig et al. 2011), the rest each note's own; chords drift together. Deterministic: the same part humanizes the same way each render (`seed` picks another way; by default each part gets its own). Works on anything made of a part: `synth(p, humanize(notes, 0.8))`, `drum_machine(KIT_808, humanize(beat, 0.7))`. A guitar: `humanize(&g, 0.8)` before playing it (it replaces `loose_ms`). `demo/paper_angels.cm7` has the same intro and heavy part played perfectly (`intro_robot`) and by people (`intro_human`).
+
+Libraries can give completion a template: a `//@snippet name text` comment (`\n` new line, `\t` indent, `$0` the cursor). Completing `tab` writes out an empty six-string tab in standard tuning.
 
 ## Program structure
 
@@ -102,7 +147,7 @@ Until the interpreter exists, `demo/demo_song.c` is a full song written in exact
 | Drum synth | kick, snare, clap, closed/open hat, toms, rim, crash; kits 808 / punchy / lo-fi. `part_pattern(&p, "x...x...", KICK, ...)`. |
 | Sampler | WAV loading built in (8–32-bit, float, any rate); mp3/flac/ogg via ffmpeg. Windowed-sinc (Kaiser, 32-tap) pitching with anti-alias filtering when pitched up. Loops, envelopes. |
 | Chopper | `sound_chop` (equal slices) and `sound_chop_onsets` (at the hits); `sampler_slices` plays slice *n* from note base+*n*, MPC-style. |
-| Effects | FDN reverb (8 lines, Hadamard, modulated), ping-pong delay (tempo-synced), chorus, ADAA tanh drive, RBJ EQ, compressor (soft knee), sidechain pump, true-peak look-ahead limiter. |
+| Effects | FDN reverb (8 lines, Hadamard, modulated), ping-pong delay (tempo-synced), chorus, ADAA tanh drive, RBJ EQ, compressor (soft knee), sidechain pump, true-peak look-ahead limiter, convolution (`fx_convolve`: uniformly partitioned FFT, 256-frame blocks, no latency, any IR length; `modal_ir` builds an IR from modes). |
 | Export | `.wav` 24-bit dithered natively; `.mp3` (320k) `.flac` `.ogg` `.opus` `.m4a` via ffmpeg. Songs are mastered to −1 dBTP. |
 
 Measured (tests): saw/square aliasing −56 dB at A7 and −61 dB at A5 (total inharmonic energy below 18 kHz), triangle −84/−101 dB; all filters stable at full resonance and drive.
@@ -148,7 +193,17 @@ instrument dull = instrument_of(keys);  dull.knob[0] = 600;    /* v->knob[0] in 
 
 Rules: return a `float` (mono) or a `stereo`. ±1 is full scale, and chords add up, so one note at about 0.3 leaves room. Blocks keep their state by the order they're called in, so call the same blocks every sample: compute both and pick (`s = held ? a : b`) instead of hiding a `saw()` behind an `if`. If the order changes, the engine restarts the affected blocks and warns once. Times passed to blocks are plain seconds (`0.25`): the `250ms` unit means ticks.
 
-`demo/guitars.cm7` builds a physically modelled acoustic and electric guitar from these blocks alone (waveguide strings with stiffness and two polarisations, a dreadnought body, a humbucker, an amp and cab written as effects, strumming and picking hands, bends). In measurements its notes are in tune within 0.5 cent, and the partials stretch like steel strings (low E +6.5 cents at the 16th partial).
+`lib/std/guitar.cm7` (`#include <guitar>`) builds physically modelled guitars from these blocks alone (waveguide strings with stiffness and two polarisations, bodies, pickups, an amp and cab written as effects, strumming and picking hands, bends); `demo/guitars.cm7` and `demo/paper_angels.cm7` play it.
+
+**Your own effects**: `effect(sound, fn)` runs a voice function on a sound. Each sample of the sound comes in as `v->in` (a `stereo`); what the function returns goes out. It streams like the built-in effects (live play starts at once, nothing waits for the whole sound), and blocks, `keep` and knobs work as in a note: an amp or a pedal is a few lines.
+
+```c
+stereo fuzz(voice v) { return stereo_of(drive(v->in.l, v->knob[0]), drive(v->in.r, v->knob[0])); }
+instrument f = { .voice_stereo = fuzz }; f.knob[0] = 6; f.tail = 0.2;   /* tail: seconds it plays on */
+s = effect(s, f);
+```
+
+A mono function (`float f(voice v)`) runs on each side separately (`v->index` 0 left, 1 right). `v->gate` turns false when the sound ends; `v->done = true` ends the effect. Effects run at `audio.rate` (voices run at twice that).
 
 The editor's ▶ plays a voice function (`float f(voice v)` / `stereo f(voice v)`) on a short phrase (`cm7_audition()`). Measured: a voice's saw aliases −56 dB at A7, the same as the stock synth's; comb strings are in tune within 0.2 cents from A2 to A5; `patch_voice(p)` matches `synth_render(p)` to −100 dB.
 

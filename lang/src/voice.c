@@ -12,6 +12,7 @@
  * Voices run at 2 x audio.rate and come back down through the same
  * half-band filter as the stock synth.
  */
+#include "cm7math.h"
 #include "synth_dsp.h"
 #include "voice.h"
 #include "stream.h"
@@ -65,8 +66,26 @@ static void slot_clear(struct voice_slot *s)
     memset(s, 0, sizeof *s);
 }
 
-/* The next slot, for a block of `kind`. *fresh: it is new (initialise it). */
-static struct voice_slot *take(int kind, bool *fresh)
+static struct voice_slot *take_slow(int kind, bool *fresh);
+
+/* The next slot, for a block of `kind`. *fresh: it is new (initialise it).
+ * Every block calls this every sample: after the first sample the slot is
+ * always there and already this block's, so that path is a few loads. */
+static inline __attribute__((always_inline)) struct voice_slot *take(int kind, bool *fresh)
+{
+    voice v = cur;
+    if (__builtin_expect(v != NULL && v->slot_at_ < v->slot_count_, 1)) {
+        struct voice_slot *s = &v->slot_[v->slot_at_];
+        if (__builtin_expect(s->kind == kind, 1)) {
+            v->slot_at_++;
+            *fresh = false;
+            return s;
+        }
+    }
+    return take_slow(kind, fresh);
+}
+
+static __attribute__((noinline)) struct voice_slot *take_slow(int kind, bool *fresh)
 {
     voice v = cur;
     if (!v) {
@@ -190,11 +209,11 @@ float glide(float seconds)
     struct voice_slot *s = take(SLOT_GLIDE, &fresh);
     if (!s) return 0;
     if (fresh) {
-        s->u.glide.oct = cur->from_hz > 0 && cur->hz > 0 ? log2f(cur->from_hz / cur->hz) : 0.0f;
+        s->u.glide.oct = cur->from_hz > 0 && cur->hz > 0 ? cm7_log2f(cur->from_hz / cur->hz) : 0.0f;
         s->u.glide.coef = seconds > 0 ? env_coef(seconds, cur->rate) : 0.0f;
     }
     s->u.glide.oct *= s->u.glide.coef;
-    return cur->hz * exp2f(s->u.glide.oct);
+    return cur->hz * cm7_exp2f(s->u.glide.oct);
 }
 
 float slew(float x, float seconds)
@@ -216,7 +235,7 @@ float slew(float x, float seconds)
 static float filter_g(float hz)
 {
     float fc = clampf(hz, 16.0f, cur->rate * 0.47f);
-    return tanf((float)M_PI * fc / cur->rate);
+    return cm7_tanf((float)M_PI * fc / cur->rate);
 }
 
 float voice_svf_f(float x, float hz, float res, int kind)
@@ -254,7 +273,7 @@ stereo voice_ladder_s(stereo x, float hz, float res)
 float voice_drive_f(float x, float amount)
 {
     float d = 1.0f + 9.0f * clampf(amount, 0, 1);
-    return tanhf(x * d) / sqrtf(d);
+    return cm7_tanhf(x * d) / sqrtf(d);
 }
 
 stereo voice_drive_s(stereo x, float amount) { return (stereo){ voice_drive_f(x.l, amount), voice_drive_f(x.r, amount) }; }
@@ -262,7 +281,7 @@ stereo voice_drive_s(stereo x, float amount) { return (stereo){ voice_drive_f(x.
 float voice_fold_f(float x, float amount)
 {
     /* sine folder: gentle at 0, folds over and over as amount goes to 1 */
-    return sinf(x * (1.0f + 6.0f * clampf(amount, 0, 1)) * (float)M_PI * 0.5f);
+    return cm7_sinf(x * (1.0f + 6.0f * clampf(amount, 0, 1)) * (float)M_PI * 0.5f);
 }
 
 stereo voice_fold_s(stereo x, float amount) { return (stereo){ voice_fold_f(x.l, amount), voice_fold_f(x.r, amount) }; }
@@ -382,7 +401,7 @@ float onepole(float x, float hz)
     struct voice_slot *s = take(SLOT_ONEPOLE, &fresh);
     if (!s) return 0;
     float p;
-    if (!coef_hit(s, hz, cur->rate, &p)) p = coef_keep(s, expf(-2.0f * (float)M_PI * clampf(hz, 1.0f, cur->rate * 0.49f) / cur->rate));
+    if (!coef_hit(s, hz, cur->rate, &p)) p = coef_keep(s, cm7_expf(-2.0f * (float)M_PI * clampf(hz, 1.0f, cur->rate * 0.49f) / cur->rate));
     s->u.op.y = x + p * (s->u.op.y - x);
     return s->u.op.y;
 }
@@ -390,7 +409,7 @@ float onepole(float x, float hz)
 stereo pan(float x, float where)
 {
     float ang = (clampf(where, -1, 1) + 1.0f) * (float)M_PI / 4.0f;
-    return (stereo){ x * cosf(ang) * (float)M_SQRT2, x * sinf(ang) * (float)M_SQRT2 };
+    return (stereo){ x * cm7_cosf(ang) * (float)M_SQRT2, x * cm7_sinf(ang) * (float)M_SQRT2 };
 }
 
 /* ------------------------------------------------------------------ */
@@ -432,7 +451,7 @@ const voice_hooks *audio_voice_hooks;
 
 typedef struct {
     note_event e;
-    uint32_t at, gate, last, seed, index;
+    uint32_t at, gate, last, seed, index, id;
     float    from_hz;
 } instr_note_par;
 
@@ -459,10 +478,14 @@ typedef struct {
     float    bl[IGRID], br[IGRID];
 } instr_st;
 
+/* notes by start; at the same start, as written (qsort isn't stable, and
+ * C libraries differ: the order must not depend on which one) */
+typedef struct { note_event e; uint32_t id; } note_at;
 static int by_start(const void *a, const void *b)
 {
-    const note_event *x = a, *y = b;
-    return (x->start > y->start) - (x->start < y->start);
+    const note_at *x = a, *y = b;
+    if (x->e.start != y->e.start) return (x->e.start > y->e.start) - (x->e.start < y->e.start);
+    return (x->id > y->id) - (x->id < y->id);
 }
 
 static bool instr_start(sinst *I, void *vst)
@@ -554,6 +577,7 @@ static void instr_start_notes(const instr_par *p, instr_st *st, int64_t F)
         v->held = (float)(np->gate / p->rate);
         v->from_hz = np->from_hz;
         v->index = np->index;
+        v->id = np->id;
         v->rate = p->rate;
         memcpy(v->knob, p->ins.knob, sizeof v->knob);
         v->user = p->ins.user;
@@ -638,7 +662,10 @@ static void instr_run_parallel(sinst *I, instr_st *st, float *L, float *R, uint3
         j.buf = malloc((size_t)st->nactive * 2 * n * sizeof *j.buf);
         j.alive = malloc(st->nactive * sizeof *j.alive);
         if (!j.buf || !j.alive) { free(j.buf); free(j.alive); sinst_fail(I, "out of memory"); return; }
+        bool share = audio_voice_hooks && audio_voice_hooks->share_in;
+        if (share) audio_voice_hooks->share_in(I, p->cap);
         pool_for((int)st->nactive, instr_note_job, &j);
+        if (share) audio_voice_hooks->share_out(I, p->cap);
         uint32_t keep = 0;
         for (uint32_t k = 0; k < st->nactive; k++) {
             const float *bl = j.buf + (size_t)k * 2 * n, *br = bl + n;
@@ -698,23 +725,24 @@ sound instrument_render(const instrument *ins, const part *notes)
     p->quiet_max = (uint32_t)(0.05f * p->rate);         /* 50 ms of silence after release: done */
     p->count = notes->count;
     if (notes->count && (ins->voice || ins->voice_stereo)) {
-        note_event *ev = malloc(notes->count * sizeof *ev);
+        note_at *ev = malloc(notes->count * sizeof *ev);
         p->n = calloc(notes->count, sizeof *p->n);
         if (!ev || !p->n) { free(ev); free(p->n); free(p); return (sound){ 0 }; }
-        memcpy(ev, notes->events, notes->count * sizeof *ev);
+        for (uint32_t i = 0; i < notes->count; i++) { ev[i].e = notes->events[i]; ev[i].id = i; }
         qsort(ev, notes->count, sizeof *ev, by_start);
         float prev_hz = 0;
         for (uint32_t i = 0; i < notes->count; i++) {
             instr_note_par *np = &p->n[i];
-            np->e = ev[i];
+            np->e = ev[i].e;
             np->index = i;
-            np->at = ticks_to_frames(ev[i].start);
-            np->gate = 2 * ticks_to_frames(ev[i].length);
+            np->id = ev[i].id;
+            np->at = ticks_to_frames(ev[i].e.start);
+            np->gate = 2 * ticks_to_frames(ev[i].e.length);
             if (np->gate < 2) np->gate = 2;
             np->last = np->gate + p->tail;                 /* internal samples */
-            np->seed = i + ev[i].pitch * 977u + ev[i].start;
+            np->seed = i + ev[i].e.pitch * 977u + ev[i].e.start;
             np->from_hz = prev_hz;
-            prev_hz = (float)note_freq_edo(ev[i].pitch, ev[i].edo);
+            prev_hz = (float)note_freq_edo(ev[i].e.pitch, ev[i].e.edo);
         }
         free(ev);
     } else {
@@ -734,7 +762,7 @@ sound instrument_render(const instrument *ins, const part *notes)
     shash_u64(&h, audio.rate);
     for (uint32_t i = 0; i < p->count; i++) {
         const instr_note_par *np = &p->n[i];
-        shash_u64(&h, np->at); shash_u64(&h, np->gate); shash_u64(&h, np->seed); shash_f32(&h, np->from_hz);
+        shash_u64(&h, np->at); shash_u64(&h, np->gate); shash_u64(&h, np->seed); shash_f32(&h, np->from_hz); shash_u64(&h, np->id);
         shash_u64(&h, (uint64_t)np->e.pitch << 16 | (uint64_t)np->e.velocity << 8 | np->e.edo);
     }
     /* a voice running song code keeps what it reads with the recipe */
@@ -744,4 +772,158 @@ sound instrument_render(const instrument *ins, const part *notes)
     sound out = sound_of_node(n, NULL);
     marks_from_part(&out, notes, MARK_NOTE);
     return sound_finish(out);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Effects written in the song: a voice run on a sound                */
+/* ------------------------------------------------------------------ */
+
+/* The voice reads the sound coming in as v->in and returns what goes out,
+ * sample by sample, as the sound streams: an amp or a pedal plays live,
+ * nothing waits for the whole sound. Its blocks (svf, onepole, line ...)
+ * and keep variables hold their state across samples as in a note. A mono
+ * voice runs once per side (v->index 0 left, 1 right, v->in both that side).
+ * It runs at audio.rate; its tail (instrument.tail, seconds) plays on after
+ * the sound ends, gate false. */
+typedef struct {
+    instrument ins;
+    uint32_t extra;          /* tail frames past the input's end */
+    float    g;
+    void    *cap;            /* what the runtime kept for the voice (Cm7) */
+} eff_par;
+
+typedef struct {
+    voice_state v[2];        /* stereo: v[0]; mono: one per side */
+    int64_t ended_at;        /* the voice said done (frame), or -1 */
+} eff_st;
+
+static bool eff_start(sinst *I, void *vst)
+{
+    eff_st *st = vst;
+    const eff_par *p = I->n->par;
+    st->ended_at = -1;
+    for (int c = 0; c < 2; c++) {
+        voice_state *v = &st->v[c];
+        v->vel = 1;
+        v->gate = true;
+        v->index = (uint32_t)c;
+        v->rate = (float)audio.rate;
+        memcpy(v->knob, p->ins.knob, sizeof v->knob);
+        v->user = p->ins.user;
+        v->seed_ = 0x5eed0000u + (uint32_t)c;
+        v->rng_ = v->seed_ * 2654435761u + 1;
+    }
+    return true;
+}
+
+static void eff_stop(sinst *I, void *vst)
+{
+    eff_st *st = vst;
+    const eff_par *p = I->n->par;
+    for (int c = 0; c < 2; c++) {
+        voice_state *v = &st->v[c];
+        for (uint32_t k = 0; k < v->slot_count_; k++) slot_clear(&v->slot_[k]);
+        free(v->slot_);
+        v->slot_ = NULL;
+    }
+    if (p->cap && audio_voice_hooks && audio_voice_hooks->inst_done) audio_voice_hooks->inst_done(I, p->cap);
+}
+
+/* one sample of v: false when it blew up or said done */
+static inline bool eff_call(const instrument *ins, voice_state *v, double t, bool gate, stereo in, stereo *out)
+{
+    v->in = in;
+    v->t = t;
+    v->gate = gate;
+    v->slot_at_ = 0;
+    cur = v;
+    if (ins->voice) { float y = ins->voice(v); out->l = out->r = y; }
+    else *out = ins->voice_stereo(v);
+    cur = NULL;
+    if (!isfinite(out->l) || !isfinite(out->r)) {
+        if (!warned_nan) fprintf(stderr, "effect: its output went to inf/NaN (a filter blew up?); it was cut\n");
+        warned_nan = true;
+        return false;
+    }
+    return !v->done;
+}
+
+static void eff_run(sinst *I, void *vst, float *L, float *R, uint32_t n)
+{
+    eff_st *st = vst;
+    const eff_par *p = I->n->par;
+    const instrument *ins = &p->ins;
+    sinst_read(I, 0, I->pos, n, L, R);
+    int64_t in_end = sinst_kid_end(I, 0);            /* -1: not known yet */
+    const voice_hooks *hk = p->cap ? audio_voice_hooks : NULL;
+    if (hk) { hk->enter(I, p->cap); if (hk->share_in) hk->share_in(I, p->cap); }
+    const double rate = audio.rate;
+    for (uint32_t i = 0; i < n; i++) {
+        int64_t f = I->pos + i;
+        if (st->ended_at >= 0) { L[i] = R[i] = 0; continue; }
+        bool gate = in_end < 0 || f < in_end;
+        double t = f / rate;
+        stereo y;
+        bool ok;
+        if (ins->voice) {                            /* mono: each side on its own */
+            stereo yr;
+            ok = eff_call(ins, &st->v[0], t, gate, (stereo){ L[i], L[i] }, &y)
+               & eff_call(ins, &st->v[1], t, gate, (stereo){ R[i], R[i] }, &yr);
+            y.r = yr.l;
+        } else {
+            ok = eff_call(ins, &st->v[0], t, gate, (stereo){ L[i], R[i] }, &y);
+        }
+        if (!ok) {
+            st->ended_at = f;
+            if (!isfinite(y.l) || !isfinite(y.r)) y.l = y.r = 0;
+        }
+        L[i] = y.l * p->g;
+        R[i] = y.r * p->g;
+    }
+    if (hk) { if (hk->share_out) hk->share_out(I, p->cap); hk->leave(I, p->cap); }
+    if (st->ended_at >= 0) I->end = st->ended_at + 1;
+    else if (in_end >= 0) I->end = in_end + p->extra;
+}
+
+static void eff_drop(snode *n)
+{
+    eff_par *p = n->par;
+    if (!p) return;
+    if (p->cap && audio_voice_hooks) audio_voice_hooks->release(p->cap);
+    free(p);
+}
+
+static const snode_ops eff_ops = { "effect", sizeof(eff_st), eff_start, eff_run, eff_stop, eff_drop, 0, NULL };
+
+sound effect_render(const instrument *ins, sound s)
+{
+    audio_fp_setup();
+    dsp_tables_init();
+    if (!ins->voice && !ins->voice_stereo) return s;
+    eff_par *p = calloc(1, sizeof *p);
+    if (!p) return s;
+    p->ins = *ins;
+    p->g = db_to_gain(ins->gain);
+    p->extra = (uint32_t)((ins->tail > 0 ? ins->tail : 0) * audio.rate);
+    sound_marks *m = s.marks;
+    s.marks = NULL;
+    uint32_t len = s.length;
+    snode *in = sound_node(&s);
+    sound_free(&s);
+    snode *n = in ? snode_new(&eff_ops, p, len, 1) : NULL;
+    if (!n) { free(p); snode_unref(in); sound out = { 0 }; out.marks = m; return out; }
+    n->kid[0] = in;
+    shash h;
+    shash_init(&h, "effect");
+    shash_u64(&h, (uint64_t)(uintptr_t)ins->voice);
+    shash_u64(&h, (uint64_t)(uintptr_t)ins->voice_stereo);
+    shash_u64(&h, (uint64_t)(uintptr_t)ins->user);
+    for (int k = 0; k < VOICE_KNOBS; k++) shash_f32(&h, ins->knob[k]);
+    shash_f32(&h, ins->gain);
+    shash_f32(&h, ins->tail);
+    shash_u64(&h, audio.rate);
+    if (audio_voice_hooks && audio_voice_hooks->capture)
+        p->cap = audio_voice_hooks->capture(ins, &h, &n->flags);
+    shash_done(&h, n);
+    return sound_finish(sound_of_node(n, m));
 }

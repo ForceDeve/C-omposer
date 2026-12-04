@@ -107,6 +107,16 @@ double audio_bpm_now(void);
 const char *audio_render_error(void);
 /* Let this (rendering) thread yield to the rest of the program. */
 void audio_render_thread_priority(void);
+/* How many threads render (counting the one asking for the sound): 2 unless
+ * set, before the first render. The output is the same for any number. */
+void audio_set_render_threads(int n);
+/* For a while, render on `threads` threads (between the usual number and
+ * all the machine has; 0: back to usual). Threads not wanted sleep. */
+void audio_render_burst(int threads);
+int  audio_render_threads_now(void);
+/* Renders started on this thread stop (failing with "cancelled") once
+ * *flag is non-zero; NULL: they never do. */
+void audio_set_cancel(const volatile int *flag);
 
 /* ---- streams: play a timeline while it renders ---------------------- *
  * Sounds are added at frame positions and the mix is read from the start,
@@ -140,6 +150,7 @@ void sound_marks_take(sound *dst, sound *src, int64_t offset);
 
 sound sound_new(uint32_t frames);              /* silent, length = frames */
 sound sound_silence(uint32_t ticks);
+sound sound_until(sound s, uint32_t ticks);    /* its musical length (the rest rings on as a tail) */
 sound sound_copy(const sound *s);             /* a new sound with the same audio */
 void  sound_free(sound *s);
 bool  sound_resize(sound *s, uint32_t frames); /* grows with silence      */
@@ -341,6 +352,20 @@ sound fx_limit(sound s, float ceiling_db);                                 /* tr
 /* A reverb whose tail climbs in octaves (each trip round adds the octave
  * above): shimmer 0..0.85 is how much climbs back in. */
 sound fx_shimmer(sound s, float size, float decay_seconds, float shimmer, float mix);
+/* The mid of s through an impulse response (its left and right: two mics):
+ * out = dry * s + wet * (mid convolved with ir). Partitioned FFT, no latency. */
+sound fx_convolve(sound s, sound ir, float wet, float dry);
+
+/* An impulse response made of modes (decaying sines struck at once): mode k
+ * at hz[k], quality q[k], peak gain gl[k] / gr[k] at each side; plus a click
+ * at time 0. The last fifth fades. For fx_convolve: bodies, plates, bells. */
+#define MODAL_MAX 256
+typedef struct {
+    int32_t n;
+    float   hz[MODAL_MAX], q[MODAL_MAX], gl[MODAL_MAX], gr[MODAL_MAX];
+    float   direct_l, direct_r;
+} modal_bank;
+sound modal_ir(const modal_bank *b, float seconds);
 
 /* ------------------------------------------------------------------ */
 /*  Song: the timeline main() plays onto                               */

@@ -162,6 +162,11 @@ typedef struct voice_hooks {
      * holds (returns a token for resume), and take it back after. */
     int   (*yield)(void);
     void  (*resume)(int token);
+    /* Notes that only read the globals they captured play at the same time:
+     * the node's thread puts the globals in place around all of them (then
+     * enter/leave, on each note's thread, leave the globals alone). */
+    void  (*share_in)(sinst *I, void *cap);
+    void  (*share_out)(sinst *I, void *cap);
 } voice_hooks;
 extern const voice_hooks *audio_voice_hooks;
 
