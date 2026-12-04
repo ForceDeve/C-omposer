@@ -1,0 +1,308 @@
+/*
+ * <drums> — a drum kit, physically modelled.
+ *
+ *   #include <drums>
+ *
+ *   drumkit k = drumkit_new(8bars);
+ *   strike(&k, 0, DRUM_KICK, 100);          the drummer puts each hit where
+ *   strike(&k, 1b, DRUM_SNARE, 110);        a drummer would (see strike())
+ *   strike(&k, 0.5b, DRUM_HAT, 70);
+ *   play(drums_mix(&k));                    the kit, miked and mixed
+ *
+ * Nothing here is a sample or a drum machine. A drum head is a membrane:
+ * struck, it rings at its own inharmonic modes (a circular membrane's
+ * Bessel zeros), the pitch dropping a little as the head relaxes from the
+ * hit. The snare's wires rattle as the bottom head moves (a ghost note is
+ * mostly wires). A cymbal is a few dozen metal resonances, each kind its
+ * own set, struck by a stick and the shear noise of the metal; the hi-hat
+ * chokes when the foot closes it, and a ride stroke takes over the ring of
+ * the one before (as a real cymbal does: one plate, not a new one each hit).
+ *
+ * The pieces: DRUM_KICK, DRUM_SNARE, DRUM_XSTICK (a cross-stick), DRUM_RIM
+ * (a rimshot), DRUM_HTOM, DRUM_LTOM, DRUM_FLOOR, DRUM_HAT (closed),
+ * DRUM_PEDAL (the foot), DRUM_OPEN (open until the note ends: the foot
+ * closes it then), DRUM_RIDE, DRUM_BELL (the ride's bell), DRUM_CRASH (rings
+ * until the note ends, then the hand grabs it).
+ *
+ * From the drums of demo/halogen.cm7.
+ */
+
+#define DR_PI 3.14159265358979
+
+/* 0..1 -> -1..1, the same for the same number */
+float dr_hash(uint32_t x) {
+    x ^= x >> 15; x *= 0x2c1b3c6du; x ^= x >> 12; x *= 0x297a2d39u; x ^= x >> 15;
+    return x / 2147483648.0 - 1.0;
+}
+
+/* The pieces (their General MIDI numbers: a part written for a GM kit plays) */
+#define DRUM_KICK   36
+#define DRUM_XSTICK 37
+#define DRUM_SNARE  38
+#define DRUM_RIM    40
+#define DRUM_FLOOR  41
+#define DRUM_LTOM   45
+#define DRUM_HTOM   48
+#define DRUM_HAT    42
+#define DRUM_PEDAL  44
+#define DRUM_OPEN   46
+#define DRUM_CRASH  49
+#define DRUM_RIDE   51
+#define DRUM_BELL   53
+
+/* a struck head's modes: a circular membrane's (Bessel zeros over the first) */
+const float DR_MEMB[8] = { 1.0, 1.594, 2.136, 2.296, 2.653, 2.918, 3.156, 3.501 };
+
+/* The kick: a 22" bass drum, felt beater, a port in the front head.
+ * The head's fundamental drops ~25% as it relaxes from the hit; the beater
+ * clicks; the shell and the front head add a low thud. */
+typedef struct { float ph[5], env[5], k[5], click_lp, click_hp; bool init; } dr_kick_st;
+float drum_kick_voice(voice v) {
+    keep dr_kick_st st;
+    float rate = v->rate, t = v->t, vel = v->vel;
+    const float amp[5] = { 1.0, 0.42, 0.26, 0.16, 0.08 };
+    const float tau[5] = { 0.38, 0.10, 0.07, 0.05, 0.035 };
+    if (!st.init) {
+        st.init = true;
+        for (int m = 0; m < 5; m++) { st.env[m] = amp[m]; st.k[m] = exp(-1 / (tau[m] * rate)); st.ph[m] = 0; }
+    }
+    float f0 = 52 * (1 + 0.28 * vel * exp(-t / 0.022));
+    float contact = 0.0035 - 0.0015 * vel;
+    float a = t < contact ? sin(0.5 * DR_PI * t / contact) : 1;
+    float body = 0;
+    for (int m = 0; m < 5; m++) {
+        st.ph[m] += 2 * DR_PI * f0 * DR_MEMB[m] / rate;
+        if (st.ph[m] > 2 * DR_PI) st.ph[m] -= 2 * DR_PI;
+        body += st.env[m] * sin(st.ph[m]);
+        st.env[m] *= st.k[m];
+    }
+    /* the beater: a short, bright knock */
+    float n = noise() * exp(-t / 0.0018);
+    st.click_lp += (1 - exp(-2 * DR_PI * 6000 / rate)) * (n - st.click_lp);
+    st.click_hp += (1 - exp(-2 * DR_PI * 1200 / rate)) * (st.click_lp - st.click_hp);
+    float click = (st.click_lp - st.click_hp) * (0.5 + 0.8 * vel);
+    float y = a * body * pow(vel, 1.3) + 0.35 * click * vel;
+    return 0.9 * tanh(1.3 * y);
+}
+
+/* The snare: a 14" x 5.5" snare drum. The batter head's modes (hit off
+ * centre: the upper ones speak), the wires under the bottom head rattling
+ * as it moves (soft notes are mostly wires: a ghost note is a whisper),
+ * a rimshot's ring, a cross-stick's woody knock. */
+typedef struct { float ph[8], env[8], k[8], wire, wk, lp1, lp2, hp, rph[4], renv[4], rk[4]; bool init; } dr_snare_st;
+float drum_snare_voice(voice v) {
+    keep dr_snare_st st;
+    float rate = v->rate, t = v->t, vel = v->vel;
+    int art = v->pitch == DRUM_RIM ? 2 : v->pitch == DRUM_XSTICK ? 1 : 0;
+    const float amp[8] = { 1.0, 0.8, 0.62, 0.55, 0.42, 0.36, 0.3, 0.24 };
+    const float tau[8] = { 0.17, 0.11, 0.09, 0.08, 0.07, 0.06, 0.05, 0.045 };
+    const float rim_hz[4] = { 420, 980, 1650, 2790 };          /* the cross-stick: the stick across the rim and the head */
+    const float rim_hz2[4] = { 1020, 1460, 2350, 3410 };       /* a rimshot: the hoop rings */
+    if (!st.init) {
+        st.init = true;
+        for (int m = 0; m < 8; m++) { st.env[m] = amp[m]; st.k[m] = exp(-1 / (tau[m] * rate)); st.ph[m] = 0; }
+        for (int m = 0; m < 4; m++) {
+            st.renv[m] = art == 1 ? 1.0 / (1 + m) : 0.5 / (1 + m);
+            st.rk[m] = exp(-1 / ((art == 1 ? 0.045 - 0.008 * m : 0.07) * rate));
+            st.rph[m] = 0;
+        }
+        st.wire = 0;
+        st.wk = exp(-1 / ((0.09 + 0.12 * vel) * rate));
+    }
+    float f0 = 186 * (1 + 0.05 * vel * exp(-t / 0.012));
+    float contact = 0.0013 - 0.0006 * vel;
+    float a = t < contact ? sin(0.5 * DR_PI * t / contact) : 1;
+    float head = 0;
+    for (int m = 0; m < 8; m++) {
+        st.ph[m] += 2 * DR_PI * f0 * DR_MEMB[m] / rate;
+        if (st.ph[m] > 2 * DR_PI) st.ph[m] -= 2 * DR_PI;
+        head += st.env[m] * sin(st.ph[m]);
+        st.env[m] *= st.k[m];
+    }
+    head *= a;
+    /* the wires: they start a hair after the head (the bottom head has to move) */
+    if (t > 0.0007 && t < 0.0012) st.wire = 1;
+    st.wire *= st.wk;
+    float n = noise() * st.wire * (0.75 + 0.5 * fabs(head) / 2.5);
+    st.lp1 += (1 - exp(-2 * DR_PI * 9000 / rate)) * (n - st.lp1);
+    st.hp += (1 - exp(-2 * DR_PI * 1800 / rate)) * (st.lp1 - st.hp);
+    float wires = st.lp1 - st.hp;
+    float rim = 0;
+    for (int m = 0; m < 4; m++) {
+        st.rph[m] += 2 * DR_PI * (art == 2 ? rim_hz2[m] : rim_hz[m]) / rate;
+        if (st.rph[m] > 2 * DR_PI) st.rph[m] -= 2 * DR_PI;
+        rim += st.renv[m] * sin(st.rph[m]);
+        st.renv[m] *= st.rk[m];
+    }
+    float crack = noise() * exp(-t / 0.0009);                 /* the stick landing */
+    float y;
+    if (art == 1) y = 0.9 * rim * a + 0.15 * head + 0.25 * wires + 0.3 * crack;
+    else y = pow(vel, 1.25) * (0.55 * head + (art == 2 ? 0.5 * rim + 0.5 * crack : 0.25 * crack))
+           + pow(vel, 0.8) * 1.6 * wires;
+    float lvl = art == 1 ? 0.5 * pow(vel, 1.1) : art == 2 ? 1.25 : 1;
+    return 0.55 * tanh(1.2 * lvl * y);
+}
+
+/* Toms: rack and floor, the same membrane, longer and lower, the pitch
+ * dropping a little more (a looser head). */
+typedef struct { float ph[6], env[6], k[6]; bool init; } dr_tom_st;
+float drum_tom_voice(voice v) {
+    keep dr_tom_st st;
+    float rate = v->rate, t = v->t, vel = v->vel;
+    float base = v->pitch == DRUM_FLOOR ? 82 : v->pitch == DRUM_LTOM ? 112 : 150;
+    const float amp[6] = { 1.0, 0.55, 0.38, 0.3, 0.2, 0.12 };
+    const float tau[6] = { 0.62, 0.24, 0.16, 0.13, 0.1, 0.07 };
+    if (!st.init) {
+        st.init = true;
+        for (int m = 0; m < 6; m++) { st.env[m] = amp[m]; st.k[m] = exp(-1 / (tau[m] * rate * (base < 100 ? 1.2 : 1))); st.ph[m] = 0; }
+    }
+    float f0 = base * (1 + 0.12 * vel * exp(-t / 0.03));
+    float contact = 0.002 - 0.0009 * vel;
+    float a = t < contact ? sin(0.5 * DR_PI * t / contact) : 1;
+    float y = 0;
+    for (int m = 0; m < 6; m++) {
+        st.ph[m] += 2 * DR_PI * f0 * DR_MEMB[m] / rate;
+        if (st.ph[m] > 2 * DR_PI) st.ph[m] -= 2 * DR_PI;
+        y += st.env[m] * sin(st.ph[m]);
+        st.env[m] *= st.k[m];
+    }
+    float crack = noise() * exp(-t / 0.0012);
+    return 0.5 * tanh(pow(vel, 1.25) * (0.8 * a * y + 0.2 * crack));
+}
+
+/* Cymbals: a cymbal is hundreds of modes; a few dozen resonances, excited
+ * by the stick (a click) and the noise of the metal shearing, sound like
+ * one. Each kind has its own set (where they sit, how long they ring),
+ * the same every hit, as a real cymbal has. They're split between the
+ * two sides, as two overhead mics hear a cymbal: a little apart. */
+#define DR_CY_N 28
+typedef struct { float y1[DR_CY_N], y2[DR_CY_N], c1[DR_CY_N], c2[DR_CY_N], d1[DR_CY_N], d2[DR_CY_N], g[DR_CY_N], hp_l, hp_r, nenv; bool init, choked; } dr_cym_st;
+stereo drum_cymbal_voice(voice v) {
+    keep dr_cym_st st;
+    float rate = v->rate, t = v->t, vel = v->vel;
+    int p = v->pitch;
+    bool hat = p == DRUM_HAT || p == DRUM_PEDAL || p == DRUM_OPEN;
+    bool closed = p == DRUM_HAT || p == DRUM_PEDAL;
+    float lo = hat ? 3000 : p == DRUM_BELL ? 520 : p == DRUM_RIDE ? 380 : 420;
+    float span = hat ? 2.3 : p == DRUM_BELL ? 3.2 : 4.9;         /* octaves above lo */
+    uint32_t salt = hat ? 11 : p == DRUM_CRASH ? 23 : 37;          /* the ride and its bell are one cymbal */
+    if (!st.init) {
+        st.init = true;
+        st.choked = false;
+        for (int m = 0; m < DR_CY_N; m++) {
+            float f = lo * exp2(span * (0.5 + 0.5 * dr_hash(salt * 1000 + m * 7)));
+            float w = 2 * DR_PI * f / rate;
+            float ring = hat ? 0.5 + 0.6 * (0.5 + 0.5 * dr_hash(salt * 1000 + m * 7 + 1))
+                       : p == DRUM_CRASH ? 1.4 + 1.6 * (0.5 + 0.5 * dr_hash(salt * 1000 + m * 7 + 1))
+                       : 1.2 + 1.4 * (0.5 + 0.5 * dr_hash(salt * 1000 + m * 7 + 1));
+            ring *= pow(3000 / f, 0.3);                            /* the highs die first */
+            /* what a stroke leaves when the next one lands (or the hand grabs a crash) */
+            float shut = hat ? 0.03 + 0.03 * (0.5 + 0.5 * dr_hash(salt * 1000 + m * 7 + 2)) : p == DRUM_CRASH ? 0.5 : 0.22;
+            float r = exp(-1 / ((closed ? shut : ring) * rate)), rc = exp(-1 / (shut * rate));
+            st.c1[m] = 2 * r * cos(w); st.c2[m] = r * r;
+            st.d1[m] = 2 * rc * cos(w); st.d2[m] = rc * rc;
+            st.g[m] = sin(w) * (0.35 + 0.65 * (0.5 + 0.5 * dr_hash(salt * 1000 + m * 7 + 3)));
+            if (p == DRUM_BELL && f < 1600) st.g[m] *= 3;           /* the bell: its low modes, hard */
+            st.y1[m] = 0; st.y2[m] = 0;
+        }
+        st.nenv = 1;
+    }
+    /* the foot closes the open hat; on the ride, the next stroke takes over the ring */
+    if (!v->gate && !st.choked && p != DRUM_HAT && p != DRUM_PEDAL) {
+        st.choked = true;
+        for (int m = 0; m < DR_CY_N; m++) { st.c1[m] = st.d1[m]; st.c2[m] = st.d2[m]; }
+    }
+    /* the stick: a click; the shear: noise, longer on a crash, short on a closed hat */
+    float contact = p == DRUM_CRASH ? 0.0012 : 0.0005;
+    float click = t < contact ? sin(DR_PI * t / contact) : 0;
+    float ntau = closed ? 0.004 : p == DRUM_CRASH ? 0.03 : p == DRUM_OPEN ? 0.012 : 0.006;
+    st.nenv *= exp(-1 / (ntau * rate));
+    float x = vel * (click * (p == DRUM_BELL ? 2.5 : 1.2) + noise() * st.nenv * (p == DRUM_CRASH ? 0.6 : hat ? 0.35 : 0.12));
+    float l = 0, r = 0;
+    for (int m = 0; m < DR_CY_N; m++) {
+        float y = st.g[m] * x + st.c1[m] * st.y1[m] - st.c2[m] * st.y2[m];
+        st.y2[m] = st.y1[m]; st.y1[m] = y;
+        if (m % 2) r += y; else l += y;
+    }
+    /* and the sizzle between the modes: a closed hat is mostly this */
+    float sz = noise() * vel * exp(-t / (closed ? (p == DRUM_PEDAL ? 0.012 : 0.022) : 0.25)) * (st.choked ? exp(-(t - v->held) / (hat ? 0.02 : 0.15)) : 1);
+    float szw = hat ? 0.5 : 0.12;
+    l += szw * sz; r += szw * sz;
+    float k = 1 - exp(-2 * DR_PI * (hat ? 2500 : 300) / rate);
+    st.hp_l += k * (l - st.hp_l);
+    st.hp_r += k * (r - st.hp_r);
+    /* (the bell: its low modes hit hard ring ~34 dB over the rest; measured, set to sit
+     * ~12 dB under the ringing guitar) */
+    float lvl = hat ? 0.22 : p == DRUM_CRASH ? 0.12 : p == DRUM_BELL ? 0.009 : 0.1;
+    return stereo_of(lvl * (l - st.hp_l), lvl * (r - st.hp_r));
+}
+
+/* ------------------------------------------------------------------ */
+/*  The drummer                                                        */
+/* ------------------------------------------------------------------ */
+
+/* A kit being played: what each drum is given (each its own track, for
+ * the mix), and how the drummer plays. */
+typedef struct {
+    part kick, snare, toms, cymbals;
+    uint32_t hits;                 /* hits so far (each its own small variation) */
+    bool machine;                  /* true: every hit exactly where and as loud as written */
+} drumkit;
+
+drumkit drumkit_new(uint32_t length) {
+    drumkit k;
+    k.kick = part_new(length);
+    k.snare = part_new(length);
+    k.toms = part_new(length);
+    k.cymbals = part_new(length);
+    k.hits = 0;
+    k.machine = false;
+    return k;
+}
+
+/* A hit where a drummer puts it: the hands a hair ahead on the hats and
+ * cymbals, the snare laid back, the kick on it, and none of it exact (a
+ * few ms, a few steps of velocity). `len` is how long the foot keeps an
+ * open hat open, or the hand lets a crash ring; a ride or bell stroke
+ * left at the default rings until about the next one. */
+void strike(drumkit *k, uint32_t at, int piece, int vel, uint32_t len = 240) {
+    int pitch = piece;
+    if ((pitch == DRUM_RIDE || pitch == DRUM_BELL) && len == 240) len = pitch == DRUM_BELL ? 720 : 480;
+    k->hits++;
+    float ms = 0;
+    if (!k->machine) {
+        float lean = pitch == DRUM_SNARE || pitch == DRUM_RIM || pitch == DRUM_XSTICK ? 5 : pitch == DRUM_KICK ? 0 : -2.5;
+        ms = lean + 3.2 * 0.5 * (dr_hash(k->hits * 3) + dr_hash(k->hits * 3 + 1));
+        vel += (int)(5 * dr_hash(k->hits * 3 + 2));
+    }
+    int t = (int)at + (int)MS(ms);
+    vel = vel < 1 ? 1 : vel > 127 ? 127 : vel;
+    part *p = pitch == DRUM_KICK ? &k->kick
+            : pitch == DRUM_SNARE || pitch == DRUM_RIM || pitch == DRUM_XSTICK ? &k->snare
+            : pitch == DRUM_FLOOR || pitch == DRUM_LTOM || pitch == DRUM_HTOM ? &k->toms : &k->cymbals;
+    part_note(p, t < 0 ? 0 : (uint32_t)t, len, (note)pitch, (uint8_t)vel);
+}
+
+/* ------------------------------------------------------------------ */
+/*  The kit, miked                                                     */
+/* ------------------------------------------------------------------ */
+
+/* Each drum its own level and EQ (the kick's boxiness out, its beater up;
+ * the snare's body; the cymbals' lows out), the toms a little left as the
+ * drummer sees them; then the bus: glued by a compressor, a crushed and
+ * driven copy underneath (the processed, looped feel), a small room. */
+sound drums_mix(drumkit *dk) {
+    sound k = sound_gain(synth(drum_kick_voice, dk->kick), -8);
+    k = fx_eq(fx_eq(k, EQ_PEAK, 380, -5, 0.9), EQ_PEAK, 3800, 3, 1.0);
+    sound sn = sound_gain(synth(drum_snare_voice, dk->snare), 2);
+    sn = fx_eq(fx_eq(sn, EQ_HIGHPASS, 90, 0, 0.7), EQ_PEAK, 240, 2, 1.0);
+    sound tm = sound_pan(sound_gain(synth(drum_tom_voice, dk->toms), -7), -0.15);
+    tm = fx_eq(tm, EQ_HIGHPASS, 55, 0, 0.7);
+    sound cy = sound_gain(synth(drum_cymbal_voice, dk->cymbals), -34);
+    cy = fx_eq(cy, EQ_HIGHPASS, 280, 0, 0.7);
+    sound kit = mix(mix(k, sn), mix(tm, cy));
+    sound glued = fx_compress(kit, -18, 3, 12, 120, 3);
+    sound crushed = fx_eq(fx_drive(fx_compress(kit, -32, 10, 2, 60, 14), 8, 0.4, 1), EQ_LOWPASS, 7000, 0, 0.7);
+    sound room = fx_reverb(kit, 0.22, 0.5, 0.6, 1);
+    return mix(mix(glued, sound_gain(crushed, -13)), sound_gain(room, -14));
+}
