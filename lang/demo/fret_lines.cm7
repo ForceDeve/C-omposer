@@ -14,9 +14,11 @@
  *                 (pressed a hair sharp each: they beat), then G#4, the
  *                 Amaj7's 7th, which curls a quarter tone and then rises
  *                 the other quarter into A: the root of the minor iv.
- *   riff   12-16  an electric in drop D, heavier strings, two takes:
- *                 one-finger power chords, palm muted, the C5 sliding up
- *                 to D5 (the fingers heard on the strings)
+ *   riff   12-16  an electric, heavier strings, two takes: palm-muted
+ *                 roots and open power chords in 3 + 3 + 2, on the
+ *                 acoustic's strums, every note in its chord (the first
+ *                 riff, in drop D, fought them: ab_old_* / ab_new_* at
+ *                 the end play both, alone and in the song)
  *   solo   16-20  a lead that moves down the neck (12th, 9th, 5th
  *                 position: the hand plans its moves), with a full bend,
  *                 a 1.5-tone overbend, a quarter-tone curl, hammer-ons,
@@ -34,6 +36,9 @@
  */
 
 const string P[4] = { "E", "G#m", "Amaj7", "Am6" };
+
+/* the A/B clips' levels (see the end): each to -18 dB RMS */
+float AB_OLD_ALONE = -3.53, AB_NEW_ALONE = -3.66, AB_OLD_SONG = 0.16, AB_NEW_SONG = -0.25;
 
 #define INTRO 0
 #define VERSE 4
@@ -141,25 +146,82 @@ sound clean_part(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/*  The riff: drop D, heavier strings, two takes                        */
+/*  The riff: palm-muted roots, open power chords on the 3-3-2         */
 /* ------------------------------------------------------------------ */
 
+/* Each bar follows the chord the acoustic strums: its root palm muted on
+ * the low strings, its power chord ringing on the accents, which fall on
+ * the acoustic's own strums (D..D..U.: 3 + 3 + 2 eighths). The IVmaj7 bar
+ * moves the top of A5 down to G# (A E G#: the maj7 in a dyad); the minor
+ * iv bar goes A5, C and E (the chord has no G, so no C5), then B5, the V,
+ * back to E. */
+typedef struct { int frets[6]; int root_s, root_f; } riff_chord;
+
+/*                 low E first, -1 not played           root string, fret */
+const riff_chord RC_E    = { {  0,  2,  2, -1, -1, -1 }, 0, 0 };
+const riff_chord RC_GS   = { {  4,  6,  6, -1, -1, -1 }, 0, 4 };
+const riff_chord RC_A    = { { -1,  0,  2,  2, -1, -1 }, 1, 0 };
+const riff_chord RC_AMA7 = { { -1,  0,  2,  1, -1, -1 }, 1, 0 };
+const riff_chord RC_C    = { { -1,  3,  2, -1, -1, -1 }, 1, 3 };   /* C E: the iv6 has no G */
+const riff_chord RC_B    = { { -1,  2,  4,  4, -1, -1 }, 1, 2 };
+
+/* one 8th: m a muted root, C the bar's chord, X the second chord, Y the third, . ring */
+const string RIFF_BARS[4] = { "C.mC.mCm", "C.mC.mCm", "C.mX.mXm", "C.mX.mY." };
+
+riff_chord riff_at(int bar, char c) {
+    if (bar == 0) return RC_E;
+    if (bar == 1) return RC_GS;
+    if (bar == 2) return c == 'X' ? RC_AMA7 : RC_A;
+    return c == 'X' ? RC_C : c == 'Y' ? RC_B : RC_A;
+}
+
+sound riff_take(uint32_t n, int bar0) {
+    guitar g = electric(HUMBUCKER_BRIDGE);
+    take(&g, n);
+    gauge(&g, GAUGE_ELECTRIC_11);
+    humanize(&g, 0.82);
+    for (int bar = 0; bar < 4; bar++) {
+        riff_chord cur = riff_at(bar, 'C');
+        for (int i = 0; i < 8; i++) {
+            char c = RIFF_BARS[bar][i];
+            uint32_t at = (bar0 + bar) * 1bar + i * 0.5b;
+            if (c == '.') continue;
+            if (c == 'm') {
+                /* the hand eases off the upper strings, the palm comes down: a chug on the root */
+                for (int s = 0; s < 6; s++) if (s != cur.root_s) mute(&g, s, at);
+                g.palm = 0.8;
+                pick(&g, cur.root_s, cur.root_f, at, 84 + (i % 2 ? 0 : 6));
+                continue;
+            }
+            cur = riff_at(bar, c);
+            g.palm = 0;
+            strum(&g, cur.frets, at, DOWN, 112, 7);
+        }
+    }
+    finish(&g, (bar0 + 4) * 1bar, 1b);
+    sound s = amp_miked(perform(&g), AMP_CRUNCH);
+    s = fx_eq(s, EQ_HIGHPASS, 90, 0, 0.7);
+    return fx_eq(s, EQ_PEAK, 250, -2, 0.8);                    /* room for the acoustic's body */
+}
+sound riff_part(void) { return mix(sound_pan(riff_take(1, RIFF), -0.6), sound_pan(riff_take(2, RIFF), 0.6)); }
+
+/* the first riff, kept for the A/B: drop D, one-finger chords, chugs; it
+ * plays G5, A5, C5 against E, G#m, Amaj7: semitones apart, every bar */
 const float GAUGE_DROP[6] = { 0.056, 0.042, 0.030, 0.017, 0.013, 0.010 };
+const string OLD_BARS[4] = { "M.MM.M.MG...G.M.", "M.MM.M.MA...A.M.", "M.MM.M.MC...C.M.", "M.MM.M.MC...>..." };
 
-/* M a palm-muted E5   G A C an accented chord   > slide the C5 up to D5 */
-const string RIFF_BARS[4] = { "M.MM.M.MG...G.M.", "M.MM.M.MA...A.M.", "M.MM.M.MC...C.M.", "M.MM.M.MC...>..." };
-
-sound riff_take(uint32_t n) {
+sound old_riff_take(uint32_t n, int bar0) {
     guitar g = electric(HUMBUCKER_BRIDGE);
     take(&g, n);
     tune(&g, TUNING_DROP_D);
     gauge(&g, GAUGE_DROP);
     humanize(&g, 0.8);
     int held[6];
+    for (int s = 0; s < 6; s++) held[s] = -1;
     for (int bar = 0; bar < 4; bar++)
         for (int step = 0; step < 16; step++) {
-            char c = RIFF_BARS[bar][step];
-            uint32_t at = (RIFF + bar) * 1bar + step * 0.25b;
+            char c = OLD_BARS[bar][step];
+            uint32_t at = (bar0 + bar) * 1bar + step * 0.25b;
             if (c == '.') continue;
             if (c == '>') {
                 for (int s = 0; s < 6; s++) if (held[s] >= 0) slide(&g, s, held[s] + 2, at, 0.5b);
@@ -170,11 +232,10 @@ sound riff_take(uint32_t n) {
             if (!chord_shape(&g, ch, held)) continue;
             strum(&g, held, at, DOWN, c == 'M' ? 90 : 116, c == 'M' ? 3 : 6);
         }
-    finish(&g, SOLO * 1bar, 1b);
+    finish(&g, (bar0 + 4) * 1bar, 1b);
     sound s = amp_miked(perform(&g), AMP_CRUNCH);
     return fx_eq(s, EQ_HIGHPASS, 80, 0, 0.7);
 }
-sound riff_part(void) { return mix(sound_pan(riff_take(1), -0.7), sound_pan(riff_take(2), 0.7)); }
 
 /* ------------------------------------------------------------------ */
 /*  The lead: down the neck, bends in tones                             */
@@ -270,3 +331,26 @@ sound song(void) {
 void main() {
     play(song());
 }
+
+/* ------------------------------------------------------------------ */
+/*  A/B: is it the tone or the notes? Four bars each, same amp, same   */
+/*  two takes, matched in loudness (measured once: computing it while  */
+/*  playing would make the editor wait for the whole clip).            */
+/* ------------------------------------------------------------------ */
+
+/* the acoustic as it strums under the riff */
+sound ab_acoustic(void) {
+    guitar g = acoustic();
+    humanize(&g, 0.85);
+    for (int bar = 0; bar < 4; bar++) strum_pattern(&g, P[bar % 4], bar * 1bar, "D..D..U.", 0.5b, 84);
+    finish(&g, 4bars, 2b);
+    return sound_gain(acoustic_rec(perform(&g), 90), 5);
+}
+sound ab_two(sound l, sound r) { return mix(sound_pan(l, -0.6), sound_pan(r, 0.6)); }
+
+/* the riffs alone: if the old one sounds bad here too, it's (also) the tone */
+sound ab_old_alone(void) { tempo(80bpm); return sound_gain(room(ab_two(old_riff_take(1, 0), old_riff_take(2, 0))), AB_OLD_ALONE); } //viz
+sound ab_new_alone(void) { tempo(80bpm); return sound_gain(room(ab_two(riff_take(1, 0), riff_take(2, 0))), AB_NEW_ALONE); } //viz
+/* in the song, over the acoustic: the old one's notes fight its chords */
+sound ab_old_in_song(void) { tempo(80bpm); return sound_gain(room(mix(ab_acoustic(), sound_gain(ab_two(old_riff_take(1, 0), old_riff_take(2, 0)), -7))), AB_OLD_SONG); } //viz
+sound ab_new_in_song(void) { tempo(80bpm); return sound_gain(room(mix(ab_acoustic(), sound_gain(ab_two(riff_take(1, 0), riff_take(2, 0)), -7))), AB_NEW_SONG); } //viz
