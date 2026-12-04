@@ -489,7 +489,16 @@ static void test_guitar(void)
         "sound slid_on(void) { return slid(1); }\n"
         "sound slid_off(void) { return slid(0); }\n"
         "sound changed_on(void) { return changed(1); }\n"
-        "sound changed_off(void) { return changed(0); }\n";
+        "sound changed_off(void) { return changed(0); }\n"
+        "sound at_vel(int v) { tempo(60bpm); guitar g = acoustic(); pick(&g, 1, 0, 0, v); finish(&g, 2b, 0); return perform(&g); }\n"
+        "sound soft(void) { return at_vel(40); }\n"
+        "sound hard(void) { return at_vel(120); }\n"
+        "sound open_under(bool more) { tempo(60bpm); guitar g = electric(PICKUP_NECK);\n"
+        "    if (more) tab(&g, 0, 1b, \"e|----|\\nB|----|\\nG|-7--|\\nD|----|\\nA|----|\\nE|0---|\");\n"
+        "    else tab(&g, 0, 1b, \"E|0---|\");\n"
+        "    finish(&g, 3b, 0); return perform(&g); }\n"
+        "sound open_alone(void) { return open_under(false); }\n"
+        "sound open_with(void) { return open_under(true); }\n";
     cm7_program *p = cm7_compile(src, "t.cm7");
     CHECK(cm7_ok(p), "guitar program: %s", cm7_errors(p));
     if (!cm7_ok(p)) { cm7_free(p); return; }
@@ -570,6 +579,17 @@ static void test_guitar(void)
             } else CHECK(0, "render %s: %s", on[k], cm7_last_error(p));
         }
     }
+    if (cm7_render(p, "soft", &a) && cm7_render(p, "hard", &b)) {
+        double d = rms_db(&b, 0.05, 0.5) - rms_db(&a, 0.05, 0.5);
+        CHECK(d >= 9 && d <= 25, "velocity 120 is much louder than 40 (heard ringing longer): %+.1f dB", d);
+        sound_free(&a); sound_free(&b);
+    } else CHECK(0, "render velocities: %s", cm7_last_error(p));
+    if (cm7_render(p, "open_alone", &a) && cm7_render(p, "open_with", &b)) {
+        /* an electric tab: the open low E isn't stopped by the next note on another string */
+        double la = level_at(&a, (uint32_t)(1.5 * r), r / 2, 82.41), lb = level_at(&b, (uint32_t)(1.5 * r), r / 2, 82.41);
+        CHECK(20 * log10(lb / la) > -6, "an open string rings on under the next note: %+.1f dB", 20 * log10(lb / la));
+        sound_free(&a); sound_free(&b);
+    } else CHECK(0, "render open_under: %s", cm7_last_error(p));
     cm7_free(p);
 
     /* sympathetic strings: a fretted A, stopped after a second. The open

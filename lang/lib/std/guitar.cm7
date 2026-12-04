@@ -338,7 +338,9 @@ gt_string_st gt_setup(voice v, int kind) {
     float pick_w = kind == GUITAR_BANJO ? 0.00014 - 0.00006 * vel : 0.0003 - 0.00018 * vel;
     float flesh_w = kind == GUITAR_CLASSICAL ? 0.0016 - 0.0006 * vel : 0.0014 - 0.0006 * vel;
     st.width = pick_w * (1 - f) + flesh_w * f;
-    st.amp = (0.35 + 0.65 * vel) * (n.attack > 0 ? n.attack : 0.5);
+    /* how hard: a soft note is much quieter (and darker, below), so it is
+     * heard ringing for less time; the string decays at its own rate */
+    st.amp = (0.06 + 0.94 * pow(vel, 1.6)) * (n.attack > 0 ? n.attack : 0.5);
     st.scrape = (n.attack <= 0 ? 0.6 : 0.10 * (1 - f) + 0.03) * (kind == GUITAR_CLASSICAL ? 0.4 : 1);
     float tilt_hz = 2 * hz;
     st.tilt_c = 1 - exp(-2 * GT_PI * tilt_hz / rate);
@@ -755,7 +757,7 @@ typedef struct {
     float    vibrato;              /* cents on held notes */
     float    action;               /* string height at the 12th fret, mm: low buzzes */
     float    sympathy;             /* how much the open strings ring along, 0..1 */
-    bool     let_ring;             /* tabs: notes ring under the next (else the hand stops them) */
+    bool     let_ring;             /* tabs: every note rings under the next (else a fretted one goes when the hand needs its finger) */
     uint32_t take;                 /* another take: other small differences */
     uint32_t seed;
     /* what has been played */
@@ -1563,9 +1565,20 @@ void tab(guitar *g, uint32_t at, uint32_t step, string text) {
             if (text[pos[L]] && text[pos[L]] != '\n') more = true;
         }
         if (!g->let_ring) {
-            bool any = false;
-            for (int s = 0; s < 6; s++) if (picked[s]) any = true;
-            if (any) for (int s = 0; s < 6; s++) if (!picked[s]) mute(g, s, t + MS(25));
+            /* A string rings until it's stopped or its finger leaves it. Open
+             * strings: nothing holds them, they ring on. A fretted note goes
+             * when the hand needs its finger: a new note at the same fret on
+             * another string (the same finger), or more than 3 frets away
+             * (the hand moves). Else it rings under the next, as held. */
+            for (int n = 0; n < 6; n++) {
+                if (!picked[n] || g->on_fret[n] <= 0) continue;
+                int f = g->on_fret[n];
+                for (int s = 0; s < 6; s++) {
+                    if (picked[s] || g->on[s] < 0 || g->on_fret[s] <= 0) continue;
+                    int d = g->on_fret[s] - f;
+                    if (d == 0 || d > 3 || d < -3) mute(g, s, t + MS(25));
+                }
+            }
         }
         if (!more) break;
     }
