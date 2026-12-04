@@ -70,6 +70,18 @@ const note TUNING_OPEN_G[6]   = { D2, G2, D3, G3, B3, D4 };
 const note TUNING_OPEN_D[6]   = { D2, A2, D3, F#3, A3, D4 };
 const note TUNING_BANJO[6]    = { D3, G3, B3, D4, G4, G4 };    /* open G; the 6th is unused */
 
+/* String gauges (inches), low string first, as sold: a set's character is
+ * in them. Thicker: stiffer (more inharmonic), longer ringing, darker;
+ * wound strings lose their highs sooner than plain ones. */
+const float GAUGE_ELECTRIC_9[6]  = { 0.042, 0.032, 0.024, 0.016, 0.011, 0.009 };
+const float GAUGE_ELECTRIC_10[6] = { 0.046, 0.036, 0.026, 0.017, 0.013, 0.010 };   /* the usual electric set */
+const float GAUGE_ELECTRIC_11[6] = { 0.048, 0.038, 0.028, 0.018, 0.014, 0.011 };
+const float GAUGE_ACOUSTIC_11[6] = { 0.052, 0.042, 0.032, 0.022, 0.015, 0.011 };
+const float GAUGE_ACOUSTIC_12[6] = { 0.053, 0.042, 0.032, 0.024, 0.016, 0.012 };   /* the usual acoustic set (light) */
+const float GAUGE_ACOUSTIC_13[6] = { 0.056, 0.045, 0.035, 0.026, 0.017, 0.013 };
+const float GAUGE_NYLON[6]       = { 0.043, 0.035, 0.029, 0.040, 0.032, 0.028 };   /* normal tension: basses wound */
+const float GAUGE_BANJO[6]       = { 0.022, 0.012, 0.011, 0.010, 0.010, 0.010 };   /* light: the 4th wound; the 5th the drone */
+
 /* ------------------------------------------------------------------ */
 /*  What each note asks of the string (read by the voices)             */
 /* ------------------------------------------------------------------ */
@@ -95,6 +107,13 @@ typedef struct {
     float32 ring_out;        /* an open string let go rings this long (s)       */
     float32 lift;            /* how much a lifted finger is heard, 0..1         */
     float32 next_gap;        /* seconds from its end to the string's next note  */
+    /* the string it's on: */
+    float32 gauge_rel;       /* its gauge over the usual one for that string    */
+    int32_t wound;           /* a wound string                                  */
+    float32 len;             /* the length that vibrates, of the whole (frets, capo) */
+    float32 cents;           /* how far the finger's pressure sharpens it       */
+    float32 squeak;          /* fret noise: how much a finger moving on it is heard */
+    float32 sq_time;         /* > 0: not a note but a finger moving along the string, this long (s) */
 } gt_note;
 #define GT_END_LIFT   0      /* the fretting hand lets go                        */
 #define GT_END_REPICK 1      /* the string is played again: the pick stops it    */
@@ -186,6 +205,9 @@ typedef struct {
     float lp;                      /* filter state                          */
 } gt_pol;
 
+/* fret noise: a fingertip moving along the string (a squeak on a wound one) */
+typedef struct { float amt, f, lvl, target, low, band; } gt_sq;
+
 typedef struct {
     bool  ready;
     int   kind, nap;
@@ -211,6 +233,8 @@ typedef struct {
     float t_off, cut_at;           /* when the hand let go; when the string is played again */
     int   lifted;                  /* 0 stopped, 1 a fretted note let go, 2 an open one */
     float per_open, lift_k, ring_k, lift;
+    /* fret noise: a fingertip moving along the string (a squeak on a wound one) */
+    gt_sq sq;
 } gt_string_st;
 
 /* the model of each kind, for string s at hz */
@@ -249,8 +273,12 @@ gt_string_st gt_setup(voice v, int kind) {
     gt_note n = gt_tab[v->id < GT_MAX ? v->id : 0];
     float rate = v->rate, vel = v->vel;
     float hz = v->hz * (0.99974 + 0.0005 * gt_rand(v, 1));  /* no two notes tuned quite alike; the pair of directions centred on the note */
+    hz *= exp2(n.cents / 1200);                               /* the finger presses it sharp */
     if (n.harmonic > 1) hz *= n.harmonic;
     float low = 82.4 / v->hz;
+    /* the string: how much of it vibrates (frets, capo), how thick against the usual set */
+    float len = n.len > 0.05 && n.len <= 1 ? n.len : 1;
+    float grel = n.gauge_rel > 0 ? n.gauge_rel : 1;
     st.kind = kind;
     st.hz0 = hz;
     st.period0 = rate / hz;
@@ -260,6 +288,10 @@ gt_string_st gt_setup(voice v, int kind) {
 
     /* how long it rings: by kind, string, palm, harmonic */
     float ring = gt_ring(kind, low), ring_hi = gt_ring_hi(kind, low);
+    /* the same note on a thicker, shorter string: more mass, it rings a
+     * little longer and darker (an A on the low E's 5th fret, not the open A) */
+    ring *= pow(1 / len, 0.15) * pow(grel, 0.4);
+    ring_hi *= pow(len, 0.25) * pow(grel, -0.3) * (n.wound && !(hz < 180) ? 0.85 : 1);
     if (n.palm > 0) {
         ring = ring * (1 - n.palm) + (0.12 + 0.1 * (1 - n.palm)) * n.palm;
         ring_hi = ring_hi * (1 - n.palm) + 0.025 * n.palm;
@@ -268,8 +300,12 @@ gt_string_st gt_setup(voice v, int kind) {
     if (n.harmonic > 1) { ring *= 0.7; ring_hi *= 1.4; }
 
     /* stiffness: four allpasses on the wound low strings, two on the rest */
-    float B = gt_inharm(kind, low);
-    st.nap = hz < 180 ? 4 : 2;
+    /* B goes with the gauge squared (same pitch, so tension grows with it)
+     * and with one over the length squared: by the string, not the pitch */
+    float B = gt_inharm(kind, low * len) * grel * grel / (len * len);
+    float hh = n.harmonic > 1 ? n.harmonic : 1;
+    B *= hh * hh;                                            /* a harmonic's partials are the whole string's h, 2h ... */
+    st.nap = n.wound || hz < 180 ? 4 : 2;
     st.ap_a = gt_stiffness(B, hz, rate, st.nap);
     for (int i = 0; i < 4; i++) { st.ap_x[i] = 0; st.ap_y[i] = 0; }
     float w0 = 2 * GT_PI * hz / rate;
@@ -316,6 +352,8 @@ gt_string_st gt_setup(voice v, int kind) {
     float where = n.where > 0 ? n.where : kind == GUITAR_CLASSICAL ? 0.2 : kind == GUITAR_BANJO ? 0.1
                 : kind == GUITAR_ELECTRIC ? 0.11 : 0.17;
     where += 0.02 * gt_rand(v, 3);
+    where = where / len < 0.45 ? where / len : 0.45;           /* the hand stays put: fretted higher, it's further along */
+    if (hh > 1) { where = where * hh - floor(where * hh); if (where > 0.5) where = 1 - where; if (where < 0.03) where = 0.03; }
     st.comb_len = (int)(where * st.period0);
     if (st.comb_len > GT_COMB - 1) st.comb_len = GT_COMB - 1;
     if (st.comb_len < 1) st.comb_len = 1;
@@ -337,7 +375,12 @@ gt_string_st gt_setup(voice v, int kind) {
         if (pu == HUMBUCKER_NECK || pu == HUMBUCKER_BOTH)     { at[k] = 0.231; g[k++] = 0.8; at[k] = 0.262; g[k++] = 0.8; }
         if (pu == HUMBUCKER_BRIDGE || pu == HUMBUCKER_BOTH)   { at[k] = 0.056; g[k++] = 1.0; at[k] = 0.084; g[k++] = 1.0; }
         st.npu = k;
-        for (int i = 0; i < k; i++) { st.pu_at[i] = at[i]; st.pu_g[i] = g[i] * 0.55 / k; }
+        for (int i = 0; i < k; i++) {
+            float a = at[i] / len < 0.48 ? at[i] / len : 0.48;
+            if (hh > 1) { a = a * hh - floor(a * hh); if (a > 0.5) a = 1 - a; if (a < 0.02) a = 0.02; }   /* in the harmonic's own wave */
+            st.pu_at[i] = a;
+            st.pu_g[i] = g[i] * 0.55 / k;
+        }
     }
     /* fret buzz: the gap to the frets, from the action (mm at the 12th fret);
      * the string sits higher further up the neck */
@@ -347,8 +390,22 @@ gt_string_st gt_setup(voice v, int kind) {
     st.rng = v->id * 2654435761u + 12345;
     st.disp = 0;
     st.disp_c = exp(-2 * GT_PI * hz / rate);
+    st.sq.amt = n.squeak;
+    st.sq.f = 1500; st.sq.lvl = 0; st.sq.target = 0; st.sq.low = 0; st.sq.band = 0;
     st.ready = true;
     return st;
+}
+
+/* Fret noise: noise through a narrow resonance at the rate the fingertip
+ * crosses the winding (faster: higher), plain strings a breath of it */
+float gt_squeak(gt_sq *q, float rate) {
+    q->lvl += (q->target - q->lvl) * 0.004;
+    if (q->lvl < 1e-5) return 0;
+    float f = 2 * sin(GT_PI * (q->f < 0.2 * rate ? q->f : 0.2 * rate) / rate);
+    float hi = noise() - q->low - 0.12 * q->band;
+    q->band += f * hi;
+    q->low += f * q->band;
+    return 0.12 * q->band * q->lvl;                          /* (the resonance gains 1/0.12) */
 }
 
 /* where the note's pitch is at t (semitones from its start, cents of vibrato) */
@@ -377,6 +434,19 @@ stereo gt_string(voice v, int kind) {
     if (!st.ready) st = gt_setup(v, kind);
     float rate = v->rate, t = v->t;
 
+    /* a finger moving along the string between chords: only the squeak,
+     * rising as the hand speeds up, over sq_time */
+    if (gt_tab[v->id < GT_MAX ? v->id : 0].sq_time > 0) {
+        float d = gt_tab[v->id < GT_MAX ? v->id : 0].sq_time, x = t / d;
+        if (x >= 1) return stereo_of(0, 0);
+        gt_sq q = st.sq;
+        q.target = q.amt * sin(GT_PI * x) * sin(GT_PI * x);
+        q.f = (900 + 2600 * sin(GT_PI * x)) * (0.85 + 0.3 * gt_rand(v, 7));
+        float sq = gt_squeak(&q, rate);
+        st.sq = q;
+        return stereo_of(sq, 0.3 * sq);
+    }
+
     /* pitch: followed every GT_CTRL samples, glided in between */
     if (st.ctrl == 0) {
         gt_note n = gt_tab[v->id < GT_MAX ? v->id : 0];
@@ -387,6 +457,19 @@ stereo gt_string(voice v, int kind) {
         if (st.lifted == 1 && t < st.cut_at) target = st.per_open;   /* the finger is off the fret: the open string, still touched */
         st.dper = (target - st.per) / GT_CTRL;
         st.ctrl = GT_CTRL;
+        /* sliding: the fingertip runs along the string; how fast, how high */
+        st.sq.target = 0;
+        if (st.sq.amt > 0 && v->gate) {
+            for (int i = 0; i < n.nmoves; i++) {
+                if (!n.move[i].frets || n.move[i].time <= 0) continue;
+                float x = (tn - n.move[i].at) / n.move[i].time;
+                if (x <= 0 || x >= 1) continue;
+                float from = i > 0 ? n.move[i - 1].semis : 0;
+                float speed = fabs(n.move[i].semis - from) / n.move[i].time;    /* frets a second */
+                st.sq.target = st.sq.amt * (0.4 + 0.6 * sin(GT_PI * x)) * (speed < 12 ? 0.5 + speed / 24 : 1);
+                st.sq.f = 700 + 260 * speed;
+            }
+        }
     }
     st.ctrl -= 1;
     st.per += st.dper;
@@ -473,9 +556,12 @@ stereo gt_string(voice v, int kind) {
         for (int i = 0; i < st.npu; i++)
             out += st.pu_g[i] * ((ya + 0.4 * yb) - tap(da, st.pu_at[i] * st.per / rate));
         out += 0.3 * rattle;
+        if (st.sq.amt > 0) { gt_sq q = st.sq; out += gt_squeak(&q, rate); st.sq = q; }
         return stereo_of(out, 0);
     }
-    return stereo_of(0.5 * (ya + st.mix_b * yb), 0.5 * air + 0.5 * rattle);
+    float sq = 0;
+    if (st.sq.amt > 0) { gt_sq q = st.sq; sq = gt_squeak(&q, rate); st.sq = q; }
+    return stereo_of(0.5 * (ya + st.mix_b * yb) + sq, 0.5 * air + 0.5 * rattle + 0.3 * sq);
 }
 
 /* the voices: one per kind (the instrument's sound is added after, once) */
@@ -682,6 +768,11 @@ typedef struct {
     int      hand;                 /* where the fretting hand is (chords by name), -1: anywhere */
     float    ring_out;             /* open strings let go ring this long, s (ring_out()) */
     float    lift;                 /* how much lifting a finger off a note is heard, 0..1 */
+    float    gauge[6];             /* the strings, inches (gauge()) */
+    bool     wound[6];
+    float    press;                /* how sharp a fretting finger pushes a note, cents (most) */
+    float    bend_miss;            /* how far a bend may land from where it was meant, cents */
+    float    fret_noise;           /* fingers moving on the strings: chord changes, slides (fret_noise()) */
     bool     warned;
 } guitar;
 
@@ -697,6 +788,14 @@ guitar guitar_new(guitar_kind kind) {
     g.hand = -1;
     g.ring_out = 0.12;
     g.lift = 0.6;
+    for (int s = 0; s < 6; s++) {
+        g.gauge[s] = kind == GUITAR_ELECTRIC ? GAUGE_ELECTRIC_10[s] : kind == GUITAR_CLASSICAL ? GAUGE_NYLON[s]
+                   : kind == GUITAR_BANJO ? GAUGE_BANJO[s] : GAUGE_ACOUSTIC_12[s];
+        g.wound[s] = kind == GUITAR_CLASSICAL ? s < 3 : kind == GUITAR_BANJO ? s == 0 : g.gauge[s] >= 0.020;
+    }
+    g.press = kind == GUITAR_CLASSICAL ? 3 : 5;
+    g.bend_miss = 12;
+    g.fret_noise = kind == GUITAR_CLASSICAL ? 0.3 : 0.5;
     g.pickup = PICKUP_BRIDGE;
     g.tone = 0.8; g.volume = 1.0;
     g.fingers = kind == GUITAR_CLASSICAL ? 1.0 : 0.0;
@@ -758,6 +857,35 @@ void ring_out(guitar *g, float seconds) { g->ring_out = seconds < 0 ? 0 : second
 /* how much lifting a finger off a note is heard, 0..1 (default 0.6) */
 void lift(guitar *g, float amount) { g->lift = amount < 0 ? 0 : amount > 1 ? 1 : amount; }
 
+/* The strings: their gauges in inches, low string first (GAUGE_ELECTRIC_10,
+ * GAUGE_ACOUSTIC_12 ...). Steel strings from 0.020" up are wound; on a
+ * classical the three basses. */
+void gauge(guitar *g, const float inches[6]) {
+    for (int s = 0; s < 6; s++) {
+        g->gauge[s] = inches[s] > 0.004 ? inches[s] : 0.004;
+        g->wound[s] = g->kind == GUITAR_CLASSICAL ? s < 3 : g->kind == GUITAR_BANJO ? s == 0 : g->gauge[s] >= 0.020;
+    }
+}
+/* How hard the fretting hand presses: a fretted note goes up to this many
+ * cents sharp, a little differently each time (default 5; 3 on nylon).
+ * Two strings on the same note beat against each other because of it. */
+void press(guitar *g, float cents) { g->press = cents < 0 ? 0 : cents; }
+/* How far a bend may land from where it was meant, cents (default 12;
+ * humanize() tightens it). 0: every bend exactly in tune. */
+void bend_miss(guitar *g, float cents) { g->bend_miss = cents < 0 ? 0 : cents; }
+/* Fret noise: the fingertips heard moving along the strings, when a chord
+ * changes and in slides; mostly the wound strings' squeak. 0 none, 0.5 the
+ * default (subtle; 0.3 on nylon), 1 a lot. */
+void fret_noise(guitar *g, float amount) { g->fret_noise = amount < 0 ? 0 : amount > 2 ? 2 : amount; }
+/* how loud string s squeaks: wound strings do, plain ones barely */
+float gt_squeak_amt(guitar *g, int s) { return g->fret_noise * (g->wound[s] ? 0.022 : 0.003) * (g->gauge[s] / 0.04); }
+
+/* the usual gauge of string s on this kind of guitar (what the model's tone is set by) */
+float gt_gauge0(guitar_kind kind, int s) {
+    return kind == GUITAR_ELECTRIC ? GAUGE_ELECTRIC_10[s] : kind == GUITAR_CLASSICAL ? GAUGE_NYLON[s]
+         : kind == GUITAR_BANJO ? GAUGE_BANJO[s] : GAUGE_ACOUSTIC_12[s];
+}
+
 /* a new note on string s; returns its number (-1: none) */
 int gt_note_on(guitar *g, int s, int fret, uint32_t at, int vel, float attack, float harmonic) {
     if (s < 0 || s >= g->strings || fret < 0) return -1;
@@ -788,6 +916,16 @@ int gt_note_on(guitar *g, int s, int fret, uint32_t at, int vel, float attack, f
     a->ring_out = g->ring_out;
     a->lift = g->lift;
     a->next_gap = 1e9;
+    a->gauge_rel = g->gauge[s] / gt_gauge0(g->kind, s);
+    a->wound = g->wound[s];
+    int capo_here = fret > 0 || g->kind != GUITAR_BANJO || s != 4 ? g->capo : 0;
+    a->len = exp2(-(fret + capo_here) / 12.0);
+    /* a finger pressing a string to a fret stretches it a little: sharp,
+     * by how hard (a capo is the same every time: it's in the tuning) */
+    float tight = g->human >= 0 ? g->human : 0.5;
+    a->squeak = gt_squeak_amt(g, s);
+    a->sq_time = 0;
+    a->cents = fret > 0 && attack > 0 ? g->press * (0.35 + 0.65 * (0.5 + 0.5 * gt_hand(g))) * (1.15 - 0.3 * tight) : 0;
     g->on[s] = (int)g->notes.count - 1;
     g->on_fret[s] = fret;
     g->on_start[s] = t;
@@ -798,10 +936,24 @@ int gt_note_on(guitar *g, int s, int fret, uint32_t at, int vel, float attack, f
 int pick(guitar *g, int s, int fret, uint32_t at, int vel = 96) { return gt_note_on(g, s, fret, at, vel, 1.0, 0); }
 /* A dead note: the hand rests on the string (x in a tab, a chuck) */
 int ghost(guitar *g, int s, uint32_t at, int vel = 80) { return gt_note_on(g, s, 0, at, vel, 0.0, 0); }
-/* A natural harmonic: touch the string over fret 12, 7, 5 or 4 */
+/* A natural harmonic: touch the string over a node and pick it. Exactly
+ * a whole number times the open string (with the capo), not the equal-
+ * tempered note:
+ *   fret 12        1:2 (an octave up)
+ *   fret 7, 19     1:3 (an octave and a fifth, a 2-cent-sharp fifth)
+ *   fret 5, 24     1:4 (two octaves)
+ *   fret 4, 9, 16  1:5 (two octaves and a major third, 14 cents flat of 12-EDO's)
+ * Frets count from the capo, as a player counts them; another fret is the
+ * nearest node. Any kind, any tuning: it's the string's own series. */
+int gt_node(int fret) {
+    if (fret == 12) return 2;
+    if (fret == 7 || fret == 19) return 3;
+    if (fret == 5 || fret == 24) return 4;
+    if (fret == 4 || fret == 9 || fret == 16) return 5;
+    return fret <= 4 ? 5 : fret <= 6 ? 4 : fret <= 9 ? 3 : fret <= 15 ? 2 : fret <= 21 ? 3 : 4;
+}
 int harmonic(guitar *g, int s, int fret, uint32_t at, int vel = 96) {
-    float h = fret == 12 ? 2 : fret == 7 || fret == 19 ? 3 : fret == 5 ? 4 : fret == 4 || fret == 9 ? 5 : 2;
-    return gt_note_on(g, s, 0, at, vel, 1.0, h);
+    return gt_note_on(g, s, 0, at, vel, 1.0, gt_node(fret));
 }
 
 /* the note string s is sounding, if any (for moves on it) */
@@ -844,10 +996,15 @@ void slide(guitar *g, int s, int fret, uint32_t at, uint32_t time = 0.25b) {
     if (g->on[s] < 0) return;
     gt_move_to(g, s, fret - g->on_fret[s], at, time, true);
 }
-/* Bend the ringing note up `semis` (1 = half step, 2 = whole step) */
-void bend(guitar *g, int s, float semis, uint32_t at, uint32_t time = 0.25b) {
+/* Bend the ringing note up by `tones`, any amount: 1 a full bend (a whole
+ * tone), 0.5 a half, 0.25 a quarter-tone curl, 1.5 ... It lands as a
+ * hand lands it: up to bend_miss cents off (default 12; less the tighter
+ * the player, see humanize). */
+void bend(guitar *g, int s, float tones, uint32_t at, uint32_t time = 0.25b) {
     if (g->on[s] < 0) return;
-    gt_move_to(g, s, gt_semis_now(g, s) + semis, at, time);
+    float tight = g->human >= 0 ? g->human : 0.5;
+    float miss = tones != 0 ? g->bend_miss * (1.2 - 0.8 * tight) * gt_hand(g) / 100 : 0;
+    gt_move_to(g, s, gt_semis_now(g, s) + 2 * tones + miss, at, time);
 }
 /* ... and let it back down */
 void release(guitar *g, int s, uint32_t at, uint32_t time = 0.25b) {
@@ -869,59 +1026,42 @@ void shake(guitar *g, int s, float cents) {
 
 /* The frets a guitarist would hold for `c` (-1: not played).
  *
- * First the shapes guitarists actually use: the open chords, and the
- * movable ones (rooted on the 6th, 5th and 4th strings: the E, A and D
- * shapes, as barre chords up the neck), each tried at every fret and kept
- * if it gives exactly the chord's notes with its bass in the bass. Only
- * if none fits (an odd chord, an odd tuning) does it search: every chord
- * tone on every string, a few hundred shapes, scored for a hand.
+ * First the shapes players use: about 2000 from a chord chart database
+ * (<guitar_chords>: every key, triads to 13ths, altered and slash chords,
+ * each checked to sound its chord). A shape is kept if it sounds exactly
+ * the chord's notes with its bass lowest; among those, the ones charts
+ * show first, low on the neck, near where the hand is. Only if none fits
+ * (an odd chord, an open tuning) does it search: every chord tone on every
+ * string, scored for a hand.
  *
  * The bass: a slash chord's (D/F#) on the lowest string played, else the
- * root. A 5th may be left out, and in big chords (9ths and up) the 9th or
- * 11th under a 13th, as players do. Chord names are what sounds: with a
- * capo, the shape is found under it (capo 2, "A": the G shape). The hand
- * stays near where it was (see hand_at): a guitarist doesn't jump from
- * the 7th fret to the 1st and back between neighbouring chords. */
+ * root (or, a little less gladly, the 5th, as in the full C barre). A 5th
+ * may be left out, and in big chords the 9th or 11th under a 13th, as
+ * players do. Chord names are what sounds: with a capo the shape is found
+ * under it (capo 2, "A": the G shape). In another tuning the shapes move
+ * with the strings that were retuned (drop D). The hand stays near where
+ * it was (see hand_at). Power chords (E5): root, 5th and octave on
+ * neighbouring strings. */
 
-#define GT_X 99
-#define GT_SHAPES 52
-/* the string the root is on, then the frets from it (GT_X: not played) */
-const int gt_movable[GT_SHAPES][7] = {
-    /* E shapes: root on the 6th string */
-    { 0, 0, 2, 2, 1, 0, 0 }, { 0, 0, 2, 2, 0, 0, 0 }, { 0, 0, 2, 0, 1, 0, 0 }, { 0, 0, 2, 0, 0, 0, 0 },
-    { 0, 0, GT_X, 1, 1, 0, GT_X }, { 0, 0, 2, 2, 2, 0, 0 }, { 0, 0, 2, 0, 2, 0, 0 }, { 0, 0, GT_X, 0, 1, 0, GT_X },
-    { 0, 0, GT_X, 0, 0, GT_X, GT_X }, { 0, 0, GT_X, 2, 1, 2, GT_X }, { 0, 0, GT_X, -1, 0, -1, GT_X },
-    { 0, 0, 2, 1, 1, 0, 0 }, { 0, 0, GT_X, 0, 0, -2, -2 }, { 0, 0, GT_X, 0, 1, 2, GT_X },
-    /* A shapes: root on the 5th string */
-    { 1, GT_X, 0, 2, 2, 2, 0 }, { 1, GT_X, 0, 2, 2, 1, 0 }, { 1, GT_X, 0, 2, 0, 2, 0 }, { 1, GT_X, 0, 2, 0, 1, 0 },
-    { 1, GT_X, 0, 2, 1, 2, 0 }, { 1, GT_X, 0, 2, 2, 0, 0 }, { 1, GT_X, 0, 2, 2, 3, 0 }, { 1, GT_X, 0, 2, 0, 3, 0 },
-    { 1, GT_X, 0, 2, 2, 2, 2 }, { 1, GT_X, 0, 1, 0, 1, GT_X }, { 1, GT_X, 0, 1, -1, 1, GT_X }, { 1, GT_X, 0, -1, 0, 0, 0 },
-    { 1, GT_X, 0, 1, 2, 1, GT_X }, { 1, GT_X, 0, 2, -1, 1, GT_X }, { 1, GT_X, 0, -1, 0, 0, GT_X }, { 1, GT_X, 0, 2, 1, 1, 0 },
-    { 1, GT_X, 0, 2, 0, 2, 2 }, { 1, GT_X, 0, 3, 2, 2, GT_X },
-    /* D shapes: root on the 4th string */
-    { 2, GT_X, GT_X, 0, 2, 3, 2 }, { 2, GT_X, GT_X, 0, 2, 3, 1 }, { 2, GT_X, GT_X, 0, 2, 1, 2 }, { 2, GT_X, GT_X, 0, 2, 1, 1 },
-    { 2, GT_X, GT_X, 0, 2, 2, 2 }, { 2, GT_X, GT_X, 0, 2, 3, 0 }, { 2, GT_X, GT_X, 0, 2, 3, 3 }, { 2, GT_X, GT_X, 0, 2, 0, 2 },
-    { 2, GT_X, GT_X, 0, 1, 0, 1 }, { 2, GT_X, GT_X, 0, 1, 1, 1 }, { 2, GT_X, GT_X, 0, 3, 3, 2 }, { 2, GT_X, GT_X, 0, 2, 1, 3 },
-    /* C and G shapes, movable (the open C and G, barred) */
-    { 1, GT_X, 0, -1, -3, -2, -3 }, { 1, GT_X, 0, -1, 0, -2, -3 }, { 0, 0, -1, -3, -3, -3, 0 }, { 0, 0, -1, -3, -3, -3, -2 },
-    /* power-ish and open-string colours rooted on the A string */
-    { 1, GT_X, 0, 2, 2, GT_X, GT_X }, { 0, 0, 2, 2, GT_X, GT_X, GT_X }, { 1, GT_X, 0, 2, 4, 2, 0 }, { 0, 0, 2, 4, 1, 0, 0 },
-};
-/* open chords that don't move: frets as played in first position */
-#define GT_OPEN 31
-const int gt_open_shapes[GT_OPEN][6] = {
-    { GT_X, 3, 2, 0, 1, 0 }, { GT_X, 3, 2, 3, 1, 0 }, { GT_X, 3, 2, 0, 0, 0 }, { GT_X, 3, 2, 0, 3, 0 }, { GT_X, 3, 2, 0, 3, 3 },
-    { 3, 2, 0, 0, 0, 3 }, { 3, 2, 0, 0, 3, 3 }, { 3, 2, 0, 0, 0, 1 }, { 3, 2, 0, 0, 0, 2 }, { 3, 2, 0, 0, 0, 0 },
-    { 3, 0, 0, 0, 3, 3 }, { GT_X, GT_X, 3, 2, 1, 0 }, { GT_X, 2, 1, 2, 0, 2 }, { 0, 2, 2, 1, 0, 2 },
-    /* with a note in the bass */
-    { 2, GT_X, 0, 2, 3, 2 }, { GT_X, 2, 0, 0, 0, 3 }, { GT_X, 2, 0, 0, 3, 3 }, { 3, 3, 2, 0, 1, 0 }, { 0, 3, 2, 0, 1, 0 },
-    { 3, 0, 2, 2, 1, 0 }, { GT_X, 3, 0, 2, 3, 2 }, { GT_X, 2, 2, 0, 1, 0 }, { 2, 0, 2, 2, 1, 0 }, { GT_X, 4, 2, 2, 2, 0 },
-    { GT_X, 2, 2, 1, 0, 0 }, { GT_X, 0, 0, 2, 3, 2 }, { GT_X, 0, 3, 2, 1, 0 }, { 1, 3, 3, 2, 1, 1 }, { GT_X, 1, 0, 2, 3, 2 },
-    { 0, 0, 0, 2, 3, 2 }, { GT_X, 1, 0, 0, 3, 3 },
-};
+#include <guitar_chords>
+
+int  gt_db[GT_CHORD_DB_N][7];
+bool gt_db_made;
+
+void gt_db_make(void) {
+    if (gt_db_made) return;
+    for (int k = 0; k < GT_CHORD_DB_N; k++) {
+        for (int s = 0; s < 7; s++) {
+            char c = GT_CHORD_DB[k * 7 + s];
+            if (s == 6 && c == 'v') { gt_db[k][s] = -2; continue; }   /* checked: the one most players use */
+            gt_db[k][s] = c == 'x' ? -1 : c >= 'a' ? 10 + (c - 'a') : c - '0';
+        }
+    }
+    gt_db_made = true;
+}
 
 /* when the tuning is standard's intervals (shifted by `shift`, e.g. a half
- * step down), the shapes above hold */
+ * step down), the charts' shapes hold as they are */
 bool gt_standard_like(guitar *g, int *shift) {
     if (g->strings != 6) return false;
     int d = (int)g->tuning[0] - (int)TUNING_STANDARD[0];
@@ -961,8 +1101,7 @@ int gt_score(guitar *g, const int f[6], int ns, const bool need[12], int fifth, 
         for (int s = s0; s <= s1; s++) if (f[s] == 0) open_under = true;
         if (bar > 1 && !open_under) { fingers = fretted - bar + 1; barre = 1; }
         /* the lowest fret on strings far apart with an open one ringing
-         * between: it can't be barred, two fingers reach round it (x10331
-         * for Bb: nobody plays that) */
+         * between: it can't be barred, two fingers reach round it */
         if (bar > 1 && open_under && s1 - s0 >= 3) split = 1;
     }
     if (fingers > 4) return -100000;
@@ -971,19 +1110,24 @@ int gt_score(guitar *g, const int f[6], int ns, const bool need[12], int fifth, 
          - (minf < 99 ? maxf - minf : 0) + (fifth_there ? 3 : 0);
 }
 
-/* does shape f give exactly these notes (allowing the optional ones out),
- * the bass lowest? its score, or -100000 */
-int gt_fits(guitar *g, const int f[6], const bool tone[12], const bool need[12], int bass, int fifth) {
+/* does shape f sound exactly these notes (allowing the optional ones
+ * out), the bass lowest? its score, or -100000. `alt_bass`: another bass
+ * allowed, a little less gladly (a plain chord's 5th), or -1 */
+int gt_fits(guitar *g, const int f[6], const bool tone[12], const bool need[12], int bass, int fifth, int alt_bass = -1) {
     int low = -1;
     for (int s = 0; s < 6; s++) {
         if (f[s] < 0) continue;
-        if (f[s] > 12 || f[s] + g->capo > 17) return -100000;   /* past the 12th over a capo: nobody reaches there */
+        if (f[s] > 15 || f[s] + g->capo > 19) return -100000;   /* past the 15th, or far up over a capo */
         int pc = ((int)g->tuning[s] + f[s]) % 12;
         if (!tone[pc]) return -100000;
         if (low < 0) low = pc;
     }
-    if (low != bass) return -100000;
-    return gt_score(g, f, 6, need, fifth, gt_pos(f), 6);        /* a known shape: its x strings are damped by the hand */
+    int pen = 0;
+    if (low != bass) {
+        if (low != alt_bass || alt_bass < 0) return -100000;
+        pen = 20;
+    }
+    return gt_score(g, f, 6, need, fifth, gt_pos(f), 6) - pen;  /* a chart's shape: its x strings are damped by the hand */
 }
 
 /* how far the hand moves from where it is: a guitarist stays in position */
@@ -1013,6 +1157,7 @@ bool voicing(guitar *g, chord c, int frets[6]) {
     if (distinct >= 6) { need[(root + 2) % 12] = false; need[(root + 5) % 12] = false; }
     need[bass] = true;
     if (fifth >= 0 && distinct == 3 && fifth != bass) need[fifth] = false;   /* a triad: the 5th may go too */
+    int alt_bass = bass == root ? fifth : -1;
 
     int ns = g->strings == 5 ? 4 : g->strings;                 /* a banjo's 5th string only drones */
     for (int s = 0; s < 6; s++) frets[s] = -1;
@@ -1038,7 +1183,7 @@ bool voicing(guitar *g, chord c, int frets[6]) {
     }
 
     int best = -100000;
-    /* the shapes players use. In another tuning each string's frets move by
+    /* the charts' shapes. In another tuning each string's frets move by
      * what it was retuned (drop D: the low string's two higher); then they
      * compete with the search, as they may no longer be what players hold */
     int shift = 0;
@@ -1051,33 +1196,24 @@ bool voicing(guitar *g, chord c, int frets[6]) {
             for (int s = 1; s < 6; s++) if (off[s] < lo) lo = off[s];
             for (int s = 0; s < 6; s++) off[s] -= lo;
         }
-        int bonus = standard ? 0 : -20, moved = 0;
+        int moved = 0;
         for (int s = 0; s < 6; s++) if (off[s] != 0) moved++;
-        if (moved > 1) bonus = -100000;                        /* an open tuning: its own shapes, by search */
-        for (int k = 0; k < GT_OPEN; k++) {
-            bool ok = true;
-            for (int s = 0; s < 6; s++) {
-                f[s] = gt_open_shapes[k][s] == GT_X ? -1 : gt_open_shapes[k][s] + off[s];
-                if (f[s] < -1) ok = false;
-            }
-            if (!ok) continue;
-            int sc = gt_fits(g, f, tone, need, bass, fifth);
-            if (sc > -100000) { sc += 45 + bonus - gt_hand_cost(g, 0); if (sc > best) { best = sc; for (int s = 0; s < 6; s++) frets[s] = f[s]; } }
-        }
-        for (int k = 0; k < GT_SHAPES; k++)
-            for (int r = 0; r <= 12; r++) {
+        if (moved <= 1) {                                     /* an open tuning: its own shapes, by search */
+            int bonus = standard ? 40 : 20;
+            gt_db_make();
+            for (int k = 0; k < GT_CHORD_DB_N; k++) {
                 bool ok = true;
                 for (int s = 0; s < 6; s++) {
-                    int o = gt_movable[k][s + 1];
-                    f[s] = o == GT_X ? -1 : r + o + off[s];
-                    if (o != GT_X && f[s] < 0) ok = false;
+                    f[s] = gt_db[k][s] < 0 ? -1 : gt_db[k][s] + off[s];
+                    if (gt_db[k][s] >= 0 && f[s] < 0) ok = false;
                 }
                 if (!ok) continue;
-                /* a slash chord on a shape: its bass under it, on a lower string, in reach */
-                int sc = gt_fits(g, f, tone, need, bass, fifth);
+                int sc = gt_fits(g, f, tone, need, bass, fifth, alt_bass);
+                /* a slash chord the charts don't have: a shape of its chord, its bass under it, in reach */
                 if (sc <= -100000 && bass != root) {
                     int low = 0;
                     while (low < 6 && f[low] < 0) low++;
+                    int r = gt_pos(f);
                     for (int b = low - 1; b >= 0 && sc <= -100000; b--) {
                         int fb = ((bass - (int)g->tuning[b] % 12) % 12 + 12) % 12;
                         for (int alt = fb; alt <= 15 && sc <= -100000; alt += 12) {
@@ -1087,15 +1223,35 @@ bool voicing(guitar *g, chord c, int frets[6]) {
                             h[b] = alt;
                             for (int m = b + 1; m < low; m++) h[m] = -1;
                             sc = gt_fits(g, h, tone, need, bass, fifth);
-                            if (sc > -100000) for (int s = 0; s < 6; s++) f[s] = h[s];
+                            if (sc > -100000) { sc -= 10; for (int s = 0; s < 6; s++) f[s] = h[s]; }
                         }
                     }
                 }
+                /* an open string under the shape that sounds the bass rings too, and
+                 * the open ones between it and the shape if they're in the chord
+                 * (drop D's D chord: 0 0 0 2 3 2) */
+                {
+                    int low = 0;
+                    while (low < 6 && f[low] < 0) low++;
+                    for (int b = low - 1; b >= 0; b--) {
+                        if ((int)g->tuning[b] % 12 != bass) continue;
+                        int h[6];
+                        for (int s = 0; s < 6; s++) h[s] = f[s];
+                        h[b] = 0;
+                        for (int m = b + 1; m < low; m++) h[m] = tone[(int)g->tuning[m] % 12] ? 0 : -1;
+                        int sh = gt_fits(g, h, tone, need, bass, fifth);
+                        if (sh > -100000) {
+                            sh += bonus - 15 * gt_db[k][6] - gt_hand_cost(g, gt_pos(h)) + (standard ? 0 : 8);
+                            if (sh > best) { best = sh; for (int s = 0; s < 6; s++) frets[s] = h[s]; }
+                        }
+                        break;
+                    }
+                }
                 if (sc <= -100000) continue;
-                /* the E and A shapes are every player's; the D shape less; C and G barred, rarely */
-                sc += (k < 32 ? 30 : k < 44 ? 25 : k < 48 ? 10 : 20) + bonus - gt_hand_cost(g, gt_pos(f));
+                sc += bonus - 15 * gt_db[k][6] - gt_hand_cost(g, gt_pos(f));  /* the shapes charts show first */
                 if (sc > best) { best = sc; for (int s = 0; s < 6; s++) frets[s] = f[s]; }
             }
+        }
         if (standard && best > -100000) return true;
     }
 
@@ -1135,6 +1291,24 @@ bool voicing(guitar *g, chord c, int frets[6]) {
 
 bool voicing(guitar *g, string name, int frets[6]) { return voicing(g, make_chord(name), frets); }
 
+/* What a shape sounds on this guitar (its tuning and capo), low string
+ * first, as a chord: for the instruments that play along (a bass on its
+ * lowest note, keys on the same voicing). -1: a string not played. */
+chord sounding(guitar *g, const int frets[6]) {
+    chord c;
+    int n = 0;
+    for (int s = 0; s < g->strings && s < 6 && n < CHORD_MAX; s++) {
+        if (frets[s] < 0) continue;
+        int capo_here = frets[s] > 0 || g->kind != GUITAR_BANJO || s != 4 ? g->capo : 0;
+        int p = (int)g->tuning[s] + frets[s] + capo_here;
+        c.notes[n] = (note)(p < 0 ? 0 : p > 127 ? 127 : p);
+        n++;
+    }
+    c.count = (uint8_t)n;
+    c.edo = 0;
+    return c;
+}
+
 /* the chord `name` as a guitarist holds it, and the hand goes there: the
  * next chord is looked for near it */
 bool chord_shape(guitar *g, string name, int frets[6]) {
@@ -1147,8 +1321,35 @@ void hand_at(guitar *g, int fret) { g->hand = fret; }
 
 /* The fretting hand moves to a shape: strings that change are stopped */
 void shape(guitar *g, const int frets[6], uint32_t at) {
-    for (int s = 0; s < 6; s++)
-        if (g->on[s] >= 0 && g->on_fret[s] != frets[s]) mute(g, s, at);
+    for (int s = 0; s < 6; s++) {
+        if (g->on[s] < 0 || g->on_fret[s] == frets[s]) continue;
+        mute(g, s, at);
+        /* the finger slides from its old fret to the new one, still touching:
+         * on a wound string, most times, that's heard */
+        int from = g->on_fret[s], to = frets[s];
+        if (from > 0 && to > 0 && g->wound[s]) {
+            float heard = gt_hand(g), vary = gt_hand(g);         /* drawn either way: fret_noise 0 changes nothing else */
+            if (g->fret_noise > 0 && heard > -0.4) {
+                int d = to > from ? to - from : from - to;
+                float len = 0.05 + 0.012 * (d < 7 ? d : 7);
+                uint32_t t = at > MS(len * 1000 + 15) ? at - MS(len * 1000 + 15) : 0;
+                gt_fret_squeak(g, s, t, len, (d < 5 ? 0.5 + 0.1 * d : 1) * (0.7 + 0.3 * vary));
+            }
+        }
+    }
+}
+
+/* a fingertip moving along string s from `at`, for `len` seconds: heard,
+ * nothing played (the string's own note goes on) */
+void gt_fret_squeak(guitar *g, int s, uint32_t at, float len, float amount) {
+    part_note(&g->notes, at, MS(len * 1000 + 5), (note)((int)g->tuning[s] + g->capo), 60);
+    int id = g->count++;
+    gt_note *a = &g->art[id % GT_MAX];
+    a->string = s; a->palm = 0; a->where = 0; a->fingers = 0; a->attack = 0; a->vibrato = 0;
+    a->harmonic = 0; a->fret = 0; a->nmoves = 0; a->ends = GT_END_DAMP; a->ring_out = 0; a->lift = 0;
+    a->next_gap = 1e9; a->gauge_rel = 1; a->wound = g->wound[s]; a->len = 1; a->cents = 0;
+    a->squeak = gt_squeak_amt(g, s) * amount;
+    a->sq_time = len;
 }
 
 /* A strum across a shape: low to high going down; going up, from the top,
@@ -1277,7 +1478,9 @@ void roll(guitar *g, string chord_name, uint32_t at, uint32_t step, int count, i
  *   0..24  a fret ("12" is one note)   x  a dead note    -  nothing
  *   h p    hammer-on / pull-off to the next fret: "5h7", "7p5"
  *   / \    slide up / down to the next fret: "5/7"
- *   b      bend: "7b9" bends 7 up to sound like 9; "7b9r7" and back
+ *   b      bend, in tones: "7b1" a full bend, "7b.5" a half, "7b.25" a curl,
+ *          "7b1.5"; "7b1r" and back down (r: the release)
+ *   <12>   a natural harmonic over fret 12 (7, 5, 19, 24 ...: see harmonic())
  *   ~      vibrato on what rings    |  bar lines (they take no time)
  * A string that isn't in the tab, or a line that is shorter, rests. */
 //@snippet tab tab($0, 0, 0.25b,\n\t"e|----------------|\\n"\n\t"B|----------------|\\n"\n\t"G|----------------|\\n"\n\t"D|----------------|\\n"\n\t"A|----------------|\\n"\n\t"E|----------------|");
@@ -1313,15 +1516,45 @@ void tab(guitar *g, uint32_t at, uint32_t step, string text) {
                     char m = pend[L];
                     if (m == 'h' || m == 'p') hammer(g, s, fret, t);
                     else if (m == '/' || m == '\\') slide(g, s, fret, t - step, step);
-                    else if (m == 'b') bend(g, s, fret - g->on_fret[s], t - step, step);
-                    else if (m == 'r') release(g, s, t - step, step);
                     else { pick(g, s, fret, t); picked[s] = true; }
                     pend[L] = 0;
                     pos[L] += used;
                     col[L] += used;
                     continue;
                 }
-                if (ch == 'h' || ch == 'p' || ch == '/' || ch == '\\' || ch == 'b' || ch == 'r') pend[L] = ch;
+                if (ch == '<' && text[i + 1] >= '0' && text[i + 1] <= '9') {
+                    /* <12>: a natural harmonic over fret 12 */
+                    int j = i + 1, fret = 0;
+                    while (text[j] >= '0' && text[j] <= '9') { fret = fret * 10 + (text[j] - '0'); j++; }
+                    if (text[j] == '>') j++;
+                    harmonic(g, s, fret, t);
+                    picked[s] = true;
+                    pend[L] = 0;
+                    pos[L] += j - i;
+                    col[L] += j - i;
+                    continue;
+                }
+                if (ch == 'b' || ch == 'r') {
+                    /* a bend by an amount in tones ("b1", "b.5", "b1.5"), from this
+                     * column over the next; r lets it back down (an amount after it is
+                     * read and passed over) */
+                    int j = i + 1;
+                    float tones = 0, unit = 1;
+                    bool frac = false, any = false;
+                    while ((text[j] >= '0' && text[j] <= '9') || (text[j] == '.' && !frac)) {
+                        if (text[j] == '.') frac = true;
+                        else if (frac) { unit *= 0.1; tones += unit * (text[j] - '0'); any = true; }
+                        else { tones = tones * 10 + (text[j] - '0'); any = true; }
+                        j++;
+                    }
+                    if (ch == 'b') bend(g, s, any ? tones : 1, t, step);
+                    else release(g, s, t, step);
+                    pend[L] = 0;
+                    pos[L] += j - i;
+                    col[L] += j - i;
+                    continue;
+                }
+                if (ch == 'h' || ch == 'p' || ch == '/' || ch == '\\') pend[L] = ch;
                 else if (ch == 'x') { ghost(g, s, t); picked[s] = true; pend[L] = 0; }
                 else if (ch == '~') shake(g, s, 25);
                 pos[L]++;
@@ -1369,7 +1602,7 @@ sound perform(guitar *g) {
         for (int s = 0; s < 6; s++) last[s] = -1;
         for (int i = 0; i < n; i++) {
             int s = g->art[i % GT_MAX].string;
-            if (s < 0 || s >= 6) continue;
+            if (s < 0 || s >= 6 || g->art[i % GT_MAX].sq_time > 0) continue;   /* a squeak plays nothing */
             if (last[s] >= 0) {
                 note_event *e = &played.events[last[s]];
                 uint32_t at = played.events[i].start;
@@ -1390,7 +1623,7 @@ sound perform(guitar *g) {
             int s = g->art[i % GT_MAX].string;
             note_event e = played.events[i];
             for (int j = i + 1; j < n; j++)
-                if (g->art[j % GT_MAX].string == s) {
+                if (g->art[j % GT_MAX].string == s && g->art[j % GT_MAX].sq_time <= 0) {
                     int d = (int)played.events[j].start - (int)(e.start + e.length);
                     gap[i - from] = d > 0 ? d * tick_s : 0;
                     break;

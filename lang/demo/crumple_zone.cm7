@@ -142,7 +142,7 @@ sound lead_guitar(void) {
         pick(&g, s, fret, t + 1bar, 70);                         /* the bass moves: the same note, a new meaning */
         pick(&g, s, fret, t + 2bars, 84);
         g.vibrato = 0;
-        bend(&g, s, 1, t + 3bars + 0.5b, 1.25b);                 /* late and slow: it whines into the minor chord */
+        bend(&g, s, 0.5, t + 3bars + 0.5b, 1.25b);                /* late and slow: it whines into the minor chord */
         shake(&g, s, 18);
         mute(&g, s, t + 4bars - 0.25b);
     }

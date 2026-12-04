@@ -147,8 +147,8 @@ sound solo(void) {
     g.vibrato = 22;
     tab(&g, 0, 0.25b,
         "e|-----12----------------------|---15-12------------------------|\n"
-        "B|15b17---15-12----------------|---------15-12------------17~---|\n"
-        "G|-------------14--12-14-14b16-|---------------14b15-12-14------|");
+        "B|15b1----15-12----------------|---------15-12------------17~---|\n"
+        "G|-------------14--12-14-14b1--|---------------14b.5-12-14------|");
     finish(&g, 4bars + 2b, 1b);
     sound s = amp(perform(&g), AMP_LEAD);
     s = fx_delay(s, 0.75b, 0.28, 0.35, 0.16, true);
@@ -219,6 +219,62 @@ sound fingerpicking_low(void) {
     finish(&g, 4bars);
     return acoustic_mix(perform(&g));
 } //viz
+
+/* Natural harmonics on every kind: 12th, 7th, 5th fret (1:2, 1:3, 1:4 of
+ * each open string, as a string sounds them, not tempered), then a chime
+ * from a tab: <12> <7> <5> */
+sound chimes(guitar g) {
+    tempo(90bpm);
+    const int frets[3] = { 12, 7, 5 };
+    for (int f = 0; f < 3; f++)
+        for (int s = 0; s < 4; s++) harmonic(&g, s, frets[f], f * 2b + s * 0.25b, 100);
+    tab(&g, 6b, 0.5b,
+        "e|<12>-<7>-<5>---|\n"
+        "B|<12>-<7>-<5>---|\n"
+        "G|<12>---<7>-----|");
+    finish(&g, 12b, 2b);
+    return perform(&g);
+}
+sound harmonics(void) { //viz
+    sound a = acoustic_mix(chimes(acoustic()));
+    a = sound_then(a, chimes(classical()));
+    a = sound_then(a, chimes(electric(HUMBUCKER_NECK)));
+    return sound_then(a, chimes(banjo()));
+}
+
+/* The hands: chord changes up the neck and a slide with the fingers heard
+ * on the wound strings, then the same with fret_noise 0 */
+sound hands(float noise) {
+    tempo(84bpm);
+    guitar g = acoustic();
+    fret_noise(&g, noise);
+    const string chords[4] = { "F", "G", "Ab", "G" };
+    for (int bar = 0; bar < 4; bar++) {
+        int f[6];
+        chord_shape(&g, chords[bar], f);
+        strum_pattern(&g, f, bar * 1bar, "D.DU.UDU", 0.5b);
+    }
+    pick(&g, 1, 3, 4bars, 100);
+    slide(&g, 1, 10, 4bars + 1b, 1b);
+    slide(&g, 1, 5, 4bars + 3b, 0.5b);
+    finish(&g, 5bars + 2b, 1b);
+    return acoustic_mix(perform(&g));
+}
+sound hands_ab(void) { return sound_then(hands(1), hands(0)); } //viz
+
+/* Unisons: the same E4 on three strings at once (B 5th fret, G 9th, the
+ * open e). Pressed a hair sharp, each a little differently, they beat. */
+sound unison(void) { //viz
+    tempo(70bpm);
+    guitar g = electric(PICKUP_NECK);
+    pick(&g, 5, 0, 0, 100);
+    pick(&g, 4, 5, 0, 100);
+    pick(&g, 3, 9, 0, 100);
+    bend(&g, 3, 0.25, 2b, 1b);                 /* then the G string curls a quarter tone up against them */
+    release(&g, 3, 4b, 1b);
+    finish(&g, 6b, 1b);
+    return perform(&g);
+}
 
 void main() {
     play(fingerpicking());
