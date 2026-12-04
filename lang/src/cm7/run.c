@@ -933,6 +933,8 @@ static void release_locals(Func *f, unsigned char *fp)
     }
 }
 
+void cm7_release_locals(Func *f, unsigned char *fp) { release_locals(f, fp); }
+
 /* run f's body in a frame whose parameters are already filled in */
 static void run_body(Ctx *x, Func *f, unsigned char *nf, unsigned char *retp)
 {

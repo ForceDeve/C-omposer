@@ -36,14 +36,16 @@ add_library(composer_core STATIC
 )
 target_link_libraries(composer_core PUBLIC PkgConfig::GTK4 cm7_lang)
 target_include_directories(composer_core PUBLIC src)
-target_compile_options(composer_core PRIVATE -Wall -Wextra)
+# -O2 in every build (like cm7_runtime): drawing, the visualizers and the
+# waveform scans are hot, and -O0 Debug builds made them crawl
+target_compile_options(composer_core PRIVATE -Wall -Wextra -O2)
 target_compile_definitions(composer_core PUBLIC
         COMPOSER_THEME_DIR="${CMAKE_CURRENT_SOURCE_DIR}/themes"
         COMPOSER_ICON_DIR="${CMAKE_CURRENT_SOURCE_DIR}/icons")
 
 add_executable(C_omposer src/main.c)
 target_link_libraries(C_omposer PRIVATE composer_core)
-target_compile_options(C_omposer PRIVATE -Wall -Wextra)
+target_compile_options(C_omposer PRIVATE -Wall -Wextra -O2)
 
 # Timing of the editor's hot paths (needs a display: xvfb-run works).
 add_executable(bench_editor tests/bench_editor.c)

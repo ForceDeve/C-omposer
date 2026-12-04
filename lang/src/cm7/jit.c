@@ -367,11 +367,13 @@ static bool plain_agg(Type *t)
 static bool addr_ok(Code *c)
 {
     AddrFn a = c->ad;
-    if (a == ad_local || a == ad_global || a == ad_keep) return true;
+    if (a == ad_local || a == ad_global || a == ad_keep || a == ad_box) return true;
     if (a == ad_vmember) return c->a && c->a->ev == ev_lload_ptr;
     if (a == ad_member) return c->a && addr_ok(c->a);
     if (a == ad_lindex || a == ad_gindex) return true;
     if (a == ad_index) return c->a && addr_ok(c->a);
+    /* p->x, *p: p a local or global pointer (a Ptr: where first) */
+    if (a == ad_arrow || a == ad_deref) return c->a && !c->a->owned && (c->a->pv == pv_lload || c->a->pv == pv_gload);
     return false;
 }
 
@@ -406,6 +408,30 @@ static int gen_addr(J *j, Code *c)
         if (c->off) add_imm(j, r, (int32_t)c->off);
         return r;
     }
+    if (a == ad_box) {                                     /* a local whose address is taken: in a box */
+        r = alloc_g(j);
+        load_rm(j, r, FP, LOFF(c->off));
+        int ok = new_label(j);
+        test_rr(j, r);
+        jcc(j, CC_NE, ok);
+        fail_stub(j, c->line, 8, ok);
+        bind(j, ok);
+        add_imm(j, r, (int32_t)offsetof(Obj, data));
+        return r;
+    }
+    if (a == ad_arrow || a == ad_deref) {
+        r = alloc_g(j);
+        if (c->a->pv == pv_lload) load_rm(j, r, FP, LOFF(c->a->off));
+        else { mov_ri(j, r, (uint64_t)(uintptr_t)c->a->p); load_rm(j, r, r, 0); }
+        int ok = new_label(j);
+        test_rr(j, r);
+        jcc(j, CC_NE, ok);
+        mov_ri(j, RCX, (uint64_t)(uintptr_t)c->p);
+        fail_stub(j, c->line, a == ad_arrow ? 6 : 7, ok);
+        bind(j, ok);
+        if (a == ad_arrow && c->off) add_imm(j, r, (int32_t)c->off);
+        return r;
+    }
     if (a == ad_member) {
         r = gen_addr(j, c->a);
         if (c->off) add_imm(j, r, (int32_t)c->off);
@@ -434,6 +460,10 @@ static bool is_floaty(Code *c) { return c->t && type_is_float(c->t); }
 static int gen_fallback(J *j, Code *c, bool want_float)
 {
     note_fallback(j->f, (void *)c->ev, "expr");
+    if (getenv("CM7_JIT_STATS_AD")) {
+        Code *q = c->ad ? c : c->a && c->a->ad ? c->a : NULL;
+        for (int d = 0; q && q->ad && d < 4; d++, q = q->a) note_fallback(j->f, (void *)q->ad, "   via");
+    }
     j->inline_bad = true;
     spill(j, 0, 0, true);
     mov_ri(j, RDI, (uint64_t)(uintptr_t)c);
@@ -727,11 +757,14 @@ static int gen_call(J *j, Code *c, bool want_float)
     Func *f = c->p;
     /* ev_call_simple: numbers back in x->ret; ev_call of an agg_simple
      * function: a plain struct written to this call's temp (x->retp) */
-    bool agg = c->ev == ev_call;
+    bool agg = c->ev == ev_call && c->t && !type_is_scalar(c->t);
     if (!f || !f->body || c->n != f->sig->n) return -1;
-    if (agg ? !f->agg_simple : !f->simple) return -1;
+    /* refs: the callee has locals holding references (boxes ...): they
+     * start empty and are released after, as the interpreter's calls do */
+    bool refs = f->n_ref > 0;
+    if (agg ? !(f->agg_simple || f->agg_simple_refs) : !(f->simple || f->simple_refs)) return -1;
     for (int i = 0; i < c->n; i++) if (f->pkind[i] == 2) return -1;
-    if (!agg) { int r = try_inline(j, c, want_float); if (r >= 0) return r; }
+    if (!agg && !refs) { int r = try_inline(j, c, want_float); if (r >= 0) return r; }
     if (j->calldepth >= 16) return -1;
     int slot = j->callslots + 16 * j->calldepth++;
     /* reserve the frame: nf = stack + align16(sp); sp = nf_off + frame */
@@ -780,7 +813,10 @@ static int gen_call(J *j, Code *c, bool want_float)
     op_rr(j, 0x89, RDI, CX);
     mov_ri(j, RSI, (uint64_t)(uintptr_t)f);
     load_rm(j, RDX, FP, slot);
-    if (agg) { lea(j, RCX, FP, LOFF(c->off)); call_abs(j, (void *)jit_enter_ret); }
+    if (refs) {
+        if (agg) lea(j, RCX, FP, LOFF(c->off)); else mov_ri(j, RCX, 0);
+        call_abs(j, (void *)jit_enter_refs);
+    } else if (agg) { lea(j, RCX, FP, LOFF(c->off)); call_abs(j, (void *)jit_enter_ret); }
     else call_abs(j, (void *)jit_enter);
     spill(j, 0, 0, false);
     load_rm(j, RAX, FP, slot + 8);
@@ -863,7 +899,10 @@ static int gen_native(J *j, Code *c, int want)
 /* struct s = { a, b, ... } of numbers, built at [rbx + off] */
 static bool build_ok(Code *c)
 {
-    if (c->ev != ev_build || !plain_agg(c->t)) return false;
+    if (c->ev != ev_build) return false;
+    Type *t = type_unconst(c->t);
+    /* a struct, or an array (const float amp[5] = { ... }): same layout, items at off2 */
+    if (!plain_agg(t) && !(t->k == T_ARRAY && !t->has_refs && !t->has_fns)) return false;
     for (int i = 0; i < c->n; i++) if (!type_is_num(c->list[i]->t)) return false;
     return true;
 }
@@ -1010,7 +1049,29 @@ static int gen_f(J *j, Code *c)
         free_g(j, r);
         return x;
     }
-    if (e == ev_call_simple) { int r = gen_call(j, c, true); if (r >= 0) return r; }
+    /* x op= y on a float place reached through an address (st.env[m] *= k,
+     * p->x += d ...): as the interpreter, the place first, then the old
+     * value (widened), then y, the operation in double, the store narrowing
+     * to float32, the stored value the result */
+    if (e == ev_opassign && c->a && c->a->ad && addr_ok(c->a) && is_floaty(c) && (TypeKind)c->off2 == T_FLOAT
+        && c->b && is_floaty(c->b) && (c->op == '+' || c->op == '-' || c->op == '*' || c->op == '/')) {
+        bool f32 = type_unconst(c->t)->k == T_F32;
+        int r = gen_addr(j, c->a);
+        int d = alloc_x(j);
+        if (f32) sse_rm(j, 0xF3, 0x5A, d, r, 0, 0);          /* cvtss2sd d, [r] */
+        else sse_rm(j, 0xF2, 0x10, d, r, 0, 0);              /* movsd d, [r] */
+        int x = gen_f(j, c->b);
+        int op = c->op == '+' ? 0x58 : c->op == '-' ? 0x5C : c->op == '*' ? 0x59 : 0x5E;
+        sse_rr(j, 0xF2, op, d, x, 0);
+        free_x(j, x);
+        if (f32) {
+            sse_rr(j, 0xF2, 0x5A, 0, d, 0); sse_rm(j, 0xF3, 0x11, 0, r, 0, 0);
+            sse_rr(j, 0xF3, 0x5A, d, 0, 0);
+        } else sse_rm(j, 0xF2, 0x11, d, r, 0, 0);
+        free_g(j, r);
+        return d;
+    }
+    if (e == ev_call_simple || (e == ev_call && c->t && type_is_num(c->t))) { int r = gen_call(j, c, true); if (r >= 0) return r; }
     if (is_shape_ev(e)) return gen_shape(j, c, 0);
     if (e == ev_ncall) { int r = gen_native(j, c, 1); if (r >= 0) return r; }
     return gen_fallback(j, c, true);
@@ -1224,6 +1285,30 @@ static int gen_i(J *j, Code *c)
         free_g(j, r);
         return v;
     }
+    /* x op= y on an integer place: the operation in 64 bits, the store
+     * narrowing (the low bits of + - * & | ^ don't depend on the width or
+     * the signedness), the stored value the result */
+    if (e == ev_opassign && c->a && c->a->ad && addr_ok(c->a) && type_is_int(c->t) && type_unconst(c->t)->k != T_BOOL
+        && (TypeKind)c->off2 != T_FLOAT && (TypeKind)c->off2 != T_F32 && c->b && type_is_int(c->b->t)
+        && (c->op == '+' || c->op == '-' || c->op == '*' || c->op == '&' || c->op == '|' || c->op == '^')) {
+        int r = gen_addr(j, c->a);
+        int v = alloc_g(j);
+        load_int(j, v, c->t, r, 0);
+        int b = gen_i(j, c->b);
+        switch (c->op) {
+        case '+': op_rr(j, 0x01, v, b); break;
+        case '-': op_rr(j, 0x29, v, b); break;
+        case '^': op_rr(j, 0x31, v, b); break;
+        case '&': op_rr(j, 0x21, v, b); break;
+        case '|': op_rr(j, 0x09, v, b); break;
+        default: rex(j, 1, v, 0, b, false); put(j, 0x0F); put(j, 0xAF); modrr(j, v, b); break;
+        }
+        free_g(j, b);
+        store_int(j, c->t, r, 0, v);
+        load_int(j, v, c->t, r, 0);
+        free_g(j, r);
+        return v;
+    }
     if (e == ev_opassign_lu32 && c->a->ad == ad_local) {
         int op = c->op;
         bool sh = op == P_SHL || op == P_SHR;
@@ -1248,7 +1333,7 @@ static int gen_i(J *j, Code *c)
             return r;
         }
     }
-    if (e == ev_call_simple) { int r = gen_call(j, c, false); if (r >= 0) return r; }
+    if (e == ev_call_simple || (e == ev_call && c->t && type_is_num(c->t))) { int r = gen_call(j, c, false); if (r >= 0) return r; }
     if (is_shape_ev(e)) return gen_shape(j, c, 0);
     if (e == ev_ncall) { int r = gen_native(j, c, 0); if (r >= 0) return r; }
     return gen_fallback(j, c, false);
@@ -1267,7 +1352,7 @@ static void gen_discard(J *j, Code *c)
         int r = gen_native(j, c, 3);
         if (r >= 0) { if (rc == FR_F64 || rc == FR_F32) free_x(j, r); else free_g(j, r); return; }
     }
-    if (c->t && c->t->k == T_VOID && c->ev == ev_call_simple) {
+    if (c->t && c->t->k == T_VOID && (c->ev == ev_call_simple || c->ev == ev_call)) {
         int r = gen_call(j, c, false);
         if (r >= 0) { free_g(j, r); return; }
     }
@@ -1624,6 +1709,9 @@ void jit_fail(Ctx *x, int64_t line, int64_t code, int64_t a, int64_t b)
     if (code == 3) rt_error(x, "'keep' variables only keep their value inside a voice");
     if (code == 4) rt_error(x, "index %lld is outside the array (0 .. %lld)", (long long)a, (long long)b - 1);
     if (code == 5) rt_error(x, "too many calls inside each other (endless recursion?)");
+    if (code == 6) rt_error(x, "following a NULL pointer (->%s)", (const char *)(intptr_t)a);
+    if (code == 7) rt_error(x, "following a NULL pointer");
+    if (code == 8) rt_error(x, "internal: variable used before its declaration");
     rt_error(x, "this voice isn't playing (voice used outside a voice function?)");
 }
 
@@ -1656,6 +1744,28 @@ void jit_enter_ret(Ctx *x, Func *f, unsigned char *nf, unsigned char *retp)
     x->retp = retp;
     jit_enter(x, f, nf);
     x->retp = saved;
+}
+
+/* the same for a function with locals holding references: as the
+ * interpreter's call (new_frame, run_body) */
+void cm7_release_locals(Func *f, unsigned char *fp);
+void jit_enter_refs(Ctx *x, Func *f, unsigned char *nf, unsigned char *retp)
+{
+    for (int i = 0; i < f->n_ref; i++) {
+        Type *t = f->ref_locals[i];
+        memset(nf + f->ref_offs[i], 0, t ? (size_t)t->size : sizeof(void *));
+    }
+    unsigned char *saved_fp = x->fp, *saved_retp = x->retp;
+    int saved_line = x->line;
+    if (++x->depth > 20000) { x->depth = 0; rt_error(x, "too many calls inside each other (endless recursion?)"); }
+    x->fp = nf;
+    x->retp = retp;
+    f->body->ex(f->body, x);
+    cm7_release_locals(f, nf);
+    x->depth--;
+    x->fp = saved_fp;
+    x->retp = saved_retp;
+    x->line = saved_line;
 }
 
 /* enter a Cm7 function whose frame (arguments filled in) is nf */

@@ -891,7 +891,7 @@ static void stop_all(Window *w)
     g_list_free(all);
 }
 
-typedef struct { Doc *d; char *function; char *path; } Job;
+typedef struct { Doc *d; char *function; char *path; gboolean started, failed; } Job;
 
 static Job *job_new(Doc *d, const char *function, const char *path)
 {
@@ -948,6 +948,7 @@ static void live_event(RunnerLiveEvent ev, const char *text, const float *l, con
         output_append(d->w, text);
         break;
     case RUNNER_LIVE_STARTED: {
+        j->started = TRUE;
         composer_editor_set_busy(d->editor, NULL);
         load_info(d, j->function, j->path, TRUE);
         composer_editor_set_playing(d->editor, j->function);
@@ -969,6 +970,7 @@ static void live_event(RunnerLiveEvent ev, const char *text, const float *l, con
         composer_editor_playing_grew(d->editor);
         break;
     case RUNNER_LIVE_FAILED:
+        j->failed = TRUE;
         composer_editor_set_busy(d->editor, NULL);
         set_status(d->w, "Run failed — see Output");
         break;
@@ -978,6 +980,13 @@ static void live_event(RunnerLiveEvent ev, const char *text, const float *l, con
         if (playing && !strcmp(playing, j->function)) {
             composer_editor_set_playing(d->editor, NULL);
             set_status(d->w, NULL);
+        } else if (!j->started && !j->failed) {
+            /* it ran, and nothing came out: say so, rather than seem to do nothing */
+            char *msg = g_strdup_printf("%s() made no sound (nothing played, or an empty part / sound)", j->function);
+            set_status(d->w, msg);
+            output_append(d->w, msg);
+            output_append(d->w, "\n");
+            g_free(msg);
         }
         visuals_play_stopped(vis);
         break;

@@ -350,6 +350,8 @@ struct Func {
     bool     is_voice;      /* float/stereo f(voice) */
     bool     simple;        /* numbers in and out, no references: fast calls */
     bool     agg_simple;    /* like simple, but gives back a plain struct (via x->retp) */
+    bool     simple_refs, agg_simple_refs;   /* the same but for locals holding references
+                                              * (boxes ...): the JIT calls them through jit_enter_refs */
     Program *prog;          /* the program it belongs to */
     uint8_t *pkind;         /* per parameter: 0 int64, 1 double, 2 other */
     void    *jit_code;      /* machine code for the body (jit.c), or NULL */

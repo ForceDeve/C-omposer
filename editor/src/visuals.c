@@ -161,12 +161,16 @@ static gboolean analyse(Visuals *v)
         long pos = (long)(t * v->rate) - (long)v->stream_base;
         if (pos < (long)v->frames) {
             playing = TRUE;
-            static float re[FFT_N], im[FFT_N];
+            static float re[FFT_N], im[FFT_N], win[FFT_N];
+            static gboolean win_ready;
+            if (!win_ready) {                    /* the Hann window: once, not every frame */
+                for (int i = 0; i < FFT_N; i++) win[i] = 0.5f - 0.5f * cosf(2 * (float)G_PI * i / (FFT_N - 1));
+                win_ready = TRUE;
+            }
             for (int i = 0; i < FFT_N; i++) {
                 long p = pos - FFT_N / 2 + i;
                 float x = p >= 0 && p < (long)v->frames ? v->mono[p] : 0;
-                float w = 0.5f - 0.5f * cosf(2 * (float)G_PI * i / (FFT_N - 1));
-                re[i] = x * w; im[i] = 0;
+                re[i] = x * win[i]; im[i] = 0;
                 if (i >= FFT_N / 2 - 256 && i < FFT_N / 2 + 256) v->scope[i - (FFT_N / 2 - 256)] = x;
             }
             fft(re, im, FFT_N);
@@ -271,6 +275,7 @@ void visuals_stream_push(Visuals *v, const float *l, const float *r, guint frame
     guint cap = v->rate * STREAM_KEEP_S;
     if (v->frames + frames > cap) {               /* slide: keep the last part */
         guint drop = v->frames + frames - cap;
+        if (drop < v->rate * 10) drop = v->rate * 10;  /* 10 s at once: not ~11 MB moved on every push */
         if (drop > v->frames) drop = v->frames;
         memmove(v->mono, v->mono + drop, (v->frames - drop) * sizeof *v->mono);
         v->frames -= drop;

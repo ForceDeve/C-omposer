@@ -160,6 +160,7 @@ void jit_free(Func *f);
 void jit_fail(Ctx *x, int64_t line, int64_t code, int64_t a, int64_t b);
 void jit_enter(Ctx *x, Func *f, unsigned char *nf);
 void jit_enter_ret(Ctx *x, Func *f, unsigned char *nf, unsigned char *retp);
+void jit_enter_refs(Ctx *x, Func *f, unsigned char *nf, unsigned char *retp);
 void jit_keep_enter(Ctx *x, int64_t words, unsigned char **slot);
 int64_t jit_f2i(double f);
 Val jit_discard(Code *c, Ctx *x);

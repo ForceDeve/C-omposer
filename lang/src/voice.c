@@ -476,6 +476,10 @@ typedef struct {
     int64_t  end;               /* furthest frame a note wrote */
     int64_t  b0;                /* the block in bl/br (-1: none) */
     float    bl[IGRID], br[IGRID];
+    /* parallel voices: a chunk rendered at once (every note in it on the pool) */
+    float   *cl, *cr;
+    int64_t  c0, c1;            /* frames [c0, c1) in cl/cr (c0 -1: none) */
+    uint32_t cgrow;             /* chunks so far: they start small (live play starts at once) and grow */
 } instr_st;
 
 /* notes by start; at the same start, as written (qsort isn't stable, and
@@ -494,6 +498,7 @@ static bool instr_start(sinst *I, void *vst)
     const instr_par *p = I->n->par;
     warned_outside = warned_order = warned_max = warned_nan = false;
     st->b0 = -1;
+    st->c0 = -1;
     if (!p->count || (!p->ins.voice && !p->ins.voice_stereo)) { I->end = p->len ? p->len : 1; return true; }
     st->voice = calloc(p->count, sizeof *st->voice);
     st->active = calloc(p->count, sizeof *st->active);
@@ -515,6 +520,7 @@ static void instr_stop(sinst *I, void *vst)
     for (uint32_t i = 0; st->voice && i < p->count; i++) voice_free(st->voice[i]);
     free(st->voice);
     free(st->active);
+    free(st->cl);
     if (p->cap && audio_voice_hooks && audio_voice_hooks->inst_done) audio_voice_hooks->inst_done(I, p->cap);
 }
 
@@ -649,27 +655,46 @@ static void instr_note_job(void *ctx, int k)
     if (j->p->cap && audio_voice_hooks) audio_voice_hooks->leave(j->I, j->p->cap);
 }
 
-static void instr_run_parallel(sinst *I, instr_st *st, float *L, float *R, uint32_t n)
+/* Frames [c0, c0 + size) of a parallel voice into st->cl, cr. Every note
+ * sounding in the chunk renders it on the pool, each into its own buffer,
+ * the buffers then added in note order: the same sum, frame by frame, as
+ * any other slicing (a note is sample-sequential and doesn't know how it's
+ * sliced). Chunks, not the reader's blocks: a 0.7 s chunk has many notes
+ * in it to share between cores, and the pool is woken once for it, not
+ * once per block. The first chunks are small, so live play starts at once. */
+#define PCHUNK_MIN 4096
+#define PCHUNK_MAX 32768
+static bool instr_chunk(sinst *I, instr_st *st, int64_t c0)
 {
     const instr_par *p = I->n->par;
-    const int64_t pos = I->pos, F = pos + n;
-    memset(L, 0, n * sizeof *L);
-    memset(R, 0, n * sizeof *R);
-    if (!st->voice) return;
+    uint32_t size = PCHUNK_MIN << (st->cgrow < 3 ? st->cgrow : 3);
+    if (size > PCHUNK_MAX) size = PCHUNK_MAX;
+    st->cgrow++;
+    if (!st->cl) {
+        st->cl = malloc(2 * (size_t)PCHUNK_MAX * sizeof *st->cl);
+        if (!st->cl) { sinst_fail(I, "out of memory"); return false; }
+        st->cr = st->cl + PCHUNK_MAX;
+    }
+    const int64_t F = c0 + size;
+    st->c0 = c0;
+    st->c1 = F;
+    memset(st->cl, 0, size * sizeof *st->cl);
+    memset(st->cr, 0, size * sizeof *st->cr);
+    if (!st->voice) return true;
     instr_start_notes(p, st, F);
     if (st->nactive) {
-        instr_job j = { I, st, p, pos, F, n, NULL, NULL };
-        j.buf = malloc((size_t)st->nactive * 2 * n * sizeof *j.buf);
+        instr_job j = { I, st, p, c0, F, size, NULL, NULL };
+        j.buf = malloc((size_t)st->nactive * 2 * size * sizeof *j.buf);
         j.alive = malloc(st->nactive * sizeof *j.alive);
-        if (!j.buf || !j.alive) { free(j.buf); free(j.alive); sinst_fail(I, "out of memory"); return; }
+        if (!j.buf || !j.alive) { free(j.buf); free(j.alive); sinst_fail(I, "out of memory"); return false; }
         bool share = audio_voice_hooks && audio_voice_hooks->share_in;
         if (share) audio_voice_hooks->share_in(I, p->cap);
         pool_for((int)st->nactive, instr_note_job, &j);
         if (share) audio_voice_hooks->share_out(I, p->cap);
         uint32_t keep = 0;
         for (uint32_t k = 0; k < st->nactive; k++) {
-            const float *bl = j.buf + (size_t)k * 2 * n, *br = bl + n;
-            for (uint32_t i = 0; i < n; i++) { L[i] += bl[i]; R[i] += br[i]; }
+            const float *bl = j.buf + (size_t)k * 2 * size, *br = bl + size;
+            for (uint32_t i = 0; i < size; i++) { st->cl[i] += bl[i]; st->cr[i] += br[i]; }
             uint32_t idx = st->active[k];
             if (j.alive[k]) st->active[keep++] = idx;
             else instr_note_done(st, p, idx);
@@ -679,6 +704,27 @@ static void instr_run_parallel(sinst *I, instr_st *st, float *L, float *R, uint3
         free(j.alive);
     }
     instr_check_end(I, st, p);
+    return true;
+}
+
+static void instr_run_parallel(sinst *I, instr_st *st, float *L, float *R, uint32_t n)
+{
+    for (uint32_t k = 0; k < n;) {
+        int64_t f = I->pos + k;
+        if (st->c0 < 0 || f >= st->c1) {
+            if (!instr_chunk(I, st, st->c0 < 0 ? f : st->c1)) {
+                memset(L + k, 0, (n - k) * sizeof *L);
+                memset(R + k, 0, (n - k) * sizeof *R);
+                return;
+            }
+            continue;
+        }
+        uint32_t off = (uint32_t)(f - st->c0), cnt = (uint32_t)(st->c1 - f);
+        if (cnt > n - k) cnt = n - k;
+        memcpy(L + k, st->cl + off, cnt * sizeof *L);
+        memcpy(R + k, st->cr + off, cnt * sizeof *R);
+        k += cnt;
+    }
 }
 
 static void instr_run(sinst *I, void *vst, float *L, float *R, uint32_t n)
