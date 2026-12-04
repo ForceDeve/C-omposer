@@ -1,0 +1,52 @@
+/*
+ * drummer.cm7 — the <drums> drummer: grooves at an energy, sections, and
+ * a part that follows a song's energy curve. Play any function.
+ */
+#include <drums>
+
+/* 8 bars of a groove, rising from held back to everything */
+sound tour(int style, int bpm_) {
+    drumkit k = drumkit_new(9 * groove_bar(style));
+    drum_section(&k, 0, 8, style, 0.2, 1.0);
+    drum_crash(&k, 8 * groove_bar(style), 0.9);
+    return drums_mix(&k);
+}
+
+sound rock(void)      { tempo(112bpm); return tour(GROOVE_ROCK, 112); }      //viz
+sound halftime(void)  { tempo(140bpm); return tour(GROOVE_HALFTIME, 140); }  //viz
+sound dance(void)     { tempo(124bpm); return tour(GROOVE_DANCE, 124); }     //viz
+sound trance(void)    { tempo(138bpm); return tour(GROOVE_TRANCE, 138); }    //viz
+sound breakbeat(void) { tempo(96bpm);  return tour(GROOVE_BREAKBEAT, 96); }  //viz
+sound funk(void)      { tempo(100bpm); return tour(GROOVE_FUNK, 100); }      //viz
+sound shuffle(void)   { tempo(120bpm); return tour(GROOVE_SHUFFLE, 120); }   //viz
+sound motorik(void)   { tempo(132bpm); return tour(GROOVE_MOTORIK, 132); }   //viz
+sound six_eight(void) { tempo(70bpm);  return tour(GROOVE_SIX_EIGHT, 70); }  //viz
+sound poly(void)      { tempo(84bpm);  return tour(GROOVE_POLY, 84); }       //viz
+
+/* A song's arc written as sections: intro pulse, verse, a build, the
+ * chorus, a breakdown that stops, the last chorus wide open. */
+sound sections(void) { //viz
+    tempo(118bpm);
+    drumkit k = drumkit_new(40 * 4b);
+    uint32_t at = 0;
+    at = drum_section(&k, at, 4, GROOVE_ROCK, 0.12, 0.12, END_NONE);
+    at = drum_section(&k, at, 8, GROOVE_ROCK, 0.3, 0.5, END_FILL, true, 4);
+    at = drum_section(&k, at, 2, GROOVE_ROCK, 0.5, 0.6, END_BUILD, false, 12);
+    at = drum_section(&k, at, 8, GROOVE_ROCK, 0.8, 0.85, END_FILL, true, 14);
+    at = drum_section(&k, at, 4, GROOVE_HALFTIME, 0.2, 0.2, END_STOP, false, 22);
+    at = drum_section(&k, at, 8, GROOVE_ROCK, 0.9, 1.0, END_STOP, true, 26);
+    return drums_mix(&k);
+}
+
+/* The same idea from one number a bar: the drummer decides the fills,
+ * crashes, builds and stops from how the energy moves. */
+sound follow(void) { //viz
+    tempo(126bpm);
+    float e[32] = { 0.1, 0.1, 0.15, 0.15,  0.3, 0.3, 0.35, 0.4,  0.45, 0.5, 0.55, 0.6,  0.6, 0.65, 0.7, 0.75,
+                    0.9, 0.9, 0.9, 0.95,   0.9, 0.95, 1.0, 1.0,  0.1, 0.1, 0.15, 0.2,  0.95, 1.0, 1.0, 0.0 };
+    drumkit k = drumkit_new(33 * 4b);
+    drums_follow(&k, 0, GROOVE_DANCE, e, 32);
+    return drums_mix(&k);
+}
+
+sound main(void) { return follow(); }

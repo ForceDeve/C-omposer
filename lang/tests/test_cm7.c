@@ -1031,6 +1031,73 @@ static void test_drums(void)
     cm7_free(p);
 }
 
+/* the drummer that writes the part: grooves at an energy, fills, stops, following */
+static void test_drummer(void)
+{
+    const char *src =
+        "#include <drums>\n"
+        "int hits(drumkit *k) { return (int)(k->kick.count + k->snare.count + k->toms.count + k->cymbals.count); }\n"
+        "int at_energy(float e) { tempo(120bpm); drumkit k = drumkit_new(4 * 4b); k.machine = true;\n"
+        "    for (int b = 0; b < 4; b++) groove(&k, b * groove_bar(GROOVE_ROCK), GROOVE_ROCK, e, b); return hits(&k); }\n"
+        "int e0(void) { return at_energy(0); }\n"
+        "int e2(void) { return at_energy(0.2); }\n"
+        "int e5(void) { return at_energy(0.5); }\n"
+        "int e9(void) { return at_energy(0.95); }\n"
+        "int stop_hits(void) { tempo(120bpm); drumkit k = drumkit_new(8 * 4b); k.machine = true;\n"
+        "    drum_section(&k, 0, 2, GROOVE_ROCK, 0.8, 0.8, END_STOP, false); int n = 0; part *ps[4] = { &k.kick, &k.snare, &k.toms, &k.cymbals };\n"
+        "    for (int i = 0; i < 4; i++) for (uint32_t j = 0; j < ps[i]->count; j++) if (ps[i]->events[j].start >= 3840) n++; return n; }\n"
+        /* a fill over the whole last bar at full energy: toms in it, and no hats left from the groove */
+        "int fill_toms(void) { tempo(120bpm); drumkit k = drumkit_new(8 * 4b); k.machine = true;\n"
+        "    drum_section(&k, 0, 2, GROOVE_ROCK, 0.95, 0.95, END_FILL, false); int n = 0;\n"
+        "    for (uint32_t j = 0; j < k.toms.count; j++) if (k.toms.events[j].start >= 3840) n++; return n; }\n"
+        "int fill_hats(void) { tempo(120bpm); drumkit k = drumkit_new(8 * 4b); k.machine = true;\n"
+        "    drum_section(&k, 0, 2, GROOVE_ROCK, 0.6, 0.6, END_FILL, false); int n = 0;\n"
+        "    for (uint32_t j = 0; j < k.cymbals.count; j++) if (k.cymbals.events[j].start >= 3840 + 8 * 240) n++; return n; }\n"
+        "int swung(void) { tempo(120bpm); drumkit k = drumkit_new(4b * 4); k.machine = true; k.swing = 1;\n"
+        "    groove(&k, 0, GROOVE_FUNK, 0.5); for (uint32_t j = 0; j < k.cymbals.count; j++) if (k.cymbals.events[j].start > 240 && k.cymbals.events[j].start < 480) return (int)k.cymbals.events[j].start; return -1; }\n"
+        "int take(uint32_t seed) { tempo(120bpm); drumkit k = drumkit_new(16 * 4b); k.machine = true; k.seed = seed;\n"
+        "    drum_section(&k, 0, 8, GROOVE_FUNK, 0.8, 0.8, END_FILL); int h = 0;\n"
+        "    for (uint32_t j = 0; j < k.snare.count; j++) h = h * 31 + (int)k.snare.events[j].start + (int)k.snare.events[j].pitch; return h; }\n"
+        "int same(void) { return take(1) == take(1); }\n"
+        "int other(void) { return take(1) != take(2); }\n"
+        /* following: quiet, a jump (a build before it, a crash on it), then a drop (a stop) */
+        "int follow_crash(void) { tempo(120bpm); float e[6] = { 0.1, 0.1, 0.9, 0.9, 0.1, 0.1 }; drumkit k = drumkit_new(8 * 4b); k.machine = true;\n"
+        "    drums_follow(&k, 0, GROOVE_ROCK, e, 6); int n = 0;\n"
+        "    for (uint32_t j = 0; j < k.cymbals.count; j++) if (k.cymbals.events[j].pitch == DRUM_CRASH && k.cymbals.events[j].start == 2 * 3840) n++; return n; }\n"
+        "int follow_stop(void) { tempo(120bpm); float e[6] = { 0.1, 0.1, 0.9, 0.9, 0.1, 0.1 }; drumkit k = drumkit_new(8 * 4b); k.machine = true;\n"
+        "    drums_follow(&k, 0, GROOVE_ROCK, e, 6); int n = 0; part *ps[4] = { &k.kick, &k.snare, &k.toms, &k.cymbals };\n"
+        "    for (int i = 0; i < 4; i++) for (uint32_t j = 0; j < ps[i]->count; j++) if (ps[i]->events[j].start >= 4 * 3840 && ps[i]->events[j].start < 5 * 3840) n++; return n; }\n"
+        "sound every(void) { tempo(120bpm); drumkit k = drumkit_new(40 * 4b); uint32_t at = 0;\n"
+        "    for (int s = 0; s <= GROOVE_POLY; s++) at = drum_section(&k, at, 3, s, 0.15, 1.0, END_FILL);\n"
+        "    drum_build(&k, at, 1); return drums_mix(&k); }\n";
+    cm7_program *p = cm7_compile(src, "drummer.cm7");
+    CHECK(cm7_ok(p), "drummer program: %s", cm7_errors(p));
+    if (!cm7_ok(p)) { cm7_free(p); return; }
+    double h0 = NAN, h2 = NAN, h5 = NAN, h9 = NAN, v = NAN;
+    if (cm7_call_number(p, "e0", &h0) && cm7_call_number(p, "e2", &h2) && cm7_call_number(p, "e5", &h5) && cm7_call_number(p, "e9", &h9)) {
+        CHECK(h0 == 0, "energy 0: the drums are silent (%g hits)", h0);
+        CHECK(h2 < h5 && h5 < h9, "the more energy, the more the drummer plays: %g < %g < %g hits", h2, h5, h9);
+    } else CHECK(0, "energies: %s", cm7_last_error(p));
+    if (cm7_call_number(p, "stop_hits", &v)) CHECK(v == 3, "a stop: kick, snare and crash on 1, then nothing (%g hits)", v);
+    else CHECK(0, "stop: %s", cm7_last_error(p));
+    if (cm7_call_number(p, "fill_toms", &v)) CHECK(v >= 8, "a wild fill runs down the toms (%g tom hits)", v);
+    else CHECK(0, "fill: %s", cm7_last_error(p));
+    if (cm7_call_number(p, "fill_hats", &v)) CHECK(v == 0, "the groove stops where the fill starts (%g hats over it)", v);
+    else CHECK(0, "fill hats: %s", cm7_last_error(p));
+    if (cm7_call_number(p, "swung", &v)) CHECK(v == 240 + 80, "swing 1: the off sixteenth a full triplet late (at %g, want 320)", v);
+    else CHECK(0, "swing: %s", cm7_last_error(p));
+    num(src, "same", 1, "the same seed plays the same take");
+    num(src, "other", 1, "another seed, another take (other ghost notes and fills)");
+    if (cm7_call_number(p, "follow_crash", &v)) CHECK(v == 1, "following: a crash where the energy jumps (%g)", v);
+    else CHECK(0, "follow crash: %s", cm7_last_error(p));
+    if (cm7_call_number(p, "follow_stop", &v)) CHECK(v == 3, "following: where it drops away, the band stops on 1 (%g hits in the bar)", v);
+    else CHECK(0, "follow stop: %s", cm7_last_error(p));
+    sound a;
+    if (cm7_render(p, "every", &a)) { CHECK(finite_sound(&a), "every groove, quiet to full, renders finite"); sound_free(&a); }
+    else CHECK(0, "render every groove: %s", cm7_last_error(p));
+    cm7_free(p);
+}
+
 /* GTK puts the editor in the user's locale; Romanian writes 0,5 */
 static void test_locale(void)
 {
@@ -1057,6 +1124,7 @@ int main(void)
     test_guitar();
     test_pedals();
     test_drums();
+    test_drummer();
     test_humanize();
     test_convolve();
     test_modal();

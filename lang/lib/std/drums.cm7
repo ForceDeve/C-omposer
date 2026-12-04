@@ -27,6 +27,8 @@
  * From the drums of demo/halogen.cm7.
  */
 
+#pragma private dr_ DR_
+
 #define DR_PI 3.14159265358979
 
 /* 0..1 -> -1..1, the same for the same number */
@@ -247,6 +249,9 @@ typedef struct {
     part kick, snare, toms, cymbals;
     uint32_t hits;                 /* hits so far (each its own small variation) */
     bool machine;                  /* true: every hit exactly where and as loud as written */
+    float loose;                   /* how human: 1 as a drummer plays, 0.5 tight, 2 sloppy */
+    float swing;                   /* the grooves: 0 straight .. 1 the off sixteenths a full triplet late */
+    uint32_t seed;                 /* the grooves' choices (which ghost notes, which fill): another seed, another take */
 } drumkit;
 
 drumkit drumkit_new(uint32_t length) {
@@ -257,6 +262,9 @@ drumkit drumkit_new(uint32_t length) {
     k.cymbals = part_new(length);
     k.hits = 0;
     k.machine = false;
+    k.loose = 1;
+    k.swing = 0;
+    k.seed = 0;
     return k;
 }
 
@@ -272,8 +280,8 @@ void strike(drumkit *k, uint32_t at, int piece, int vel, uint32_t len = 240) {
     float ms = 0;
     if (!k->machine) {
         float lean = pitch == DRUM_SNARE || pitch == DRUM_RIM || pitch == DRUM_XSTICK ? 5 : pitch == DRUM_KICK ? 0 : -2.5;
-        ms = lean + 3.2 * 0.5 * (dr_hash(k->hits * 3) + dr_hash(k->hits * 3 + 1));
-        vel += (int)(5 * dr_hash(k->hits * 3 + 2));
+        ms = lean + k->loose * (3.2 * 0.5 * (dr_hash(k->hits * 3) + dr_hash(k->hits * 3 + 1)));
+        vel += (int)(5 * k->loose * dr_hash(k->hits * 3 + 2));
     }
     int t = (int)at + (int)MS(ms);
     vel = vel < 1 ? 1 : vel > 127 ? 127 : vel;
@@ -305,4 +313,352 @@ sound drums_mix(drumkit *dk) {
     sound crushed = fx_eq(fx_drive(fx_compress(kit, -32, 10, 2, 60, 14), 8, 0.4, 1), EQ_LOWPASS, 7000, 0, 0.7);
     sound room = fx_reverb(kit, 0.22, 0.5, 0.6, 1);
     return mix(mix(glued, sound_gain(crushed, -13)), sound_gain(room, -14));
+}
+
+/* ------------------------------------------------------------------ */
+/*  The drummer who writes the part                                    */
+/* ------------------------------------------------------------------ */
+
+/*
+ * For when you'd rather say what the drums should do than write each hit.
+ * Everything is played at an energy, 0..1:
+ *
+ *   0       nothing                       0.55  the groove, ghost notes come in
+ *   0.1     a pulse: the foot, a rim       0.7   busier: extra kicks, sixteenths
+ *   0.25    the groove, held back          0.85  wide open: ride / open hats
+ *   0.4     the groove                     1     everything, as hard as it goes
+ *
+ *   drum_section(&k, at, 8, GROOVE_ROCK, 0.4, 0.7);     8 bars rising, a fill at the end
+ *   at = drum_section(&k, at, 4, GROOVE_ROCK, 0.15, 0.15, END_STOP);   a breakdown, then a stop
+ *   at = drum_section(&k, at, 2, GROOVE_DANCE, 0.3, 0.6, END_BUILD);   a snare build into the drop
+ *
+ *   float e[16] = { .2,.2,.3,.3, .5,.5,.6,.6, .9,.9,.9,.9, .2,.2,0,0 };
+ *   drums_follow(&k, at, GROOVE_ROCK, e, 16);           the drummer follows the song's energy:
+ *                                                       fills before it rises, crashes when it
+ *                                                       arrives, builds into a big jump, stops
+ *                                                       before a drop
+ *
+ * Bars are 4/4 (GROOVE_SIX_EIGHT: 6/8), a beat being 960 ticks (1b). Every
+ * choice (which ghost notes, which fill) comes from the bar and k.seed:
+ * the same song always plays the same; another seed is another take.
+ */
+
+#define DR_16 240                  /* a sixteenth (a beat is 960) */
+
+/* the grooves */
+#define GROOVE_ROCK      0         /* backbeat: kick 1 and 3, snare 2 and 4, eighth hats */
+#define GROOVE_HALFTIME  1         /* the snare on 3 only: heavy, wide */
+#define GROOVE_DANCE     2         /* four on the floor, open hats on the offbeats (house, disco) */
+#define GROOVE_TRANCE    3         /* four on the floor, rolling sixteenths, rim on 2 and 4 */
+#define GROOVE_BREAKBEAT 4         /* syncopated kick, ghosted snare, the hats loose */
+#define GROOVE_FUNK      5         /* sixteenth hats, kick on the "a"s, lots of ghost notes */
+#define GROOVE_SHUFFLE   6         /* triplet swing: blues, swing rock */
+#define GROOVE_MOTORIK   7         /* krautrock: even, driving, hypnotic */
+#define GROOVE_SIX_EIGHT 8         /* 6/8: rolling, a ballad's or a waltz's lilt */
+#define GROOVE_POLY      9         /* art rock (Halogen): the bell in threes over the bar */
+
+/* how a section ends */
+#define END_NONE  0                /* it just goes on into the next */
+#define END_FILL  1                /* a fill, as long and wild as the energy */
+#define END_BUILD 2                /* the last bar a snare roll speeding up, louder (into a drop) */
+#define END_STOP  3                /* the band stops: one hit on 1, then silence */
+
+/* a bar of this groove, in ticks */
+uint32_t groove_bar(int style) { return style == GROOVE_SIX_EIGHT ? 12 * DR_16 : 16 * DR_16; }
+
+/* 0..1, the same for the same bar, place and seed */
+float dr_rnd(drumkit *k, int bar, int i) {
+    return 0.5 + 0.5 * dr_hash((uint32_t)(bar * 977 + i * 131 + 17) + k->seed * 7919u);
+}
+
+/* a velocity at an energy: softer when it's held back */
+int dr_vel(float base, float e) { return (int)(base * (0.6 + 0.45 * e)); }
+
+float dr_upto = 1000;               /* groove(): hits from here on are left to a fill */
+
+/* a hit `s16` sixteenths into the bar at `at`, swung (k.swing) */
+void dr_hit(drumkit *k, uint32_t at, float s16, int piece, int vel, uint32_t len = 240) {
+    if (s16 >= dr_upto) return;
+    float t = s16 * DR_16;
+    if (k->swing > 0 && s16 == floor(s16) && (int)s16 % 2 == 1) t += k->swing * DR_16 / 3;
+    strike(k, at + (uint32_t)t, piece, vel, len);
+}
+
+/* The time the hands keep: closed hats when it's quiet, more of them, then
+ * open hats or the ride as it opens up. */
+void dr_hands(drumkit *k, uint32_t at, int bar, int n16, float e, bool sixteenths) {
+    if (e < 0.18) {                                   /* only the foot on the beats */
+        for (int i = 0; i < n16; i += 4) dr_hit(k, at, i, DRUM_PEDAL, dr_vel(60, e));
+        return;
+    }
+    bool ride = e >= 0.82;
+    bool sixt = sixteenths && e >= 0.62;
+    for (int i = 0; i < n16; i += sixt ? 1 : 2) {
+        int acc = i % 4 == 0 ? 92 : i % 2 == 0 ? 70 : 52;
+        if (ride) dr_hit(k, at, i, i % 8 == 4 && e >= 0.92 ? DRUM_BELL : DRUM_RIDE, dr_vel(acc + 4, e));
+        else if (i == n16 - 2 && e >= 0.5 && bar % 2 == 1) dr_hit(k, at, i, DRUM_OPEN, dr_vel(acc + 10, e), DR_16 * 2 - 30);
+        else dr_hit(k, at, i, DRUM_HAT, dr_vel(acc, e));
+    }
+    if (ride && !sixt) for (int i = 4; i < n16; i += 8) dr_hit(k, at, i, DRUM_PEDAL, dr_vel(56, e));
+}
+
+/* ghost notes: quiet snare strokes between the backbeats, more as it gets busier */
+void dr_ghosts(drumkit *k, uint32_t at, int bar, int n16, float e, float how_many) {
+    if (e < 0.45) return;
+    float p = how_many * (e - 0.4) * 1.6;
+    for (int i = 1; i < n16; i++) {
+        if (i % 4 == 0) continue;                         /* not on the beats */
+        if (dr_rnd(k, bar, 40 + i) < p) dr_hit(k, at, i, DRUM_SNARE, 20 + (int)(14 * dr_rnd(k, bar, 70 + i)));
+    }
+}
+
+/* The backbeat: a cross-stick when held back, the snare, a rimshot when it's all in. */
+void dr_back(drumkit *k, uint32_t at, float s16, float e) {
+    int piece = e < 0.28 ? DRUM_XSTICK : e >= 0.9 ? DRUM_RIM : DRUM_SNARE;
+    dr_hit(k, at, s16, piece, dr_vel(piece == DRUM_XSTICK ? 92 : 112, e));
+}
+
+void dr_groove(drumkit *k, uint32_t at, int style, float e, int bar);
+
+/* One bar of a groove at an energy. bar: which bar it is (its variations);
+ * upto: only its first `upto` sixteenths (the rest left to a fill). */
+void groove(drumkit *k, uint32_t at, int style, float e, int bar = 0, int upto = 1000) {
+    dr_upto = upto;
+    dr_groove(k, at, style, e, bar);
+    dr_upto = 1000;
+}
+
+void dr_groove(drumkit *k, uint32_t at, int style, float e, int bar) {
+    if (e < 0.04) return;
+    int n16 = (int)(groove_bar(style) / DR_16);
+    bool busy = e >= 0.7;
+    float r1 = dr_rnd(k, bar, 1), r2 = dr_rnd(k, bar, 2);
+    if (e < 0.18) {                                       /* a pulse: the foot, a kick on 1, a rim on the backbeat */
+        dr_hands(k, at, bar, n16, e, false);
+        dr_hit(k, at, 0, DRUM_KICK, dr_vel(80, e));
+        if (style == GROOVE_DANCE || style == GROOVE_TRANCE) for (int i = 4; i < n16; i += 4) dr_hit(k, at, i, DRUM_KICK, dr_vel(70, e));
+        else if (e >= 0.1 && style != GROOVE_SIX_EIGHT) dr_hit(k, at, style == GROOVE_HALFTIME ? 8 : 12, DRUM_XSTICK, dr_vel(76, e));
+        return;
+    }
+    if (style == GROOVE_ROCK) {
+        dr_hands(k, at, bar, n16, e, false);
+        dr_hit(k, at, 0, DRUM_KICK, dr_vel(108, e));
+        dr_hit(k, at, 8, DRUM_KICK, dr_vel(98, e));
+        if (e >= 0.4) dr_hit(k, at, 10, DRUM_KICK, dr_vel(84, e));
+        if (busy && r1 < 0.6) dr_hit(k, at, r2 < 0.5 ? 3 : 7, DRUM_KICK, dr_vel(80, e));
+        if (busy && bar % 2 == 1) dr_hit(k, at, 14, DRUM_KICK, dr_vel(76, e));
+        dr_back(k, at, 4, e);
+        dr_back(k, at, 12, e);
+        dr_ghosts(k, at, bar, n16, e, 0.45);
+    } else if (style == GROOVE_HALFTIME) {
+        dr_hands(k, at, bar, n16, e, true);
+        dr_hit(k, at, 0, DRUM_KICK, dr_vel(110, e));
+        if (e >= 0.35) dr_hit(k, at, 6, DRUM_KICK, dr_vel(86, e));
+        if (e >= 0.55) dr_hit(k, at, 10, DRUM_KICK, dr_vel(92, e));
+        if (busy && r1 < 0.5) dr_hit(k, at, 14, DRUM_KICK, dr_vel(80, e));
+        dr_back(k, at, 8, e);
+        dr_ghosts(k, at, bar, n16, e, 0.3);
+    } else if (style == GROOVE_DANCE || style == GROOVE_TRANCE) {
+        bool trance = style == GROOVE_TRANCE;
+        for (int i = 0; i < n16; i += 4) dr_hit(k, at, i, DRUM_KICK, dr_vel(112, e));
+        if (e >= 0.28) for (int i = 4; i < n16; i += 8) dr_hit(k, at, i, trance && e < 0.85 ? DRUM_RIM : DRUM_SNARE, dr_vel(trance ? 90 : 104, e));
+        for (int i = 2; i < n16; i += 4)                       /* the offbeat hat: the pump */
+            if (e >= 0.3) dr_hit(k, at, i, DRUM_OPEN, dr_vel(84, e), DR_16 - 40);
+            else dr_hit(k, at, i, DRUM_HAT, dr_vel(70, e));
+        if (trance || e >= 0.6)                                 /* sixteenths between */
+            for (int i = 1; i < n16; i += 2) dr_hit(k, at, i, DRUM_HAT, dr_vel(i % 4 == 3 ? 54 : 46, e));
+        if (e >= 0.82) for (int i = 0; i < n16; i += 4) dr_hit(k, at, i, DRUM_RIDE, dr_vel(70, e));
+        if (busy && bar % 4 == 3) dr_hit(k, at, 14, DRUM_KICK, dr_vel(84, e));
+    } else if (style == GROOVE_BREAKBEAT) {
+        for (int i = 0; i < n16; i += 2) dr_hit(k, at, i, i == 14 && e >= 0.6 ? DRUM_OPEN : DRUM_HAT, dr_vel(i % 4 == 0 ? 84 : 64, e), i == 14 ? DR_16 * 2 - 30 : 240);
+        if (busy) for (int i = 1; i < n16; i += 4) dr_hit(k, at, i + 2, DRUM_HAT, dr_vel(44, e));
+        dr_hit(k, at, 0, DRUM_KICK, dr_vel(110, e));
+        if (e >= 0.4) dr_hit(k, at, 2, DRUM_KICK, dr_vel(90, e));
+        dr_hit(k, at, 10, DRUM_KICK, dr_vel(100, e));
+        if (busy || bar % 2 == 1) dr_hit(k, at, 11, DRUM_KICK, dr_vel(82, e));
+        dr_back(k, at, 4, e);
+        dr_back(k, at, 12, e);
+        if (e >= 0.35) { dr_hit(k, at, 7, DRUM_SNARE, dr_vel(40, e)); dr_hit(k, at, 9, DRUM_SNARE, dr_vel(52, e)); }
+        if (e >= 0.5 && bar % 2 == 0) dr_hit(k, at, 15, DRUM_SNARE, dr_vel(46, e));
+        dr_ghosts(k, at, bar, n16, e, 0.3);
+    } else if (style == GROOVE_FUNK) {
+        for (int i = 0; i < n16; i++)
+            dr_hit(k, at, i, i == 6 && e >= 0.55 && bar % 2 == 1 ? DRUM_OPEN : DRUM_HAT, dr_vel(i % 4 == 0 ? 86 : i % 2 == 0 ? 66 : 42, e), i == 6 ? DR_16 * 2 - 30 : 240);
+        dr_hit(k, at, 0, DRUM_KICK, dr_vel(108, e));
+        dr_hit(k, at, 3, DRUM_KICK, dr_vel(84, e));
+        if (e >= 0.4) dr_hit(k, at, 6, DRUM_KICK, dr_vel(80, e));
+        dr_hit(k, at, 10, DRUM_KICK, dr_vel(96, e));
+        if (busy) dr_hit(k, at, r1 < 0.5 ? 13 : 15, DRUM_KICK, dr_vel(78, e));
+        dr_back(k, at, 4, e);
+        dr_back(k, at, 12, e);
+        dr_ghosts(k, at, bar, n16, e, 0.9);
+    } else if (style == GROOVE_SHUFFLE) {
+        /* twelve triplet eighths: the hand on each beat and its last third */
+        for (int j = 0; j < 12; j++) {
+            float s = j * 4.0 / 3.0;
+            if (j % 3 == 1) { if (busy && dr_rnd(k, bar, 90 + j) < 0.3) dr_hit(k, at, s, DRUM_SNARE, 24); continue; }
+            int acc = j % 3 == 0 ? (j % 6 == 0 ? 90 : 82) : 58;
+            dr_hit(k, at, s, e >= 0.82 ? DRUM_RIDE : DRUM_HAT, dr_vel(acc, e));
+        }
+        dr_hit(k, at, 0, DRUM_KICK, dr_vel(104, e));
+        dr_hit(k, at, 8, DRUM_KICK, dr_vel(96, e));
+        if (e >= 0.45) dr_hit(k, at, 20.0 / 3.0, DRUM_KICK, dr_vel(78, e));   /* the last third of beat 2 */
+        if (busy) dr_hit(k, at, 44.0 / 3.0, DRUM_KICK, dr_vel(74, e));
+        dr_back(k, at, 4, e);
+        dr_back(k, at, 12, e);
+    } else if (style == GROOVE_MOTORIK) {
+        for (int i = 0; i < n16; i += 2) dr_hit(k, at, i, e >= 0.82 ? DRUM_RIDE : DRUM_HAT, dr_vel(i % 4 == 0 ? 80 : 72, e));
+        if (busy) for (int i = 1; i < n16; i += 2) dr_hit(k, at, i, DRUM_HAT, dr_vel(50, e));
+        dr_hit(k, at, 0, DRUM_KICK, dr_vel(104, e));
+        dr_hit(k, at, 6, DRUM_KICK, dr_vel(92, e));
+        dr_hit(k, at, 8, DRUM_KICK, dr_vel(100, e));
+        if (e >= 0.5) dr_hit(k, at, 14, DRUM_KICK, dr_vel(84, e));
+        dr_back(k, at, 4, e);
+        dr_back(k, at, 12, e);
+    } else if (style == GROOVE_SIX_EIGHT) {
+        for (int i = 0; i < n16; i += busy ? 1 : 2) dr_hit(k, at, i, e >= 0.82 ? DRUM_RIDE : DRUM_HAT, dr_vel(i == 0 || i == 6 ? 88 : i % 2 ? 44 : 62, e));
+        dr_hit(k, at, 0, DRUM_KICK, dr_vel(106, e));
+        if (e >= 0.4) dr_hit(k, at, 4, DRUM_KICK, dr_vel(80, e));
+        if (busy) dr_hit(k, at, 10, DRUM_KICK, dr_vel(84, e));
+        dr_back(k, at, 6, e);
+        dr_ghosts(k, at, bar, n16, e, 0.3);
+    } else {                                                  /* GROOVE_POLY */
+        int base = bar * n16;
+        for (int i = 0; i < n16; i++) {
+            if ((base + i) % 3 == 0) dr_hit(k, at, i, DRUM_BELL, dr_vel((base + i) % 12 == 0 ? 76 : 58 + (int)(6 * dr_rnd(k, bar, i)), e));
+            if (i % 4 == 2) dr_hit(k, at, i, DRUM_PEDAL, dr_vel(50, e));
+        }
+        dr_hit(k, at, 0, DRUM_KICK, dr_vel(104, e));
+        dr_hit(k, at, 6, DRUM_KICK, dr_vel(80, e));
+        dr_hit(k, at, 8, DRUM_KICK, dr_vel(94, e));
+        dr_hit(k, at, 11, DRUM_KICK, dr_vel(bar % 4 == 3 ? 86 : 72, e));
+        int piece = e < 0.55 ? DRUM_XSTICK : e >= 0.9 ? DRUM_RIM : DRUM_SNARE;
+        dr_hit(k, at, 4, piece, dr_vel(96, e));
+        dr_hit(k, at, 12, piece, dr_vel(100, e));
+        dr_ghosts(k, at, bar, n16, e, 0.35);
+    }
+}
+
+/* A fill from sixteenth `from` to the end of the bar: a few snare notes
+ * when it's quiet, snare into toms, then all the toms down the kit with
+ * the kick under it as it gets wilder. */
+void drum_fill(drumkit *k, uint32_t at, int from, float e, int bar = 0, int style = GROOVE_ROCK) {
+    int n16 = (int)(groove_bar(style) / DR_16);
+    int n = n16 - from;
+    if (n <= 0) return;
+    float r = dr_rnd(k, bar, 5);
+    if (e < 0.35) {                                           /* eighths on the snare, rising */
+        for (int i = from; i < n16; i += 2) dr_hit(k, at, i, DRUM_SNARE, dr_vel(56 + 40 * (i - from) / n, e));
+        return;
+    }
+    const int down[6] = { DRUM_HTOM, DRUM_HTOM, DRUM_LTOM, DRUM_LTOM, DRUM_FLOOR, DRUM_FLOOR };
+    for (int i = 0; i < n; i++) {
+        int s = from + i;
+        float x = i / (float)n;
+        int piece;
+        if (e < 0.6) piece = x < 0.5 ? DRUM_SNARE : down[2 + (int)(4 * (x - 0.5) * 2) % 4];
+        else if (r < 0.33) piece = down[(int)(6 * x)];                       /* straight down the toms */
+        else if (r < 0.66) piece = i % 2 == 0 ? DRUM_SNARE : down[(int)(6 * x)];   /* snare and toms, turn about */
+        else piece = i % 4 == 3 ? DRUM_FLOOR : i % 4 == 2 ? DRUM_LTOM : DRUM_SNARE;  /* the hands in fours */
+        int v = dr_vel(78 + 34 * x, e);
+        if (e >= 0.85 && i % 4 == 0 && dr_rnd(k, bar, 60 + i) < 0.5)        /* a flam: the other stick a hair before */
+            dr_hit(k, at, s - 0.12, piece, v - 30);
+        dr_hit(k, at, s, piece, v);
+        if (e >= 0.7 && i % 4 == 0) dr_hit(k, at, s, DRUM_KICK, dr_vel(96, e));
+    }
+}
+
+/* A snare roll over `bars` bars, faster as it goes (eighths, sixteenths,
+ * thirty-seconds) and louder, from energy `from` to `to`: the build into
+ * a drop. The kick keeps four on the floor under it when `floor`. */
+void drum_build(drumkit *k, uint32_t at, int bars, float from = 0.3, float to = 1, bool floor = true, int style = GROOVE_ROCK) {
+    uint32_t bl = groove_bar(style);
+    int n16 = (int)(bl / DR_16);
+    for (int b = 0; b < bars; b++) {
+        uint32_t a = at + (uint32_t)b * bl;
+        for (int i = 0; i < n16 * 2; i++) {
+            float x = (b * n16 * 2 + i) / (float)(bars * n16 * 2);           /* 0..1 through the build */
+            int step = x < 0.4 ? 4 : x < 0.75 ? 2 : 1;                       /* in thirty-seconds */
+            if (i % step) continue;
+            float e = from + (to - from) * x;
+            dr_hit(k, a, i * 0.5, DRUM_SNARE, dr_vel(52 + 60 * x, e));
+        }
+        if (floor) for (int i = 0; i < n16; i += 4) dr_hit(k, a, i, DRUM_KICK, dr_vel(100, from + (to - from) * b / bars));
+    }
+}
+
+/* the band stops: everything on 1, the cymbal grabbed, then silence */
+void drum_stop(drumkit *k, uint32_t at, float e = 0.8) {
+    dr_hit(k, at, 0, DRUM_KICK, dr_vel(118, e));
+    dr_hit(k, at, 0, DRUM_CRASH, dr_vel(116, e), DR_16 * 2);
+    dr_hit(k, at, 0, DRUM_SNARE, dr_vel(110, e));
+}
+
+/* a crash on the downbeat (it rings `len`, then the hand grabs it) */
+void drum_crash(drumkit *k, uint32_t at, float e = 0.8, uint32_t len = 2 * 960) {
+    dr_hit(k, at, 0, DRUM_CRASH, dr_vel(116, e), len);
+    dr_hit(k, at, 0, DRUM_KICK, dr_vel(112, e));
+}
+
+/* `bars` bars of a groove, the energy going from `from` to `to`, ending
+ * as asked (END_FILL: a fill as long as the energy is high, a beat to a
+ * whole bar). A crash opens it when it starts loud (`crash`), and comes
+ * round every 4 bars when it's wide open. Gives back where it ends. */
+uint32_t drum_section(drumkit *k, uint32_t at, int bars, int style, float from, float to, int ending = END_FILL, bool crash = true, int first_bar = 0) {
+    uint32_t bl = groove_bar(style);
+    int n16 = (int)(bl / DR_16);
+    for (int b = 0; b < bars; b++) {
+        float e = bars > 1 ? from + (to - from) * b / (bars - 1) : from;
+        uint32_t a = at + (uint32_t)b * bl;
+        int bar = first_bar + b;
+        bool last = b == bars - 1;
+        if ((b == 0 && crash && from >= 0.45) || (b > 0 && b % 4 == 0 && e >= 0.85)) drum_crash(k, a, e);
+        if (last && ending == END_STOP) { drum_stop(k, a, e); continue; }
+        if (last && ending == END_BUILD) { drum_build(k, a, 1, e, 1, style == GROOVE_DANCE || style == GROOVE_TRANCE, style); continue; }
+        if (last && ending == END_FILL && e >= 0.1) {
+            int beats = e < 0.5 ? 1 : e < 0.8 ? 2 : 4;
+            int from16 = n16 - beats * (style == GROOVE_SIX_EIGHT ? 3 : 4);
+            groove(k, a, style, e, bar, from16);              /* the groove up to the fill */
+            drum_fill(k, a, from16, e, bar, style);
+            continue;
+        }
+        groove(k, a, style, e, bar);
+    }
+    return at + (uint32_t)bars * bl;
+}
+
+/* The drummer follows the song's energy, one value a bar (0..1): the
+ * grooves at it, and what a drummer does where it changes: a fill in the
+ * bar before it rises (as wild as where it's going), a crash where it
+ * arrives, a snare build into a big jump from quiet, a stop before it
+ * drops away, a small fill closing every 8 bars when it holds. */
+uint32_t drums_follow(drumkit *k, uint32_t at, int style, float *energy, int bars, int first_bar = 0) {
+    uint32_t bl = groove_bar(style);
+    int n16 = (int)(bl / DR_16);
+    int beat = style == GROOVE_SIX_EIGHT ? 3 : 4;
+    for (int b = 0; b < bars; b++) {
+        float e = energy[b];
+        float prev = b > 0 ? energy[b - 1] : 0;
+        float next = b + 1 < bars ? energy[b + 1] : e;
+        uint32_t a = at + (uint32_t)b * bl;
+        int bar = first_bar + b;
+        if (prev - e >= 0.35 && prev >= 0.5 && e < 0.2) {       /* loud into quiet: the band stops on 1 */
+            drum_stop(k, a, prev);
+            continue;
+        }
+        if (e >= 0.45 && (e - prev >= 0.15 || (b % 8 == 0 && b > 0 && e >= 0.85))) drum_crash(k, a, e);
+        if (next - e >= 0.35 && e < 0.45) {                    /* quiet into loud: a build */
+            drum_build(k, a, 1, e < 0.2 ? 0.2 : e, next, style == GROOVE_DANCE || style == GROOVE_TRANCE, style);
+        } else if (next - e >= 0.12) {                         /* rising: a fill into it, as wild as where it goes */
+            int from16 = n16 - (next < 0.5 ? 1 : next < 0.8 ? 2 : 4) * beat;
+            groove(k, a, style, e, bar, from16);
+            drum_fill(k, a, from16, next, bar, style);
+        } else if (b % 8 == 7 && e >= 0.3 && next >= e - 0.1) {  /* a phrase closing */
+            groove(k, a, style, e, bar, n16 - beat);
+            drum_fill(k, a, n16 - beat, e, bar, style);
+        } else {
+            groove(k, a, style, e, bar);
+        }
+    }
+    return at + (uint32_t)bars * bl;
 }

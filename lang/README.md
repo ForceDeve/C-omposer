@@ -106,6 +106,26 @@ Each string is a string, not a pitch. `gauge(&g, GAUGE_ELECTRIC_10)` (also `_9`,
 
 **Drums** (`#include <drums>`): a physically modelled kit, no samples, no drum machine. `drumkit k = drumkit_new(length)`, then `strike(&k, at, DRUM_SNARE, vel)` for each hit, and `drums_mix(&k)` for the kit miked and mixed (each drum its own EQ, a compressed bus, a crushed parallel copy, a small room). The heads are membranes (their inharmonic modes, the pitch dropping as the head relaxes), the snare's wires rattle with the bottom head (a ghost note is mostly wires), the cymbals are a few dozen metal resonances struck by the stick, the hi-hat chokes when the foot closes it, and a ride stroke takes over the ring of the one before. The drummer plays like one: hats a hair ahead, the snare laid back, a few ms and a few steps of velocity of variation; `k.machine = true` quantizes. Pieces: `DRUM_KICK SNARE XSTICK RIM HTOM LTOM FLOOR HAT PEDAL OPEN RIDE BELL CRASH` (General MIDI numbers); an open hat or a crash rings as long as its note, then is closed or grabbed. `demo/halogen.cm7` is a song played on it.
 
+**The drummer** (also `<drums>`): say what the drums should do instead of writing each hit. Everything is played at an *energy* 0..1. At 0 they're silent. Around 0.1 it's a pulse (the foot, a kick, a rim). Up to about 0.4 the groove is held back (a cross-stick, closed hats). Ghost notes and extra kicks come in through 0.7. From about 0.85 it's wide open: the ride or open hats, rimshots, flams in the fills.
+- `groove(&k, at, GROOVE_ROCK, 0.6, bar)` plays a bar.
+- `drum_section(&k, at, bars, style, from, to, END_FILL)` plays bars with the energy ramping and an ending:
+  - `END_FILL`: a fill a beat to a bar long, as wild as the energy;
+  - `END_BUILD`: a snare roll speeding up into a drop;
+  - `END_STOP`: the band stops on 1;
+  - `END_NONE`.
+  It crashes in when it starts loud and gives back where it ends, so sections chain.
+- `drums_follow(&k, at, style, energy, bars)` takes one energy value a bar and decides the rest the way a drummer would:
+  - a fill in the bar before the energy rises;
+  - a crash where it arrives;
+  - a build when it jumps from quiet;
+  - a stop when it falls away;
+  - a small fill closing each 8 bars.
+- The grooves: `GROOVE_ROCK HALFTIME DANCE TRANCE BREAKBEAT FUNK SHUFFLE MOTORIK SIX_EIGHT POLY` (POLY is Halogen's bell in threes).
+- On their own: `drum_fill`, `drum_build`, `drum_stop`, `drum_crash`.
+- The kit's feel: `k.loose` (1 human, 0.5 tight, 2 sloppy), `k.swing` (0 straight .. 1 the off sixteenths a triplet late) and `k.seed` (another take: other ghost notes and fills; the same seed always plays the same).
+
+`demo/drummer.cm7` plays each groove rising from 0.2 to 1, a song's arc as sections, and the same arc from an energy curve.
+
 The acoustic and the classical ring as long as a real guitar: measured against a recording of a steel-string's open strings (Wikimedia Commons, CC BY-SA), whose notes hold about 7 s and whose G holds as long as its low E. They used to die in about 2 s, the treble fastest, and a pluck that dies that fast is a harpsichord's "plink". The banjo is heard through its head (its honk around 500 Hz-1 kHz) more than straight off the strings, and the head takes the pluck's energy faster; measured against a recorded banjo, it was 8-12 dB too bright above 2 kHz. `fingerpick()` and `roll()` play with a hand: the thumb a little heavier and a hair early, the ring finger the weakest and a hair late, the first note and the beats leaning and the off-beats lighter, and the hand's intensity swelling and ebbing slowly over the bars.
 
 The amp's head is the rig's noise (hiss and mains hum before the preamp, so gain lifts it between notes: `amp_noise(amount, hum_hz)`, 1 by default, 0 for digital silence), two tube stages, and a power stage whose supply sags when you dig in (the attack squashes, the note blooms as it recovers), whose output tubes shift their bias on big chords, and whose transformer rounds the lows (`amp_power(0..1)`, 1 by default; 0 is the old two-stage head). A pick pushes the string aside for a millisecond or three, quicker the harder, before it snaps off, and the pickup hears the push: through gain, the front of every note (`pick_attack(&g, amount)`, 0.6 on an electric). `squeal(&g, di, amount, hz)`, after `perform` and before the amp, is feedback that sings like a lead: it reads the notes the guitar holds, and over each chord one of the chord's own harmonics blooms out of the ringing strings (the strum chokes it, the ring lets it swell) and sings with a hand's vibrato, then jumps to a harmonic of the next chord, as if someone were playing it (over E, G#m, Amaj7, Am6 it sings B, D#, E, E). `overtone_feedback(&g, di, amount, hz)` is the other kind: many overtones of the open strings at once, a glassy, shifting cluster that swells in the gaps. A pick's push before it lets go goes straight to the pickup, so the note itself (its beating, its warble) is the same with or without it. The amp's sag follows the playing over tens and hundreds of milliseconds, too slowly to iron out a held note's own beating. `fret_lines.cm7` has an A/B for each (`ab_power_*`, `ab_noise_*`, `ab_pick_*`, `ab_lead_*`), `squeal_demo` and `overtone_demo`.
