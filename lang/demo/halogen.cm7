@@ -313,7 +313,9 @@ stereo cymbal_voice(voice v) {
     float k = 1 - exp(-2 * PI * (hat ? 2500 : 300) / rate);
     st.hp_l += k * (l - st.hp_l);
     st.hp_r += k * (r - st.hp_r);
-    float lvl = hat ? 0.22 : p == CRASH_N ? 0.12 : p == BELL_N ? 0.09 : 0.1;
+    /* (the bell: its low modes hit hard ring ~34 dB over the rest; measured, set to sit
+     * ~12 dB under the ringing guitar) */
+    float lvl = hat ? 0.22 : p == CRASH_N ? 0.12 : p == BELL_N ? 0.009 : 0.1;
     return stereo_of(lvl * (l - st.hp_l), lvl * (r - st.hp_r));
 }
 
@@ -477,7 +479,7 @@ sound kit_mix(void) {
     sn = fx_eq(fx_eq(sn, EQ_HIGHPASS, 90, 0, 0.7), EQ_PEAK, 240, 2, 1.0);
     sound tm = sound_pan(sound_gain(synth(tom_voice, p_toms), -7), -0.15);
     tm = fx_eq(tm, EQ_HIGHPASS, 55, 0, 0.7);
-    sound cy = sound_gain(synth(cymbal_voice, p_cym), -20);
+    sound cy = sound_gain(synth(cymbal_voice, p_cym), -34);
     cy = fx_eq(cy, EQ_HIGHPASS, 280, 0, 0.7);
     sound kit = mix(mix(k, sn), mix(tm, cy));
     sound glued = fx_compress(kit, -18, 3, 12, 120, 3);
