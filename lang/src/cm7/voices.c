@@ -299,6 +299,7 @@ static void swap(const vcap *k, unsigned char *mine)
         size_t size = (size_t)k->p->gtype[k->idx[i]]->size;
         for (size_t o = 0; o < size; o += sizeof tmp) {
             size_t c = size - o < sizeof tmp ? size - o : sizeof tmp;
+            if (!memcmp(live + o, own + o, c)) continue;      /* the same bytes: swapping them changes nothing */
             memcpy(tmp, live + o, c);
             memcpy(live + o, own + o, c);
             memcpy(own + o, tmp, c);

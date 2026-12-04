@@ -2294,9 +2294,13 @@ static void compile_func(C *c, Func *f)
     f->simple = simple;
     {   /* the same, giving back a plain struct */
         Type *rt = type_unconst(f->sig->ret);
-        bool ok = f->n_ref == 0 && !nprologue && (rt->k == T_STRUCT || rt->k == T_DURATION) && !rt->has_refs && !rt->has_fns;
+        bool ok = !nprologue && (rt->k == T_STRUCT || rt->k == T_DURATION) && !rt->has_refs && !rt->has_fns;
         for (int i = 0; i < f->sig->n; i++) if (f->pkind[i] == 2) ok = false;
-        f->agg_simple = ok;
+        f->agg_simple = ok && f->n_ref == 0;
+        f->agg_simple_refs = ok;
+        bool s2 = !nprologue && (type_is_num(f->sig->ret) || f->sig->ret->k == T_VOID);
+        for (int i = 0; i < f->sig->n; i++) if (f->pkind[i] == 2) s2 = false;
+        f->simple_refs = s2;
     }
     free(c->boxed);
     free(c->keeps);
@@ -2498,8 +2502,10 @@ static void add_unit(Program *p, Unit **units, int *n, const char *text, const c
      * while this file is parsed (the parser tells types from names) */
     Tokens *tk = &(*units)[idx].toks;
     int depth_b = 0;
-    for (int i = 0; i < tk->n; i++) {
-        tk = &(*units)[idx].toks;                 /* add_unit below moves *units */
+    /* add_unit below moves *units (realloc): tk is found again each time,
+     * the loop's test included (it read freed memory, and an #include
+     * after one that includes others was sometimes never seen) */
+    for (int i = 0; tk = &(*units)[idx].toks, i < tk->n; i++) {
         Token *t = &tk->v[i];
         if (t->k == TK_PUNCT && (t->id == '{' || t->id == '(')) { depth_b++; continue; }
         if (t->k == TK_PUNCT && (t->id == '}' || t->id == ')')) { depth_b--; continue; }

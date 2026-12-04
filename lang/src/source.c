@@ -577,6 +577,9 @@ int src_scan_functions(const char *text, src_function *out, int max)
             for (int k = 0; k < f.n_params && k < SRC_MAX_PARAMS; k++)
                 if (f.params[k] == PARAM_VOICE) all_known = false;
             f.playable = all_known && f.n_params <= SRC_MAX_PARAMS;
+            /* a function giving back a number, a pointer, a struct ... makes
+             * no sound of its own: no play button that would do nothing */
+            if (f.ret == RET_OTHER && strcmp(f.name, "main")) f.playable = false;   /* main: the song, whatever it gives back */
         }
 
         /* body: find the closing brace */

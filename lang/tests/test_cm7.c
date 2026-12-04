@@ -973,6 +973,64 @@ static void test_pedals(void)
     cm7_free(p);
 }
 
+
+/* <drums>: the kit does what a kit does */
+static void test_drums(void)
+{
+    const char *src =
+        "#include <drums>\n"
+        "sound one(int piece, int vel, float len_beats) { tempo(60bpm); drumkit k = drumkit_new(4b); k.machine = true;\n"
+        "    strike(&k, 0, piece, vel, (uint32_t)(len_beats * 960)); return drums_mix(&k); }\n"
+        "sound kick(void) { return one(DRUM_KICK, 100, 0.25); }\n"
+        "sound ghost(void) { return one(DRUM_SNARE, 25, 0.25); }\n"
+        "sound hard(void) { return one(DRUM_SNARE, 120, 0.25); }\n"
+        "sound open_short(void) { return one(DRUM_OPEN, 100, 0.25); }\n"
+        "sound open_long(void) { return one(DRUM_OPEN, 100, 2); }\n"
+        "sound all(void) { tempo(120bpm); drumkit k = drumkit_new(4b);\n"
+        "    const int pieces[13] = { DRUM_KICK, DRUM_XSTICK, DRUM_SNARE, DRUM_RIM, DRUM_FLOOR, DRUM_LTOM, DRUM_HTOM, DRUM_HAT, DRUM_PEDAL, DRUM_OPEN, DRUM_CRASH, DRUM_RIDE, DRUM_BELL };\n"
+        "    for (int i = 0; i < 13; i++) strike(&k, i * 240, pieces[i], 127); return drums_mix(&k); }\n"
+        "int exact(void) { tempo(60bpm); drumkit k = drumkit_new(4b); k.machine = true; strike(&k, 960, DRUM_SNARE, 90); return (int)k.snare.events[0].start; }\n"
+        "int human(void) { tempo(60bpm); drumkit k = drumkit_new(4b); strike(&k, 960, DRUM_SNARE, 90); return (int)k.snare.events[0].start; }\n";
+    cm7_program *p = cm7_compile(src, "drums.cm7");
+    CHECK(cm7_ok(p), "drums program: %s", cm7_errors(p));
+    if (!cm7_ok(p)) { cm7_free(p); return; }
+    uint32_t R = audio.rate;
+    sound a, b;
+    if (cm7_render(p, "kick", &a)) {
+        double c = peak_cents(&a, R / 12, R / 4, 52);
+        CHECK(fabs(c) < 30, "the kick rings at its 52 Hz once the beater's glide is over: %+.0f cents", c);
+        sound_free(&a);
+    } else CHECK(0, "render kick: %s", cm7_last_error(p));
+    if (cm7_render(p, "ghost", &a) && cm7_render(p, "hard", &b)) {
+        /* the wires (3-8 kHz) against the head (150-400 Hz), in the first 60 ms */
+        double w[2], h[2];
+        for (int k = 0; k < 2; k++) {
+            double ew = 0, eh = 0;
+            for (double f = 3000; f <= 8000; f += 250) { double v = level_at(k ? &b : &a, 0, R / 16, f); ew += v * v; }
+            for (double f = 150; f <= 400; f += 25) { double v = level_at(k ? &b : &a, 0, R / 16, f); eh += v * v; }
+            w[k] = ew; h[k] = eh;
+        }
+        double d = 10 * log10(w[0] / h[0]) - 10 * log10(w[1] / h[1]);
+        CHECK(d > 3, "a ghost note is more wires than a hard hit: %+.1f dB", d);
+        sound_free(&a); sound_free(&b);
+    } else CHECK(0, "render snares: %s", cm7_last_error(p));
+    if (cm7_render(p, "open_short", &a) && cm7_render(p, "open_long", &b)) {
+        double d = rms_db(&b, 0.5, 0.8) - rms_db(&a, 0.5, 0.8);
+        CHECK(d > 15, "an open hat chokes when the foot closes it: %.1f dB less after", d);
+        sound_free(&a); sound_free(&b);
+    } else CHECK(0, "render hats: %s", cm7_last_error(p));
+    if (cm7_render(p, "all", &a)) {
+        CHECK(finite_sound(&a), "every piece of the kit stays finite and sane");
+        sound_free(&a);
+    } else CHECK(0, "render the kit: %s", cm7_last_error(p));
+    num(src, "exact", 960, "a machine drummer hits exactly where written");
+    double got = NAN;
+    if (cm7_call_number(p, "human", &got))
+        CHECK(got > 960 && got < 960 + 0.012 * 960, "a drummer's snare lands laid back, a few ms late: %+.1f ms", (got - 960) / 960 * 1000);
+    else CHECK(0, "human: %s", cm7_last_error(p));
+    cm7_free(p);
+}
+
 /* GTK puts the editor in the user's locale; Romanian writes 0,5 */
 static void test_locale(void)
 {
@@ -998,6 +1056,7 @@ int main(void)
     test_effects();
     test_guitar();
     test_pedals();
+    test_drums();
     test_humanize();
     test_convolve();
     test_modal();

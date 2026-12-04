@@ -216,7 +216,7 @@ typedef struct {
 } gt_pol;
 
 /* fret noise: a fingertip moving along the string (a squeak on a wound one) */
-typedef struct { float amt, f, lvl, target, low, band; } gt_sq;
+typedef struct { float amt, f, lvl, target, low, band, out; } gt_sq;   /* out: the last sample */
 
 typedef struct {
     bool  ready;
@@ -435,32 +435,35 @@ gt_string_st gt_setup(voice v, int kind) {
 
 /* Fret noise: noise through a narrow resonance at the rate the fingertip
  * crosses the winding (faster: higher), plain strings a breath of it */
-float gt_squeak(gt_sq *q, float rate) {
-    q->lvl += (q->target - q->lvl) * 0.004;
-    if (q->lvl < 1e-5) return 0;
-    float f = 2 * sin(GT_PI * (q->f < 0.2 * rate ? q->f : 0.2 * rate) / rate);
-    float hi = noise() - q->low - 0.12 * q->band;
-    q->band += f * hi;
-    q->low += f * q->band;
-    return 0.12 * q->band * q->lvl;                          /* (the resonance gains 1/0.12) */
+/* the squeak a sample on: the state after it, the sample in .out (by value:
+ * no pointer to a local, so the string's voice needs no boxes) */
+gt_sq gt_squeak_next(gt_sq q, float rate) {
+    q.lvl += (q.target - q.lvl) * 0.004;
+    if (q.lvl < 1e-5) { q.out = 0; return q; }
+    float f = 2 * sin(GT_PI * (q.f < 0.2 * rate ? q.f : 0.2 * rate) / rate);
+    float hi = noise() - q.low - 0.12 * q.band;
+    q.band += f * hi;
+    q.low += f * q.band;
+    q.out = 0.12 * q.band * q.lvl;                           /* (the resonance gains 1/0.12) */
+    return q;
 }
 
 /* where the note's pitch is at t (semitones from its start, cents of vibrato) */
-float gt_ratio(gt_note *n, float t) {
+float gt_ratio(gt_note n, float t) {
     float semis = 0, prev = 0;
-    for (int i = 0; i < n->nmoves; i++) {
-        float x = n->move[i].time > 0 ? (t - n->move[i].at) / n->move[i].time : (t >= n->move[i].at ? 1 : 0);
-        float d = n->move[i].semis - prev;
-        if (n->move[i].frets && x > 0 && x < 1) {          /* a slide: the finger bumps over each fret */
+    for (int i = 0; i < n.nmoves; i++) {
+        float x = n.move[i].time > 0 ? (t - n.move[i].at) / n.move[i].time : (t >= n.move[i].at ? 1 : 0);
+        float d = n.move[i].semis - prev;
+        if (n.move[i].frets && x > 0 && x < 1) {          /* a slide: the finger bumps over each fret */
             float y = fabs(d) * x, k = floor(y);
             semis += (d < 0 ? -1 : 1) * (k + gt_smooth((y - k) * 3));
         } else semis += d * gt_smooth(x);
-        prev = n->move[i].semis;
+        prev = n.move[i].semis;
     }
     float cents = 0;
-    if (n->vibrato != 0) {
+    if (n.vibrato != 0) {
         float on = gt_smooth((t - 0.3) / 0.4);
-        cents = n->vibrato * on * (0.5 + 0.5 * sin(2 * GT_PI * 5.6 * t));
+        cents = n.vibrato * on * (0.5 + 0.5 * sin(2 * GT_PI * 5.6 * t));
     }
     return exp2(semis / 12 + cents / 1200);
 }
@@ -479,7 +482,8 @@ stereo gt_string(voice v, int kind) {
         gt_sq q = st.sq;
         q.target = q.amt * sin(GT_PI * x) * sin(GT_PI * x);
         q.f = (900 + 2600 * sin(GT_PI * x)) * (0.85 + 0.3 * gt_rand(v, 7));
-        float sq = gt_squeak(&q, rate);
+        q = gt_squeak_next(q, rate);
+        float sq = q.out;
         st.sq = q;
         return stereo_of(sq, 0.3 * sq);
     }
@@ -488,7 +492,7 @@ stereo gt_string(voice v, int kind) {
     if (st.ctrl == 0) {
         gt_note n = gt_tab[v->id < GT_MAX ? v->id : 0];
         float tn = t + GT_CTRL / rate;
-        float r = n.nmoves > 0 || n.vibrato != 0 ? gt_ratio(&n, tn) : 1;
+        float r = n.nmoves > 0 || n.vibrato != 0 ? gt_ratio(n, tn) : 1;
         st.glide *= st.glide_k;
         float target = st.period0 / (r * (1 + st.glide));
         if (st.lifted == 1 && t < st.cut_at) target = st.per_open;   /* the finger is off the fret: the open string, still touched */
@@ -602,11 +606,11 @@ stereo gt_string(voice v, int kind) {
         for (int i = 0; i < st.npu; i++)
             out += st.pu_g[i] * ((ya + 0.4 * yb) - tap(da, st.pu_at[i] * st.per / rate));
         out += 0.3 * rattle + held;
-        if (st.sq.amt > 0) { gt_sq q = st.sq; out += gt_squeak(&q, rate); st.sq = q; }
+        if (st.sq.amt > 0) { st.sq = gt_squeak_next(st.sq, rate); out += st.sq.out; }
         return stereo_of(out, 0);
     }
     float sq = 0;
-    if (st.sq.amt > 0) { gt_sq q = st.sq; sq = gt_squeak(&q, rate); st.sq = q; }
+    if (st.sq.amt > 0) { st.sq = gt_squeak_next(st.sq, rate); sq = st.sq.out; }
     return stereo_of(0.5 * (ya + st.mix_b * yb) + sq + held, 0.5 * air + 0.5 * rattle + 0.3 * sq);
 }
 

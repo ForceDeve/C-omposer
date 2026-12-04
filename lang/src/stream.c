@@ -258,12 +258,13 @@ static void *pool_main(void *arg)
     return NULL;
 }
 
-/* Threads that render, counting the one that asks for the sound. Two by
- * default, whatever the machine has: a song plays on a 15-year-old dual
- * core, and leaves the rest of a newer machine to everything else running.
- * Set before the first render (cm7 --threads, CM7_THREADS) to use more.
- * Live play bursts above it for a moment (audio_render_burst). */
-static int render_threads = 2;
+/* Threads that render, counting the one that asks for the sound: every
+ * core the machine has, by default (0). They run at a lower priority than
+ * the rest of the program (audio_render_thread_priority), so an editor
+ * drawing, or anything else running, still comes first: a heavy song takes
+ * what is free, not what is needed elsewhere. Set before the first render
+ * (cm7 --threads, CM7_THREADS) to use fewer. */
+static int render_threads = 0;
 
 void audio_set_render_threads(int n)
 {
@@ -296,6 +297,7 @@ static void pool_start(void)
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     if (cpus < 1) cpus = 1;
     if (cpus > 64) cpus = 64;
+    if (n <= 0) n = cpus;
     pool.base = (int)n - 1;                          /* the reader's thread works too */
     pool.max = (int)cpus - 1 > pool.base ? (int)cpus - 1 : pool.base;
     pthread_mutex_lock(&pool.m);

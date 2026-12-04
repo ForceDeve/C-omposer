@@ -76,6 +76,11 @@ int main(void)
               "tune: '}' in a string, and //vizzz isn't //viz");
         CHECK(!strcmp(f[6].name, "main") && f[6].ret == RET_OTHER && f[6].playable, "main");
     }
+    {   /* a function giving back a number makes no sound: no play button */
+        src_function g[4];
+        int m = src_scan_functions("float gain(void) { return 0.5; }\nint tempo() { return 120; }\n", g, 4);
+        CHECK(m == 2 && !g[0].playable && !g[1].playable, "number-returning helpers aren't playable");
+    }
 
     /* //midi next to //viz, in any order */
     {

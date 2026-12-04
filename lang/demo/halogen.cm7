@@ -1,0 +1,739 @@
+#include <guitar>
+#include <drums>
+
+/*
+ * Halogen — art rock, E minor, 84 bpm.
+ *
+ * Where a singer would be there is a lead guitar on its bridge pickup,
+ * played the way a voice phrases: almost no note is just picked. They are
+ * bent up into, slid into, leaned on with a slow vibrato that only goes
+ * sharp, and let down again (a release bend: the sigh).
+ *
+ * The harmony keeps the key and keeps undercutting it:
+ *   verse    Em(add9)  G/D  Cmaj7#11  Fmaj7#11        the Lydian bII: the
+ *            open B and E strings ring on through the F chord, its #11 and
+ *            major 7th, a semitone over the E that was home a bar ago
+ *   chorus   G  D/F#  Ebmaj7  Cm6                     the relative major,
+ *            then the floor drops: bVI, the minor iv, the melody holding D
+ *            (the maj7 of Eb) across the drop
+ *   7/8      one Em(add9) shape on the top strings over a bass sliding down
+ *            by semitones, E to Bb: the same three notes turn from home into
+ *            Cmaj7#11 and then into something with no name
+ *   climax   the chorus, heavier, then Em and Fmaj7#11 grinding a semitone
+ *            apart, the lead's screech singing over them
+ *   outro    the start again, the drums gone mechanical and caught on
+ *            themselves, ending on the F chord, not home
+ *
+ * The drums are <drums>' kit (they were first built here), not samples or a drum machine: heads
+ * (a membrane's inharmonic modes, struck, the pitch dropping as the head
+ * relaxes), snare wires, cymbals as a few dozen metal resonances excited
+ * by the stick, a hi-hat that chokes when the foot closes it. The groove
+ * is hypnotic on purpose: the ride bell plays every third sixteenth, a
+ * figure that comes round to the downbeat only every three bars, against
+ * a kick and cross-stick that repeat every bar. The ear keeps losing and
+ * finding the bar line.
+ *
+ *   ▶ main      the song
+ *   ▶ kit       the drums alone, one groove of each section
+ */
+
+#define PI 3.14159265358979
+
+/* ------------------------------------------------------------------ */
+/*  The form                                                           */
+/* ------------------------------------------------------------------ */
+
+#define S_INTRO   0
+#define S_VERSE1  1
+#define S_CHORUS1 2
+#define S_SEVEN   3
+#define S_VERSE2  4
+#define S_CHORUS2 5
+#define S_CLIMAX  6
+#define S_OUTRO   7
+#define NSEC      8
+#define NBARS     76
+
+const int SEC_BARS[NSEC] = { 8, 16, 8, 8, 8, 8, 12, 8 };
+
+int      SEC[NBARS];          /* which section a bar is in */
+int      IN[NBARS];           /* the bar within its section */
+int      N16[NBARS];          /* sixteenths in the bar: 16, or 14 in 7/8 */
+uint32_t AT[NBARS + 1];       /* where each bar starts, ticks */
+int      SIXTEENTHS_BEFORE[NBARS];          /* sixteenths before the bar, from the top */
+string   CH_A[NBARS], CH_B[NBARS];   /* the chord, and the one from beat 3 ("" if none) */
+int      BASS7[NBARS];        /* the 7/8's bass, as a pitch */
+bool     built = false;
+
+const string VERSE[8][2] = { { "Emadd9", "" }, { "G/D", "" }, { "Cmaj7#11", "" }, { "Fmaj7#11", "" },
+                             { "Emadd9", "" }, { "G/D", "" }, { "Cmaj7#11", "" }, { "Amadd9", "Bsus4" } };
+const string CHORUS[8][2] = { { "G", "" }, { "D/F#", "" }, { "Ebmaj7", "" }, { "Cm6", "" },
+                              { "G", "" }, { "D/F#", "" }, { "Ebmaj7", "" }, { "Bsus4", "B7" } };
+const string CLIMAX[12][2] = { { "G", "" }, { "D/F#", "" }, { "Ebmaj7", "" }, { "Cm6", "" },
+                               { "G/B", "" }, { "Bb6", "" }, { "Cmaj7#11", "" }, { "Bsus4", "B7" },
+                               { "Emadd9", "" }, { "Fmaj7#11", "" }, { "Emadd9", "" }, { "Fmaj7#11", "" } };
+const string INTRO[8] = { "Emadd9", "Emadd9", "Cmaj7#11", "Cmaj7#11", "Emadd9", "Emadd9", "Fmaj7#11", "Fmaj7#11" };
+const string OUTRO[8] = { "Emadd9", "Cmaj7#11", "Emadd9", "Cmaj7#11", "Emadd9", "Cmaj7#11", "Fmaj7#11", "Fmaj7#11" };
+/* the 7/8: one shape on top, the bass sliding down under it */
+const string SEVEN[8] = { "Emadd9", "Emadd9", "Em7", "C#m7b5", "Cmaj7#11", "Bsus4", "Bb6", "B7" };
+const int SEVEN_BASS[8] = { 40, 39, 38, 37, 36, 35, 34, 35 };          /* E2 D#2 D2 C#2 C2 B1 Bb1 B1 */
+
+void build(void) {
+    if (built) return;
+    built = true;
+    int bar = 0;
+    AT[0] = 0;
+    int acc16 = 0;
+    for (int s = 0; s < NSEC; s++)
+        for (int i = 0; i < SEC_BARS[s]; i++, bar++) {
+            SEC[bar] = s;
+            IN[bar] = i;
+            N16[bar] = s == S_SEVEN ? 14 : 16;
+            SIXTEENTHS_BEFORE[bar] = acc16;
+            acc16 += N16[bar];
+            AT[bar + 1] = AT[bar] + N16[bar] * 240;
+            CH_B[bar] = "";
+            BASS7[bar] = 0;
+            if (s == S_INTRO) CH_A[bar] = INTRO[i];
+            else if (s == S_VERSE1 || s == S_VERSE2) { CH_A[bar] = VERSE[i % 8][0]; CH_B[bar] = VERSE[i % 8][1]; }
+            else if (s == S_CHORUS1 || s == S_CHORUS2) { CH_A[bar] = CHORUS[i][0]; CH_B[bar] = CHORUS[i][1]; }
+            else if (s == S_SEVEN) { CH_A[bar] = SEVEN[i]; BASS7[bar] = SEVEN_BASS[i]; }
+            else if (s == S_CLIMAX) { CH_A[bar] = CLIMAX[i][0]; CH_B[bar] = CLIMAX[i][1]; }
+            else CH_A[bar] = OUTRO[i];
+        }
+}
+uint32_t beat_ticks(float beats) { return (uint32_t)(beats * 960 + 0.5); }
+/* the chord sounding at a beat of a bar */
+string chord_at(int bar, float beat) { return CH_B[bar][0] && beat >= 2 ? CH_B[bar] : CH_A[bar]; }
+/* the first bar of a section */
+int first_bar(int sec) { int b = 0; for (int s = 0; s < sec; s++) b += SEC_BARS[s]; return b; }
+
+/* -1..1, the same for the same number */
+float hsh(uint32_t x) {
+    x ^= x >> 15; x *= 0x2c1b3c6du; x ^= x >> 12; x *= 0x297a2d39u; x ^= x >> 15;
+    return x / 2147483648.0 - 1.0;
+}
+
+/* ------------------------------------------------------------------ */
+/*  The drummer                                                        */
+/* ------------------------------------------------------------------ */
+
+drumkit KIT;                   /* (KIT.machine: the outro, quantized, every hit the same) */
+
+/* a hit at a sixteenth of a bar (the drummer's feel is <drums>' strike()) */
+void hit(int bar, float sixteenth, int pitch, int vel, uint32_t len = 240) {
+    strike(&KIT, AT[bar] + (uint32_t)(sixteenth * 240), pitch, vel, len);
+}
+/* the cymbal hand's third-sixteenth figure: on the bell, accented as it
+ * comes round, the bar line be damned */
+bool on_three(int bar, int k) { return (SIXTEENTHS_BEFORE[bar] + k) % 3 == 0; }
+int three_vel(int bar, int k, int lo, int hi) { return (SIXTEENTHS_BEFORE[bar] + k) % 12 == 0 ? hi : lo + (int)(6 * hsh(SIXTEENTHS_BEFORE[bar] + k)); }
+
+void tom_fill(int bar, int from16, int vel) {
+    const int order[8] = { DRUM_HTOM, DRUM_HTOM, DRUM_LTOM, DRUM_LTOM, DRUM_LTOM, DRUM_FLOOR, DRUM_FLOOR, DRUM_FLOOR };
+    int n = N16[bar] - from16;
+    for (int i = 0; i < n; i++) hit(bar, from16 + i, order[i * 8 / n], vel - 12 + 18 * i / n);
+}
+
+void drummer(void) {
+    build();
+    KIT = drumkit_new(AT[NBARS] + 4 * 960);
+    for (int bar = 0; bar < NBARS; bar++) {
+        int s = SEC[bar], i = IN[bar], n = N16[bar];
+        bool last = i == SEC_BARS[s] - 1;
+        KIT.machine = s == S_OUTRO;
+        if (s == S_INTRO) {
+            if (i < 4) continue;
+            for (int k = 0; k < 16; k++) {
+                if (on_three(bar, k)) hit(bar, k, DRUM_BELL, three_vel(bar, k, 52, 72));
+                if (k % 4 == 2) hit(bar, k, DRUM_PEDAL, 50);
+            }
+            if (i == 7) for (int k = 8; k < 16; k++) hit(bar, k, DRUM_SNARE, 28 + (k - 8) * 10);
+            if (i >= 6) hit(bar, 0, DRUM_KICK, 80);
+        } else if (s == S_VERSE1 || s == S_VERSE2) {
+            bool second = s == S_VERSE2 || i >= 8;
+            for (int k = 0; k < 16; k++) {
+                bool fill = last && k >= 8;
+                if (on_three(bar, k) && !fill) hit(bar, k, DRUM_BELL, three_vel(bar, k, 54, 76));
+                if (k % 4 == 2 && !fill) hit(bar, k, DRUM_PEDAL, 48);
+            }
+            if (!(last && s == S_VERSE1)) {
+                hit(bar, 0, DRUM_KICK, 100);
+                hit(bar, 6, DRUM_KICK, 78);
+                hit(bar, 8, DRUM_KICK, 92);
+                hit(bar, 11, DRUM_KICK, i % 4 == 3 ? 84 : 70);
+                if (i % 2 == 1) hit(bar, 14, DRUM_KICK, 62);
+            }
+            if (!second) {
+                hit(bar, 4, DRUM_XSTICK, 92);
+                hit(bar, 12, DRUM_XSTICK, 96);
+            } else {
+                hit(bar, 4, DRUM_SNARE, 88);
+                if (!last) hit(bar, 12, DRUM_SNARE, 94);
+                hit(bar, 7, DRUM_SNARE, 26);
+                if (i % 2 == 0) hit(bar, 15, DRUM_SNARE, 30);
+                hit(bar, 10, DRUM_SNARE, 22);
+            }
+            if (last) { hit(bar, 0, DRUM_KICK, 100); tom_fill(bar, 8, 100); }
+        } else if (s == S_CHORUS1 || s == S_CHORUS2) {
+            if (i == 0 || (s == S_CHORUS2 && i == 4)) { hit(bar, 0, DRUM_CRASH, 110, 2 * 960); }
+            for (int k = 0; k < 16; k += 2) {
+                if (last && k >= 8) break;
+                if (s == S_CHORUS1) hit(bar, k, DRUM_OPEN, k % 4 == 0 ? 92 : 70, 180);
+                else hit(bar, k, DRUM_RIDE, k % 4 == 0 ? 96 : 76);
+            }
+            if (s == S_CHORUS1) for (int k = 1; k < 16; k += 2) if (!(last && k >= 8)) hit(bar, k, DRUM_HAT, 40);
+            hit(bar, 0, DRUM_KICK, 110);
+            hit(bar, 3, DRUM_KICK, 80);
+            hit(bar, 8, DRUM_KICK, 100);
+            hit(bar, 10, DRUM_KICK, 86);
+            hit(bar, 4, DRUM_SNARE, 112);
+            hit(bar, 7, DRUM_SNARE, 30);
+            if (!last) { hit(bar, 12, DRUM_SNARE, 116); hit(bar, 14, DRUM_SNARE, 34); }
+            else for (int k = 8; k < 16; k++) hit(bar, k, DRUM_SNARE, 60 + k * 3 + (k % 2 ? -14 : 0));
+        } else if (s == S_SEVEN) {
+            /* 7/8: 2+2+3 eighths; the bell's threes keep going through it */
+            for (int k = 0; k < n; k++) {
+                if (on_three(bar, k)) hit(bar, k, DRUM_BELL, three_vel(bar, k, 52, 74));
+                if (k % 2 == 0) hit(bar, k, DRUM_HAT, k == 0 || k == 4 || k == 8 ? 70 : 50);
+            }
+            hit(bar, 0, DRUM_KICK, 104);
+            hit(bar, 8, DRUM_KICK, 90);
+            if (i % 2) hit(bar, 11, DRUM_KICK, 72);
+            hit(bar, 4, i % 4 == 3 ? DRUM_SNARE : DRUM_XSTICK, 96);
+            hit(bar, 10, DRUM_LTOM, 80);
+            hit(bar, 12, DRUM_FLOOR, 92);
+            if (last) for (int k = 8; k < 14; k++) hit(bar, k, DRUM_SNARE, 50 + 10 * (k - 8));
+        } else if (s == S_CLIMAX) {
+            bool grind = i >= 8;
+            if (i % 2 == 0 || grind) hit(bar, 0, DRUM_CRASH, 118, grind ? 960 * 4 : 1920);
+            for (int k = 0; k < 16; k++) {
+                if (!grind) {
+                    if (k % 2 == 0 && k > 0) hit(bar, k, on_three(bar, k) ? DRUM_BELL : DRUM_RIDE, on_three(bar, k) ? 96 : 78);
+                } else {
+                    /* the floor tom takes the threes: the whole kit turns on them */
+                    if (on_three(bar, k) && !(last && k >= 8)) hit(bar, k, DRUM_FLOOR, three_vel(bar, k, 88, 112));
+                    else if (!(last && k >= 8)) hit(bar, k, DRUM_SNARE, 24);
+                }
+            }
+            hit(bar, 0, DRUM_KICK, 118);
+            hit(bar, 6, DRUM_KICK, 96);
+            hit(bar, 8, DRUM_KICK, 110);
+            hit(bar, 11, DRUM_KICK, 96);
+            if (!grind) hit(bar, 3, DRUM_KICK, 84);
+            hit(bar, 4, DRUM_RIM, 112);
+            if (!last) hit(bar, 12, DRUM_RIM, 116);
+            if (last) { tom_fill(bar, 8, 118); }
+            if (i == 7) for (int k = 12; k < 16; k++) hit(bar, k, DRUM_SNARE, 80 + 8 * (k - 12));
+        } else {
+            /* the outro: the verse's groove, but a machine's, and caught on
+             * its last beat every other bar (a loop that skips) */
+            if (i >= 6) continue;
+            bool skip = i % 2 == 1;
+            for (int k = 0; k < (skip ? 12 : 16); k++) {
+                if (on_three(bar, k)) hit(bar, k, DRUM_BELL, three_vel(bar, k, 56, 74));
+                if (k % 4 == 2) hit(bar, k, DRUM_PEDAL, 48);
+            }
+            if (skip) for (int j = 0; j < 8; j++) hit(bar, 12 + j * 0.5, j % 2 ? DRUM_PEDAL : DRUM_XSTICK, 50 + 5 * j, 100);
+            if (i < 4) {
+                hit(bar, 0, DRUM_KICK, 96);
+                hit(bar, 6, DRUM_KICK, 76);
+                hit(bar, 8, DRUM_KICK, 90);
+                hit(bar, 4, DRUM_XSTICK, 90);
+                if (!skip) hit(bar, 12, DRUM_XSTICK, 94);
+            }
+        }
+    }
+    KIT.machine = false;
+}
+
+sound kit_mix(void) { return drums_mix(&KIT); }
+
+sound kit(void) { //viz
+    tempo(84bpm);
+    drummer();
+    sound s = kit_mix();
+    /* one bar each of: intro, verse, verse 2, chorus, 7/8, chorus 2, climax, grind, outro */
+    return s;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Keys: an electric piano, tape strings, a glockenspiel               */
+/* ------------------------------------------------------------------ */
+
+/* The electric piano: a tine struck by a hammer, by a pickup. The tine's
+ * fundamental rings long; its high partial (the "ding") dies in a tenth of
+ * a second; the pickup hears the tine's swing unevenly, so the harder the
+ * hit the more it barks. A felt damper on release. */
+typedef struct { float ph, ph2, env, env2, rel, lp; bool init; } ep_st;
+float epiano_voice(voice v) {
+    keep ep_st st;
+    float rate = v->rate, t = v->t, vel = v->vel, f = v->hz;
+    if (!st.init) { st.init = true; st.env = 1; st.env2 = 1; st.rel = 1; st.ph = 0; st.ph2 = 0; st.lp = 0; }
+    float tau = 3.4 * pow(220 / f, 0.5);
+    tau = tau < 0.7 ? 0.7 : tau > 7 ? 7 : tau;
+    st.env *= exp(-1 / (tau * rate));
+    st.env2 *= exp(-1 / (0.07 * rate));
+    if (!v->gate) st.rel *= exp(-1 / (0.09 * rate));
+    st.ph += 2 * PI * f / rate; if (st.ph > 2 * PI) st.ph -= 2 * PI;
+    st.ph2 += 2 * PI * f * 7.11 / rate; if (st.ph2 > 2 * PI) st.ph2 -= 2 * PI;
+    float a = t < 0.0015 ? t / 0.0015 : 1;
+    float x = a * (st.env * sin(st.ph) + 0.25 * vel * st.env2 * sin(st.ph2));
+    float d = 1 + 3.2 * vel * vel;
+    float y = (tanh(d * (0.8 * x + 0.22)) - tanh(d * 0.22)) / (0.6 * d) ;
+    float thump = noise() * exp(-t / 0.003) * 0.05 * vel;
+    st.lp += (1 - exp(-2 * PI * 1500 / rate)) * (thump - st.lp);
+    return 0.2 * (0.35 + 0.65 * vel) * (y + st.lp) * st.rel;
+}
+
+/* Tape strings: a keyboard playing a strip of tape per key (a recording of
+ * violins): the tape wows and flutters, a key's tape runs out after eight
+ * seconds and the note fades. */
+float tron_voice(voice v) {
+    float t = v->t;
+    float wow = 1 + 0.0022 * sin(2 * PI * 0.55 * t + v->index) + 0.0008 * sin(2 * PI * 7.3 * t + 2 * v->index);
+    float hz = v->hz * wow;
+    float s = saw(hz) + saw(hz * 1.0042) + 0.8 * saw(hz * 0.9961);
+    s = lowpass(s, 2800, 0.15);
+    s = s + 0.7 * bandpass(s, 1150, 0.35);
+    float env = adsr(0.11, 0.4, 0.85, 0.3);
+    float tape = t > 7.2 ? (t < 8.4 ? 1 - (t - 7.2) / 1.2 : 0) : 1;
+    return 0.05 * s * env * tape * (0.6 + 0.4 * v->vel);
+}
+
+/* A glockenspiel: a steel bar hit with a hard mallet; a free bar's modes
+ * (2.76, 5.40, 8.93 times the fundamental), the upper ones short. */
+typedef struct { float ph[4], env[4], k[4]; bool init; } gl_st;
+float glock_voice(voice v) {
+    keep gl_st st;
+    const float ratio[4] = { 1, 2.756, 5.404, 8.933 };
+    const float amp[4] = { 1, 0.32, 0.14, 0.06 };
+    const float tau[4] = { 1.9, 0.45, 0.16, 0.06 };
+    float rate = v->rate, t = v->t;
+    if (!st.init) { st.init = true; for (int m = 0; m < 4; m++) { st.env[m] = amp[m]; st.k[m] = exp(-1 / (tau[m] * rate)); st.ph[m] = 0; } }
+    float y = 0;
+    for (int m = 0; m < 4; m++) {
+        float f = v->hz * ratio[m];
+        if (f < 0.45 * rate) { st.ph[m] += 2 * PI * f / rate; if (st.ph[m] > 2 * PI) st.ph[m] -= 2 * PI; y += st.env[m] * sin(st.ph[m]); }
+        st.env[m] *= st.k[m];
+    }
+    float a = t < 0.0004 ? t / 0.0004 : 1;
+    return 0.16 * v->vel * a * y;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Parts                                                              */
+/* ------------------------------------------------------------------ */
+
+bool plays(int s, int from, int to) { return s >= from && s <= to; }
+
+/* The keys' voicings: each chord as near the last as it can be */
+chord keys_chord[NBARS][2];
+void voice_keys(void) {
+    chord prev = chord_inversion(make_chord("Emadd9"), 1);
+    for (int bar = 0; bar < NBARS; bar++)
+        for (int h = 0; h < 2; h++) {
+            string nm = h == 0 ? CH_A[bar] : CH_B[bar];
+            if (!nm[0]) { keys_chord[bar][h] = keys_chord[bar][0]; continue; }
+            prev = chord_lead(prev, make_chord(nm));
+            keys_chord[bar][h] = prev;
+        }
+}
+
+/* the piano: two touches a bar in the verses, the whole bar in the
+ * choruses, the 7/8's groups, held through the outro */
+part epiano_part(void) {
+    part p = part_new(AT[NBARS] + 8 * 960);
+    for (int bar = 0; bar < NBARS; bar++) {
+        int s = SEC[bar], i = IN[bar];
+        chord a = keys_chord[bar][0], b = keys_chord[bar][1];
+        bool split = CH_B[bar][0] != 0;
+        if (s == S_INTRO && i < 4) continue;
+        if (s == S_VERSE1 || s == S_VERSE2 || s == S_INTRO) {
+            part_chord(&p, AT[bar], beat_ticks(split ? 1.9 : 2.4), &a, 58);
+            part_chord(&p, AT[bar] + beat_ticks(2.5), beat_ticks(1.4), split ? &b : &a, 48);
+        } else if (s == S_CHORUS1 || s == S_CHORUS2 || s == S_CLIMAX) {
+            if (s == S_CLIMAX && i >= 8) continue;
+            part_chord(&p, AT[bar], beat_ticks(split ? 1.95 : 3.9), &a, 56);
+            if (split) part_chord(&p, AT[bar] + beat_ticks(2), beat_ticks(1.95), &b, 56);
+        } else if (s == S_SEVEN) {
+            part_chord(&p, AT[bar], beat_ticks(0.9), &a, 60);
+            part_chord(&p, AT[bar] + beat_ticks(1), beat_ticks(0.9), &a, 50);
+            part_chord(&p, AT[bar] + beat_ticks(2), beat_ticks(1.4), &a, 56);
+        } else {
+            part_chord(&p, AT[bar], beat_ticks(i == 7 ? 8 : 3.9), &a, i == 7 ? 52 : 50);
+        }
+    }
+    return p;
+}
+
+/* the tape strings: the second half of the first verse, the choruses,
+ * the climax, the last chord; an octave doubled on top */
+part tron_part(void) {
+    part p = part_new(AT[NBARS] + 8 * 960);
+    for (int bar = 0; bar < NBARS; bar++) {
+        int s = SEC[bar], i = IN[bar];
+        bool on = (s == S_VERSE1 && i >= 8) || s == S_CHORUS1 || s == S_CHORUS2 || s == S_CLIMAX || (s == S_OUTRO && i >= 6) || s == S_VERSE2;
+        if (!on) continue;
+        for (int h = 0; h < 2; h++) {
+            if (h == 1 && !CH_B[bar][0]) continue;
+            chord c = keys_chord[bar][h];
+            uint32_t at = AT[bar] + (h ? beat_ticks(2) : 0);
+            uint32_t len = CH_B[bar][0] ? beat_ticks(2) : AT[bar + 1] - AT[bar];
+            if (s == S_OUTRO && i == 7) continue;
+            if (s == S_OUTRO && i == 6) len = 8 * 960;
+            int vel = s == S_CLIMAX ? 100 : s == S_VERSE1 || s == S_VERSE2 ? 56 : 76;
+            part_chord(&p, at, len, &c, (uint8_t)vel);
+            part_note(&p, at, len, c.notes[c.count - 1] + 12, (uint8_t)(vel - 10));
+        }
+    }
+    return p;
+}
+
+/* the glockenspiel: the second verse and the outro, three notes a bar
+ * (3 + 3 + 2 eighths) from the top of the chord, two octaves up */
+part glock_part(void) {
+    part p = part_new(AT[NBARS] + 8 * 960);
+    const float when[3] = { 0, 1.5, 3 };
+    for (int bar = 0; bar < NBARS; bar++) {
+        int s = SEC[bar], i = IN[bar];
+        if (!(s == S_VERSE2 || (s == S_OUTRO && i < 7) || (s == S_INTRO && i >= 4))) continue;
+        for (int k = 0; k < 3; k++) {
+            chord c = keys_chord[bar][when[k] >= 2 && CH_B[bar][0] ? 1 : 0];
+            int pick = (k == 1 ? c.count - 2 : c.count - 1 - (i + k) % 2);
+            int n = (int)c.notes[pick < 0 ? 0 : pick];
+            while (n < 79) n += 12;
+            while (n > 91) n -= 12;
+            part_note(&p, AT[bar] + beat_ticks(when[k]), beat_ticks(1), (note)n, (uint8_t)(k == 0 ? 74 : 58));
+        }
+    }
+    return p;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Bass                                                               */
+/* ------------------------------------------------------------------ */
+
+/* the root (or the slash bass), down where a bass plays it: E1..D#2 */
+int bass_pitch(string name) {
+    int pc = (int)make_chord(name).notes[0] % 12;
+    return 28 + (pc - 4 + 12) % 12;
+}
+/* the string a bassist uses: the highest that has it within the first frets */
+void bass_note(guitar *b, int p, uint32_t at, uint32_t len, int vel) {
+    int s = 0;
+    for (int k = 3; k >= 0; k--) { int f = p - (int)b->tuning[k]; if (f >= 0 && f <= 4) { s = k; break; } }
+    int f = p - (int)b->tuning[s];
+    if (f < 0) f = 0;
+    pick(b, s, f, at, vel);
+    mute(b, s, at + len);
+}
+
+sound bass_part(void) {
+    guitar b = bass(BASS_P);
+    humanize(&b, 0.8);
+    for (int bar = 0; bar < NBARS; bar++) {
+        int s = SEC[bar], i = IN[bar];
+        uint32_t t = AT[bar];
+        int r = bass_pitch(CH_A[bar]), r2 = CH_B[bar][0] ? bass_pitch(CH_B[bar]) : r;
+        int nxt = bar + 1 < NBARS ? (SEC[bar + 1] == S_SEVEN ? BASS7[bar + 1] : bass_pitch(CH_A[bar + 1])) : r;
+        if (s == S_INTRO) {
+            if (i < 6) continue;
+            bass_note(&b, r, t, beat_ticks(3.8), 84);
+        } else if (s == S_VERSE1 || s == S_VERSE2) {
+            /* under the kick: the root, held over beat 2; again on 3; a step toward the next */
+            bass_note(&b, r, t, beat_ticks(1.4), 92);
+            bass_note(&b, r, t + beat_ticks(1.5), beat_ticks(0.4), 70);
+            bass_note(&b, r2, t + beat_ticks(2), beat_ticks(0.7), 86);
+            bass_note(&b, r2, t + beat_ticks(2.75), beat_ticks(0.6), 74);
+            if (nxt != r2) bass_note(&b, nxt + (nxt > r2 ? -1 : 1), t + beat_ticks(3.5), beat_ticks(0.45), 72);
+            else bass_note(&b, r2 + 12 <= 52 ? r2 + 12 : r2, t + beat_ticks(3.5), beat_ticks(0.45), 66);
+        } else if (s == S_CHORUS1 || s == S_CHORUS2 || (s == S_CLIMAX && i < 8)) {
+            for (int k = 0; k < 8; k++) {
+                int p = k < 4 ? r : r2;
+                if (k == 5) p = p + 12 <= 52 ? p + 12 : p;
+                if (k == 7 && nxt != p) p = nxt + (nxt > p ? -2 : 2);
+                bass_note(&b, p, t + k * 480, 440, k % 2 ? 78 : 96);
+            }
+        } else if (s == S_SEVEN) {
+            const int acc[7] = { 100, 70, 92, 70, 96, 72, 76 };
+            for (int k = 0; k < 7; k++) bass_note(&b, BASS7[bar], t + k * 480, k == 6 ? 300 : 440, acc[k]);
+        } else if (s == S_CLIMAX) {
+            /* the grind: the E and the F a semitone apart, eighths, dug in */
+            for (int k = 0; k < 8; k++) bass_note(&b, r, t + k * 480, 440, k % 2 ? 90 : 110);
+        } else {
+            if (i >= 7) { bass_note(&b, r, t, beat_ticks(7.5), 80); continue; }
+            bass_note(&b, r, t, beat_ticks(1.4), 84);
+            bass_note(&b, r, t + beat_ticks(2), beat_ticks(1.4), 74);
+        }
+    }
+    finish(&b, AT[NBARS], 4 * 960);
+    sound s = perform(&b);
+    return bass_amp(s, AMP_CRUNCH, 0.55, 5, 4, 5);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Guitars                                                            */
+/* ------------------------------------------------------------------ */
+
+/* The ringing guitar: the chord's top three strings, one each sixteenth,
+ * in threes: a figure three sixteenths long against a bar of sixteen (as
+ * the bell is in the drums: the two together, and an arpeggio that never
+ * lands the same way twice in three bars). The thumb takes the bass on
+ * the downbeat. In 7/8, one shape on the top strings over the moving bass. */
+sound ring_part(void) {
+    guitar g = electric(PICKUP_NECK_MIDDLE);
+    humanize(&g, 0.85);
+    for (int bar = 0; bar < NBARS; bar++) {
+        int s = SEC[bar], i = IN[bar];
+        if (s == S_CLIMAX || (s == S_OUTRO && i == 7)) continue;
+        for (int k = 0; k < N16[bar]; k++) {
+            float beat = k / 4.0;
+            int f[6];
+            if (s == S_SEVEN) { f[0] = -1; f[1] = -1; f[2] = -1; f[3] = 0; f[4] = 0; f[5] = 2; }   /* G B F#: Em(add9)'s top */
+            else if (!chord_shape(&g, chord_at(bar, beat), f)) continue;
+            int top[3], n = 0;
+            for (int st = 5; st >= 0 && n < 3; st--) if (f[st] >= 0) top[n++] = st;
+            if (n < 3) continue;
+            int acc16 = SIXTEENTHS_BEFORE[bar] + k;
+            const int order[3] = { 2, 0, 1 };                  /* low, top, middle */
+            int st = top[order[acc16 % 3]];
+            int vel = acc16 % 3 == 0 ? 74 : 58;
+            if (s == S_CHORUS1 || s == S_CHORUS2) vel -= 12;
+            pick(&g, st, f[st], AT[bar] + k * 240, vel);
+            if (k == 0 && s != S_SEVEN) {
+                int lo = 0;
+                while (lo < 6 && f[lo] < 0) lo++;
+                if (lo < 3) pick(&g, lo, f[lo], AT[bar], 70);
+            }
+        }
+    }
+    finish(&g, AT[NBARS], 4 * 960);
+    sound s = amp_miked(perform(&g), AMP_CLEAN, CAB_1X12, 4, 5, 6, 5, 5);
+    return tape_echo(s, 0.75b, 0.38, 0.7, 0.45, 0.26);
+}
+
+/* The wall: two takes of a driven humbucker, panned apart, eighths in the
+ * choruses; the climax's grind palm-muted and opening on the beats. */
+sound wall_take(int n, bool screech) {
+    guitar g = electric(HUMBUCKER_BRIDGE);
+    take(&g, n);
+    humanize(&g, 0.8);
+    for (int bar = 0; bar < NBARS; bar++) {
+        int s = SEC[bar], i = IN[bar];
+        if (!(s == S_CHORUS1 || s == S_CHORUS2 || s == S_CLIMAX)) continue;
+        bool grind = s == S_CLIMAX && i >= 8;
+        for (int k = 0; k < 8; k++) {
+            float beat = k * 0.5;
+            string nm = chord_at(bar, beat);
+            uint32_t at = AT[bar] + k * 480;
+            if (grind) {
+                g.palm = k % 4 == 0 ? 0 : 0.75;
+                strum(&g, nm, at, DOWN, k % 4 == 0 ? 118 : 92, k % 4 == 0 ? 9 : 4);
+            } else {
+                g.palm = 0;
+                bool accent = k == 0 || k == 3 || k == 6;
+                if (s == S_CHORUS1 && i < 4 && !accent) continue;      /* the first chorus starts with the pushes only */
+                strum(&g, nm, at, k % 2 ? UP : DOWN, accent ? 110 : 84, accent ? 9 : 6);
+            }
+        }
+    }
+    finish(&g, AT[NBARS], 2 * 960);
+    sound di = perform(&g);
+    if (screech) di = squeal(&g, di, 0.9, 1400);
+    float gain = 18;
+    sound s = amp_miked(overdrive(di, 0.5, 0.45), gain, CAB_4X12, 6, 4, 6, 6, 6);
+    return fx_eq(s, EQ_HIGHPASS, 90, 0, 0.7);
+}
+
+/* The swell guitar: chord tones faded in from nothing, played backwards
+ * by the echo: the air around the intro, the 7/8 and the outro. */
+sound swell_part(void) {
+    guitar g = electric(PICKUP_NECK);
+    for (int bar = 0; bar < NBARS; bar++) {
+        int s = SEC[bar], i = IN[bar];
+        if (!(s == S_INTRO || s == S_SEVEN || (s == S_OUTRO && i >= 4))) continue;
+        int f[6];
+        if (!chord_shape(&g, CH_A[bar], f)) continue;
+        int n = 0;
+        for (int st = 5; st >= 2 && n < 2; st--) if (f[st] >= 0) { pick(&g, st, f[st] + (f[st] == 0 ? 12 : 0), AT[bar] + n * 480, 70); n++; }
+    }
+    finish(&g, AT[NBARS], 4 * 960);
+    sound s = amp(volume_swell(perform(&g), 650, 0.6), AMP_CLEAN);
+    return reverse_delay(s, 2b, 0.4, 0.55);
+}
+
+/* ------------------------------------------------------------------ */
+/*  The voice: the lead guitar                                         */
+/* ------------------------------------------------------------------ */
+
+/* how a note is sung */
+#define PLAIN 0
+#define BEND  1        /* picked a tone under, bent up to it: the whine */
+#define CURL  2        /* a semitone under, bent up */
+#define SCOOP 4        /* slid into from two frets under */
+#define SIGH  8        /* at its end the bend comes back down (or it slides away) */
+#define RING  16       /* let ring into the next phrase */
+
+typedef struct { int bar; float beat, len; int pitch, how; } sung;
+
+/* the verse, twice through (the second time higher, more insistent) */
+const sung VERSE_MEL[32] = {
+    { 0, 1.0, 1.5, B4, BEND },  { 0, 2.5, 0.5, A4, PLAIN }, { 0, 3.0, 1.0, G4, SCOOP },
+    { 1, 0.0, 2.0, F#4, SCOOP | SIGH }, { 1, 2.5, 0.5, G4, PLAIN }, { 1, 3.0, 1.0, A4, CURL },
+    { 2, 0.0, 3.0, B4, BEND }, { 2, 3.5, 0.5, F#4, PLAIN },
+    { 3, 0.0, 2.5, E4, SCOOP }, { 3, 2.5, 0.5, A4, PLAIN }, { 3, 3.0, 1.0, B4, CURL },
+    { 4, 0.5, 1.5, E5, BEND }, { 4, 2.0, 1.0, D5, PLAIN }, { 4, 3.0, 1.0, B4, PLAIN },
+    { 5, 0.0, 1.5, D5, CURL }, { 5, 1.5, 0.5, C5, PLAIN }, { 5, 2.0, 2.0, B4, SIGH | BEND },
+    { 6, 0.0, 1.0, G4, PLAIN }, { 6, 1.0, 1.0, A4, PLAIN }, { 6, 2.0, 2.0, B4, BEND },
+    { 7, 0.0, 2.0, C5, CURL }, { 7, 2.0, 1.5, B4, SIGH | BEND }, { 7, 3.5, 0.5, A4, PLAIN },
+    { 8, 0, 0, 0, 0 }
+};
+const sung VERSE_MEL2[24] = {
+    { 0, 1.0, 1.5, B4, BEND },  { 0, 2.5, 0.5, A4, PLAIN }, { 0, 3.0, 1.0, G4, SCOOP },
+    { 1, 0.0, 2.0, F#4, SCOOP | SIGH }, { 1, 2.5, 0.5, G4, PLAIN }, { 1, 3.0, 1.0, A4, CURL },
+    { 2, 0.0, 3.0, B4, BEND }, { 2, 3.5, 0.5, F#4, PLAIN },
+    { 3, 0.0, 2.5, E4, SCOOP }, { 3, 2.5, 0.5, A4, PLAIN }, { 3, 3.0, 1.0, B4, CURL },
+    { 4, 0.5, 1.5, G5, BEND }, { 4, 2.0, 1.0, F#5, PLAIN }, { 4, 3.0, 1.0, E5, PLAIN },
+    { 5, 0.0, 1.5, D5, BEND }, { 5, 1.5, 0.5, B4, PLAIN }, { 5, 2.0, 2.0, A4, CURL | SIGH },
+    { 6, 0.0, 1.0, G4, PLAIN }, { 6, 1.0, 1.0, A4, PLAIN }, { 6, 2.0, 2.0, B4, BEND },
+    { 7, 0.0, 2.0, C5, CURL }, { 7, 2.0, 2.0, E5, BEND | RING },
+    { 8, 0, 0, 0, 0 }
+};
+const sung CHORUS_MEL[28] = {
+    { 0, 0.0, 1.5, D5, BEND }, { 0, 1.5, 0.5, B4, PLAIN }, { 0, 2.0, 2.0, D5, PLAIN },
+    { 1, 0.0, 1.0, E5, PLAIN }, { 1, 1.0, 1.0, F#5, CURL }, { 1, 2.0, 2.0, D5, SIGH | BEND },
+    { 2, 0.0, 3.0, D5, BEND }, { 2, 3.0, 1.0, Bb4, PLAIN },
+    { 3, 0.0, 1.0, G4, PLAIN }, { 3, 1.0, 1.0, A4, PLAIN }, { 3, 2.0, 1.5, C5, CURL }, { 3, 3.5, 0.5, Eb5, PLAIN },
+    { 4, 0.0, 2.0, D5, PLAIN }, { 4, 2.0, 2.0, G5, BEND },
+    { 5, 0.0, 2.0, F#5, CURL | SIGH }, { 5, 2.0, 1.0, E5, PLAIN }, { 5, 3.0, 1.0, D5, PLAIN },
+    { 6, 0.0, 2.0, D5, BEND }, { 6, 2.0, 2.0, Bb4, SCOOP | SIGH },
+    { 7, 0.0, 2.0, E5, BEND }, { 7, 2.0, 2.0, D#5, CURL | RING },
+    { 8, 0, 0, 0, 0 }
+};
+/* the climax's end, over the grind: up where it screams */
+const sung CLIMAX_MEL[8] = {
+    { 8, 0.0, 3.5, B5, BEND }, { 8, 3.5, 0.5, A5, PLAIN },
+    { 9, 0.0, 4.0, A5, CURL | SIGH },
+    { 10, 0.0, 2.0, G5, BEND }, { 10, 2.0, 2.0, E5, PLAIN },
+    { 11, 0.0, 4.0, E5, BEND | SIGH },
+    { 12, 0, 0, 0, 0 }
+};
+
+int lead_hand = 9;           /* where the fretting hand sits */
+int lead_last = -1;          /* the string the last note was on */
+
+/* Sing one note: find it on the neck near the hand (on the middle
+ * strings when it can: a B string bent is the most voice-like thing a
+ * guitar does), then approach it, hold it, let it go. */
+void sing(guitar *g, int bar0, sung n, bool climax) {
+    if (n.len <= 0) return;
+    int bar = bar0 + n.bar;
+    float beat = n.beat;
+    uint32_t at = AT[bar] + beat_ticks(beat);
+    uint32_t len = beat_ticks(n.len);
+    int under = n.how & BEND ? 2 : n.how & CURL ? 1 : n.how & SCOOP ? 2 : 0;
+    int best = -1, bestf = 0, score = 1000;
+    for (int s = 2; s < 6; s++) {
+        int f = n.pitch - (int)g->tuning[s] - under;
+        if (f < 1 || f > 19) continue;
+        int sc = abs(f - lead_hand) * 2 + (s == 4 || s == 3 ? 0 : 3);
+        if (sc < score) { score = sc; best = s; bestf = f; }
+    }
+    if (best < 0) return;
+    if (lead_last >= 0 && lead_last != best) mute(g, lead_last, at);
+    int vel = 96 + (int)(8 * hsh(at)) + (climax ? 14 : 0);
+    pick(g, best, bestf, at, vel);
+    if (n.how & BEND) bend(g, best, 1, at + MS(25), beat_ticks(0.17));
+    else if (n.how & CURL) bend(g, best, 0.5, at + MS(20), beat_ticks(0.12));
+    else if (n.how & SCOOP) slide(g, best, bestf + 2, at + MS(15), beat_ticks(0.12));
+    if (n.how & SIGH) {
+        if (n.how & (BEND | CURL)) release(g, best, at + len * 7 / 10, len * 3 / 10);
+        else slide(g, best, bestf - 3 > 0 ? bestf - 3 : 1, at + len * 8 / 10, len / 5);
+    }
+    if (!(n.how & RING)) mute(g, best, at + len);
+    lead_hand = (lead_hand + bestf) / 2;
+    lead_last = best;
+}
+void sing_all(guitar *g, int bar0, const sung *mel, int count, bool climax) {
+    for (int i = 0; i < count; i++) {
+        if (mel[i].len <= 0) break;
+        sing(g, bar0, mel[i], climax);
+    }
+}
+
+sound lead_part(bool climax) {
+    guitar g = electric(PICKUP_BRIDGE);
+    g.vibrato = climax ? 45 : 34;          /* the vibrato rises from the note, sharp: the whine */
+    humanize(&g, 0.85);
+    lead_hand = 9;
+    lead_last = -1;
+    if (!climax) {
+        sing_all(&g, first_bar(S_VERSE1), VERSE_MEL, 32, false);
+        sing_all(&g, first_bar(S_VERSE1) + 8, VERSE_MEL2, 24, false);
+        sing_all(&g, first_bar(S_CHORUS1), CHORUS_MEL, 28, false);
+        sing_all(&g, first_bar(S_VERSE2), VERSE_MEL2, 24, false);
+        sing_all(&g, first_bar(S_CHORUS2), CHORUS_MEL, 28, false);
+    } else {
+        sing_all(&g, first_bar(S_CLIMAX), CHORUS_MEL, 28, true);
+        sing_all(&g, first_bar(S_CLIMAX), CLIMAX_MEL, 8, true);
+    }
+    finish(&g, AT[NBARS], 4 * 960);
+    sound di = perform(&g);
+    sound s;
+    if (!climax) {
+        s = overdrive(sustainer(di, 0.55, 12), 0.45, 0.6);
+        s = amp_miked(s, AMP_CRUNCH, CAB_1X12, 4, 7, 6, 6, 5);
+    } else {
+        s = fuzz(sustainer(di, 0.5, 10), 0.7, 0.55);
+        s = amp_miked(s, AMP_CRUNCH, CAB_4X12, 4, 7, 6, 6, 5);
+    }
+    s = fx_eq(s, EQ_HIGHPASS, 160, 0, 0.7);
+    return tape_echo(s, 0.75b, 0.32, 0.6, 0.5, 0.24);
+}
+
+/* ------------------------------------------------------------------ */
+/*  The mix                                                            */
+/* ------------------------------------------------------------------ */
+
+/* Levels: each part rendered alone and measured where it plays (dBFS,
+ * against a reference tone), then set to sit where it should: the drums
+ * and the voice in front, the bass under the kick, the keys behind
+ * (constant gains: nothing waits for the whole song). */
+float G_KIT = 0, G_BASS = 4.5, G_RING = -4.5, G_WALL = -12.5, G_LEAD = -9.5, G_EP = -11, G_TRON = -6.5, G_GLOCK = -5.5, G_SWELL = 4;
+
+sound song(void) {
+    tempo(84bpm);
+    build();
+    voice_keys();
+    drummer();
+    sound drums = sound_gain(kit_mix(), G_KIT);
+    sound bassg = sound_gain(bass_part(), G_BASS);
+    sound ring = sound_pan(sound_gain(fx_eq(ring_part(), EQ_HIGHPASS, 140, 0, 0.7), G_RING), 0.35);
+    sound wall = mix(sound_pan(wall_take(1, false), -0.8), sound_pan(wall_take(2, true), 0.8));
+    wall = sound_gain(wall, G_WALL);
+    sound lead = sound_gain(mix(lead_part(false), lead_part(true)), G_LEAD);
+    sound ep = fx_eq(synth(epiano_voice, epiano_part()), EQ_HIGHPASS, 120, 0, 0.7);
+    ep = sound_pan(sound_gain(tremolo(ep, 3.2, 0.25), G_EP), -0.3);
+    sound tr = fx_eq(fx_eq(synth(tron_voice, tron_part()), EQ_HIGHPASS, 220, 0, 0.7), EQ_PEAK, 2500, -2, 0.8);
+    tr = sound_gain(tr, G_TRON);
+    sound gl = sound_pan(sound_gain(synth(glock_voice, glock_part()), G_GLOCK), 0.45);
+    sound sw = sound_pan(sound_gain(fx_eq(swell_part(), EQ_HIGHPASS, 200, 0, 0.7), G_SWELL), -0.5);
+
+    /* one room for everyone: a send, more of it for what's far back */
+    sound send = mix(mix(sound_gain(ring, -6), sound_gain(lead, -8)), mix(sound_gain(ep, -8), sound_gain(tr, -3)));
+    send = mix(send, mix(sound_gain(gl, -2), mix(sound_gain(sw, 0), sound_gain(drums, -16))));
+    send = mix(send, sound_gain(wall, -14));
+    sound room = fx_eq(fx_reverb(send, 0.75, 2.4, 0.55, 1), EQ_HIGHPASS, 180, 0, 0.7);
+
+    sound band = mix(mix(drums, bassg), mix(ring, wall));
+    band = mix(band, mix(lead, ep));
+    band = mix(band, mix(tr, mix(gl, sw)));
+    band = mix(band, room);
+    band = fx_compress(band, -16, 2, 25, 200, 2);
+    return sound_until(band, AT[NBARS] + 4 * 960);
+}
+
+void main() {
+    play(song());
+}

@@ -1062,9 +1062,11 @@ static void draw_midi(cairo_t *cr, int w, int h, Viz *v, double elapsed)
                 cairo_fill(cr);
             }
         }
+        PangoLayout *l2 = NULL;                      /* sample labels: one layout for them all */
         for (int i = 0; i < v->n_notes; i++) {
             const EditorNote *n = &v->notes[i];
             double x = X(n->start), wd = MAX(1.5, X(n->start + n->length) - x - 0.5);
+            if (x > w || x + wd < 0) continue;              /* outside the panel */
             double a = 0.45 + 0.55 * CLAMP(n->velocity, 1, 127) / 127.0;
             switch (n->kind) {
             case EDITOR_SAMPLE:                              /* "this is a sample": a bar with its name */
@@ -1075,15 +1077,16 @@ static void draw_midi(cairo_t *cr, int w, int h, Viz *v, double elapsed)
                 cairo_rectangle(cr, x, top, wd, sample_lane);
                 cairo_clip(cr);
                 {
-                    PangoLayout *l2 = pango_cairo_create_layout(cr);
-                    PangoFontDescription *f2 = pango_font_description_from_string("Sans 6.5");
-                    pango_layout_set_font_description(l2, f2);
-                    pango_font_description_free(f2);
+                    if (!l2) {
+                        l2 = pango_cairo_create_layout(cr);
+                        PangoFontDescription *f2 = pango_font_description_from_string("Sans 6.5");
+                        pango_layout_set_font_description(l2, f2);
+                        pango_font_description_free(f2);
+                    }
                     pango_layout_set_text(l2, n->label[0] ? n->label : "sample", -1);
                     cairo_set_source_rgba(cr, 0.95, 0.85, 1.0, 0.95);
                     cairo_move_to(cr, x + 3, top - 1);
                     pango_cairo_show_layout(cr, l2);
-                    g_object_unref(l2);
                 }
                 cairo_restore(cr);
                 break;
@@ -1105,6 +1108,7 @@ static void draw_midi(cairo_t *cr, int w, int h, Viz *v, double elapsed)
                 cairo_fill(cr);
             } }
         }
+        if (l2) g_object_unref(l2);
         if (elapsed >= 0 && elapsed <= seconds) {             /* playhead */
             cairo_set_source_rgba(cr, 0.9, 0.75, 0.48, 0.95);
             cairo_set_line_width(cr, 1.5);
