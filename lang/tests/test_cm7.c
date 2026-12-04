@@ -397,10 +397,23 @@ static void test_guitar(void)
         "    int n = 0; for (int s = 0; s < 6; s++) n = n * 10 + f[s] + 1; return n; }\n"
         "int g_major(void) { return frets(\"G\"); }\n"
         "int b_minor(void) { return frets(\"Bm\"); }\n"
-        "int e_power(void) { return frets(\"E5\"); }\n";
+        "int e_power(void) { return frets(\"E5\"); }\n"
+        "int on(guitar *g, string name) { int f[6]; if (!voicing(g, name, f)) return -1; int n = 0; for (int s = 0; s < 6; s++) n = n * 10 + f[s] + 1; return n; }\n"
+        "int b_flat(void) { return frets(\"Bb\"); }\n"
+        "int d_over_fs(void) { return frets(\"D/F#\"); }\n"
+        "int f_maj7(void) { return frets(\"Fmaj7\"); }\n"
+        "int capo_a(void) { guitar g = acoustic(); capo(&g, 2); return on(&g, \"A\"); }\n"
+        "int drop_d(void) { guitar g = acoustic(); tune(&g, TUNING_DROP_D); return on(&g, \"D\"); }\n"
+        "int open_g(void) { guitar g = acoustic(); tune(&g, TUNING_OPEN_G); return on(&g, \"G\"); }\n";
     num(shapes, "g_major", 431114, "G is 3 2 0 0 0 3");
     num(shapes, "b_minor", 35543, "Bm is the barre x 2 4 4 3 2");
     num(shapes, "e_power", 133000, "E5 is a power chord 0 2 2 x x x");
+    num(shapes, "b_flat", 24442, "Bb is the barre x 1 3 3 3 1 (not x 1 0 3 3 1)");
+    num(shapes, "d_over_fs", 301343, "D/F# has its F# in the bass: 2 x 0 2 3 2");
+    num(shapes, "f_maj7", 4321, "Fmaj7 is x x 3 2 1 0");
+    num(shapes, "capo_a", 431114, "A under capo 2 is the G shape");
+    num(shapes, "drop_d", 111343, "D in drop D: 0 0 0 2 3 2");
+    num(shapes, "open_g", 11111, "G in open G: the open strings (x 0 0 0 0 0)");
     compile_error("#include <nope>\nint f(void) { return 0; }\n", "there is no standard library <nope>", "an unknown library");
 
     /* #include "file.cm7": next to the song */
@@ -477,6 +490,12 @@ static void test_guitar(void)
         "sound normal(void) { return strum_at(2.3); }\n"
         "sound low(void) { return strum_at(1.2); }\n"
         "sound cab(void) { return cab_ir(CAB_4X12); }\n"
+        "sound let_go(bool open, bool hand) { tempo(60bpm); guitar g = acoustic(); pick(&g, 3, open ? 0 : 5, 0, 90);\n"
+        "    if (hand) mute(&g, 3, 1b); else mute_all(&g, 1b); finish(&g, 3b, 2b); return perform(&g); }\n"
+        "sound lifted(void) { return let_go(false, true); }\n"
+        "sound stopped(void) { return let_go(false, false); }\n"
+        "sound open_let(void) { return let_go(true, true); }\n"
+        "sound open_stopped(void) { return let_go(true, false); }\n"
         "sound rung(void) { tempo(120bpm); guitar g = acoustic(); strum(&g, \"G\", 0, DOWN, 100); finish(&g, 2b, 3b); return perform(&g); }\n";
     p = cm7_compile(sym, "s.cm7");
     CHECK(cm7_ok(p), "sympathy program: %s", cm7_errors(p));
@@ -516,6 +535,18 @@ static void test_guitar(void)
         CHECK(hi_max - hi_min > 9, "and is jagged from 2 to 6 kHz (%.1f dB between peak and dip)", hi_max - hi_min);
         sound_free(&a);
     } else CHECK(0, "render cab: %s", cm7_last_error(p));
+
+    /* letting go: a finger lifted off a fret is heard; an open string rings on a little */
+    {
+        sound l, d, o, od;
+        if (cm7_render(p, "lifted", &l) && cm7_render(p, "stopped", &d) && cm7_render(p, "open_let", &o) && cm7_render(p, "open_stopped", &od)) {
+            double lift = rms_db(&l, 1.02, 1.06) - rms_db(&d, 1.02, 1.06), ring = rms_db(&o, 1.06, 1.15) - rms_db(&od, 1.06, 1.15);
+            CHECK(lift > 5, "a finger lifted off a fret is heard: %+.1f dB over a damped stop", lift);
+            CHECK(ring > 8, "an open string let go rings on: %+.1f dB over a damped one", ring);
+            CHECK(rms_db(&o, 1.6, 2.0) < rms_db(&o, 0.8, 0.98) - 30, "but only a little while");
+            sound_free(&l); sound_free(&d); sound_free(&o); sound_free(&od);
+        } else CHECK(0, "render let_go: %s", cm7_last_error(p));
+    }
 
     /* fret buzz: a low action rattles on a hard strum, a normal one doesn't */
     if (cm7_render(p, "normal", &a) && cm7_render(p, "low", &b)) {

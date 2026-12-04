@@ -36,20 +36,18 @@
 /*  Harmony                                                            */
 /* ------------------------------------------------------------------ */
 
-/* the ringing shapes, low E string first (-1: not played) */
+/* the ringing shapes, low E string first (-1: not played): open shapes
+ * with the open D and the top strings ringing through */
 const int RING[4][6] = {
-    { -1, -1, 0, 2, 3, 0 },     /* D(add9): D A D E */
-    { -1,  3, 0, 2, 3, 0 },     /* D/C: C D A D E */
+    { -1, -1, 0, 2, 3, 0 },     /* Dsus2: D A D E */
+    { -1,  3, 0, 2, 3, 0 },     /* D/C, sus2: C D A D E */
     { -1,  2, 0, 0, 3, 3 },     /* G/B: B D G D G */
     { -1,  1, 0, 0, 3, 3 },     /* Gm/Bb: Bb D G D G */
 };
-/* the same chords up the neck, for the second guitar */
-const int HIGH[4][6] = {
-    { -1, 5, 7, 7, 7, 5 },      /* D */
-    { -1, 3, 4, 2, 3, 2 },      /* D/C */
-    { -1, 2, 5, 4, 3, 3 },      /* G/B */
-    { -1, 1, 5, 3, 3, 3 },      /* Gm/Bb */
-};
+/* the second guitar's chords, by name: chord_shape() finds what a player
+ * holds; with its capo at 5 they're other open shapes (D as an A shape,
+ * D/C as G7's, G/B as D/F#'s), so the two guitars ring different strings */
+const string CHORDS[4] = { "D", "D/C", "G/B", "Gm/Bb" };
 const note ROOT[4] = { D2, C2, B1, A#1 };
 
 /* five strings against four 16ths a beat: the figure turns over the bar line */
@@ -117,11 +115,12 @@ sound chord_guitar(uint32_t n, int from, int to) {
     guitar g = electric(HUMBUCKER_NECK);
     take(&g, n);
     g.tone = 0.6;
+    capo(&g, 5);
     humanize(&g, 0.75);
     for (int bar = from; bar < to; bar++) {
         uint32_t t0 = bar * 1bar;
-        strum(&g, HIGH[bar % 4], t0, DOWN, 70, 14);
-        strum(&g, HIGH[(bar + 1) % 4], t0 + 3.5b, UP, 50, 10);   /* the next chord, an 8th early */
+        strum(&g, CHORDS[bar % 4], t0, DOWN, 70);
+        strum(&g, CHORDS[(bar + 1) % 4], t0 + 3.5b, UP, 50);     /* the next chord, an 8th early */
     }
     finish(&g, to * 1bar, 3b);
     return sound_until(rig(perform(&g), 16), to * 1bar);
@@ -240,16 +239,14 @@ sound ab_take(uint32_t right_take) {
     sound s = mix(sound_pan(l, -0.6), sound_pan(r, 0.6));
     return mix(s, sound_gain(chord_guitar(2, 0, 4), -6));
 }
-sound ab_matched(sound s, float peak_db) {
-    float p = sound_peak(&s);
-    return sound_gain(s, peak_db - 20 * log10(p > 0 ? p : 1));
-}
-
-sound ab_cab_curve(void) { CURVE_CAB = true; sound s = ab_matched(ab_take(3), -3.73); CURVE_CAB = false; return s; } //viz
-sound ab_cab_miked(void) { return ab_matched(ab_take(3), -4); } //viz
-sound ab_one_take(void)  { return sound_gain(ab_matched(ab_take(1), -4), -1.32); } //viz    /* copies add up louder */
-sound ab_two_takes(void) { return ab_matched(ab_take(3), -4); } //viz
-sound ab_dry(void)       { NO_ROOM = true; sound s = ab_matched(ab_take(3), -4); NO_ROOM = false; return s; } //viz
-sound ab_room(void)      { return ab_matched(ab_take(3), -4); } //viz
-sound ab_silent(void)    { NO_HISS = true; sound s = ab_matched(ab_take(3), -4); NO_HISS = false; return s; } //viz
-sound ab_noisy(void)     { return ab_matched(ab_take(3), -4); } //viz
+/* Levels measured once (the same RMS, -19.5 dB, for every clip): a
+ * level computed while playing would have to hear the whole clip before
+ * the first sound, and the editor would sit silent waiting for it. */
+sound ab_cab_curve(void) { CURVE_CAB = true; sound s = sound_gain(ab_take(3), -1.94); CURVE_CAB = false; return s; } //viz
+sound ab_cab_miked(void) { return sound_gain(ab_take(3), -2.49); } //viz
+sound ab_one_take(void)  { return sound_gain(ab_take(1), -4.86); } //viz    /* copies add up louder */
+sound ab_two_takes(void) { return sound_gain(ab_take(3), -2.49); } //viz
+sound ab_dry(void)       { NO_ROOM = true; sound s = sound_gain(ab_take(3), -3.69); NO_ROOM = false; return s; } //viz
+sound ab_room(void)      { return sound_gain(ab_take(3), -2.49); } //viz
+sound ab_silent(void)    { NO_HISS = true; sound s = sound_gain(ab_take(3), -2.49); NO_HISS = false; return s; } //viz
+sound ab_noisy(void)     { return sound_gain(ab_take(3), -2.49); } //viz
