@@ -498,7 +498,16 @@ static void test_guitar(void)
         "    else tab(&g, 0, 1b, \"E|0---|\");\n"
         "    finish(&g, 3b, 0); return perform(&g); }\n"
         "sound open_alone(void) { return open_under(false); }\n"
-        "sound open_with(void) { return open_under(true); }\n";
+        "sound open_with(void) { return open_under(true); }\n"
+        "sound shift(bool on) { tempo(60bpm); guitar g = acoustic(); hand_model(&g, on);\n"
+        "    pick(&g, 3, 5, 0, 100); pick(&g, 4, 12, 1b, 100); finish(&g, 3b, 0); return perform(&g); }\n"
+        "sound shift_on(void) { return shift(true); }\n"
+        "sound shift_off(void) { return shift(false); }\n"
+        "sound grab(float amount) { tempo(60bpm); guitar g = acoustic(); press_noise(&g, amount);\n"
+        "    pick(&g, 0, 1, 0, 100); pick(&g, 2, 3, 1b, 90); pick(&g, 3, 2, 1.5b, 90); pick(&g, 4, 1, 2b, 90);\n"
+        "    finish(&g, 4b, 0); return perform(&g); }\n"
+        "sound grab_on(void) { return grab(1); }\n"
+        "sound grab_off(void) { return grab(0); }\n";
     cm7_program *p = cm7_compile(src, "t.cm7");
     CHECK(cm7_ok(p), "guitar program: %s", cm7_errors(p));
     if (!cm7_ok(p)) { cm7_free(p); return; }
@@ -590,6 +599,23 @@ static void test_guitar(void)
         CHECK(20 * log10(lb / la) > -6, "an open string rings on under the next note: %+.1f dB", 20 * log10(lb / la));
         sound_free(&a); sound_free(&b);
     } else CHECK(0, "render open_under: %s", cm7_last_error(p));
+    if (cm7_render(p, "shift_on", &a) && cm7_render(p, "shift_off", &b)) {
+        /* the hand jumps from the 5th fret to the 12th: the C4 on the G string stops before */
+        double la = level_at(&a, (uint32_t)(1.3 * r), r / 2, 261.63), lb = level_at(&b, (uint32_t)(1.3 * r), r / 2, 261.63);
+        CHECK(20 * log10(la / lb) < -12, "a note out of the hand's reach after a shift stops: %+.1f dB", 20 * log10(la / lb));
+        sound_free(&a); sound_free(&b);
+    } else CHECK(0, "render shift: %s", cm7_last_error(p));
+    if (cm7_render(p, "grab_on", &a) && cm7_render(p, "grab_off", &b)) {
+        /* an F shape picked a string at a time: the fingers went down with the first note, heard faintly */
+        double sig = 0, dif = 0;
+        for (uint32_t i = (uint32_t)(0.05 * r); i < (uint32_t)(0.95 * r) && i < a.frames; i++) {
+            sig += b.l[i] * b.l[i];
+            dif += (a.l[i] - b.l[i]) * (a.l[i] - b.l[i]);
+        }
+        double db = 10 * log10((dif + 1e-20) / (sig + 1e-20));
+        CHECK(db > -45 && db < -10, "fingers landing on a shape before they're picked: %.1f dB under the bass note", db);
+        sound_free(&a); sound_free(&b);
+    } else CHECK(0, "render grab: %s", cm7_last_error(p));
     cm7_free(p);
 
     /* sympathetic strings: a fretted A, stopped after a second. The open

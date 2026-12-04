@@ -114,6 +114,7 @@ typedef struct {
     float32 cents;           /* how far the finger's pressure sharpens it       */
     float32 squeak;          /* fret noise: how much a finger moving on it is heard */
     float32 sq_time;         /* > 0: not a note but a finger moving along the string, this long (s) */
+    int32_t tap;             /* a finger landing on the string (the hand grabbing a shape), not picked */
 } gt_note;
 #define GT_END_LIFT   0      /* the fretting hand lets go                        */
 #define GT_END_REPICK 1      /* the string is played again: the pick stops it    */
@@ -775,6 +776,9 @@ typedef struct {
     float    press;                /* how sharp a fretting finger pushes a note, cents (most) */
     float    bend_miss;            /* how far a bend may land from where it was meant, cents */
     float    fret_noise;           /* fingers moving on the strings: chord changes, slides (fret_noise()) */
+    bool     hand_model;           /* the fretting hand: shifts and fingers landing (hand_model()) */
+    float    press_noise;          /* how loud fingers landing on a shape are (press_noise()) */
+    bool     planned;              /* perform() has planned the hand once */
     bool     warned;
 } guitar;
 
@@ -798,6 +802,9 @@ guitar guitar_new(guitar_kind kind) {
     g.press = kind == GUITAR_CLASSICAL ? 3 : 5;
     g.bend_miss = 12;
     g.fret_noise = kind == GUITAR_CLASSICAL ? 0.3 : 0.5;
+    g.hand_model = true;
+    g.press_noise = 0.3;
+    g.planned = false;
     g.pickup = PICKUP_BRIDGE;
     g.tone = 0.8; g.volume = 1.0;
     g.fingers = kind == GUITAR_CLASSICAL ? 1.0 : 0.0;
@@ -879,6 +886,20 @@ void bend_miss(guitar *g, float cents) { g->bend_miss = cents < 0 ? 0 : cents; }
  * changes and in slides; mostly the wound strings' squeak. 0 none, 0.5 the
  * default (subtle; 0.3 on nylon), 1 a lot. */
 void fret_noise(guitar *g, float amount) { g->fret_noise = amount < 0 ? 0 : amount > 2 ? 2 : amount; }
+/* The fretting hand, worked out from the notes when the guitar is
+ * performed (on by default). It sits in a position, four frets wide. When
+ * the next notes are out of reach it moves, and the fretted notes it
+ * leaves stop a moment before (longer the further it goes): the small
+ * break you hear in a run that changes position. A humanized player
+ * (humanize) also lands a little late; a perfect one doesn't. And when
+ * the notes held in a position make a chord shape a player would grab
+ * (one of the chart shapes), every finger goes down as the shape is
+ * grabbed: a string picked later in the arpeggio was pressed then, a very
+ * faint tap (press_noise). Off: every note as written, nothing else. */
+void hand_model(guitar *g, bool on) { g->hand_model = on; }
+/* how loud fingers landing on a shape are heard: 0 silent, 0.3 the default (faint), 1 clearly */
+void press_noise(guitar *g, float amount) { g->press_noise = amount < 0 ? 0 : amount > 1 ? 1 : amount; }
+
 /* how loud string s squeaks: wound strings do, plain ones barely */
 float gt_squeak_amt(guitar *g, int s) { return g->fret_noise * (g->wound[s] ? 0.022 : 0.003) * (g->gauge[s] / 0.04); }
 
@@ -927,6 +948,7 @@ int gt_note_on(guitar *g, int s, int fret, uint32_t at, int vel, float attack, f
     float tight = g->human >= 0 ? g->human : 0.5;
     a->squeak = gt_squeak_amt(g, s);
     a->sq_time = 0;
+    a->tap = 0;
     a->cents = fret > 0 && attack > 0 ? g->press * (0.35 + 0.65 * (0.5 + 0.5 * gt_hand(g))) * (1.15 - 0.3 * tight) : 0;
     g->on[s] = (int)g->notes.count - 1;
     g->on_fret[s] = fret;
@@ -1352,6 +1374,7 @@ void gt_fret_squeak(guitar *g, int s, uint32_t at, float len, float amount) {
     a->next_gap = 1e9; a->gauge_rel = 1; a->wound = g->wound[s]; a->len = 1; a->cents = 0;
     a->squeak = gt_squeak_amt(g, s) * amount;
     a->sq_time = len;
+    a->tap = 0;
 }
 
 /* A strum across a shape: low to high going down; going up, from the top,
@@ -1594,6 +1617,159 @@ void finish(guitar *g, uint32_t at, uint32_t ring = 2b) {
     g->notes.length = at;
 }
 
+/* ------------------------------------------------------------------ */
+/*  The fretting hand (see hand_model)                                 */
+/* ------------------------------------------------------------------ */
+
+/* a note the hand frets: picked or hammered, on a fret, not a harmonic, squeak or tap */
+bool gt_fretted(gt_note *a) { return a->fret > 0 && a->attack > 0 && a->harmonic <= 1 && a->sq_time <= 0 && a->tap == 0; }
+
+/* do the fingers in claim[] (-1 none) make a chart shape? standard-like tunings only */
+bool gt_is_shape(guitar *g, const int claim[6]) {
+    int shift = 0, k6 = 0;
+    if (!gt_standard_like(g, &shift)) return false;
+    for (int s = 0; s < 6; s++) if (claim[s] > 0) k6++;
+    if (k6 < 3) return false;
+    gt_db_make();
+    for (int k = 0; k < GT_CHORD_DB_N; k++) {
+        bool ok = true;
+        for (int s = 0; s < 6 && ok; s++) if (claim[s] > 0 && gt_db[k][s] != claim[s]) ok = false;
+        if (ok) return true;
+    }
+    return false;
+}
+
+/* a finger landing on string s at fret f at `at`, sounding until `until` (when it's picked) */
+void gt_tap(guitar *g, int s, int f, uint32_t at, uint32_t until) {
+    /* what string s was sounding stops: the finger is on it now */
+    int n = (int)g->notes.count;
+    for (int i = 0; i < n; i++) {
+        if (g->art[i].string != s || g->art[i].sq_time > 0) continue;
+        note_event *e = &g->notes.events[i];
+        if (e->start < at && e->start + e->length > at) { e->length = at - e->start; g->art[i].ends = GT_END_REPICK; }
+    }
+    int capo_here = g->kind != GUITAR_BANJO || s != 4 ? g->capo : 0;
+    int p = (int)g->tuning[s] + f + capo_here;
+    int vel = (int)(6 + 34 * g->press_noise);
+    part_note(&g->notes, at, until > at + 1 ? until - at : 1, (note)(p < 0 ? 0 : p > 127 ? 127 : p), (uint8_t)vel);
+    int id = g->count++;
+    gt_note *a = &g->art[id % GT_MAX];
+    a->string = s; a->palm = 0; a->where = 0; a->fingers = 1; a->attack = 0.25; a->vibrato = 0;
+    a->harmonic = 0; a->fret = f; a->nmoves = 0; a->ends = GT_END_REPICK; a->ring_out = 0; a->lift = 0;
+    a->next_gap = 1e9; a->gauge_rel = g->gauge[s] / gt_gauge0(g->kind, s); a->wound = g->wound[s];
+    a->len = exp2(-(f + capo_here) / 12.0); a->cents = 0; a->squeak = 0; a->sq_time = 0; a->tap = 1;
+}
+
+/* the fingers claimed since the shape began: if they make a chart shape,
+ * each string picked later in it was pressed as the shape was grabbed */
+void gt_taps_for(guitar *g, const int claim[6], const uint32_t first[6], uint32_t from) {
+    if (g->press_noise <= 0 || !gt_is_shape(g, claim)) return;
+    for (int s = 0; s < 6; s++) {
+        if (claim[s] <= 0) continue;
+        uint32_t land = from > MS(12) ? from - MS(12) + MS(3 * s) : MS(3 * s);   /* the fingers go down together, nearly */
+        if (first[s] > land + MS(50)) gt_tap(g, s, claim[s], land, first[s]);
+    }
+}
+
+void gt_plan(guitar *g) {
+    int n = (int)g->notes.count;
+    if (g->planned || !g->hand_model || n == 0 || n > GT_MAX - 96) return;
+    g->planned = true;
+    /* the notes in time order */
+    int order[GT_MAX];
+    for (int i = 0; i < n; i++) {
+        int j = i;
+        while (j > 0 && g->notes.events[order[j - 1]].start > g->notes.events[i].start) { order[j] = order[j - 1]; j--; }
+        order[j] = i;
+    }
+    float tight = g->human >= 0 ? g->human : 1;
+    int pos = -1, last[6], claim[6];
+    uint32_t first[6], from = 0, prev_end = 0;
+    for (int s = 0; s < 6; s++) { last[s] = -1; claim[s] = -1; first[s] = 0; }
+    int i = 0;
+    while (i < n) {
+        /* a group: what starts together (a strum, a chord) */
+        uint32_t t0 = g->notes.events[order[i]].start;
+        int j = i, gmin = 99, gmax = 0;
+        while (j < n && g->notes.events[order[j]].start < t0 + MS(60)) {
+            gt_note *a = &g->art[order[j]];
+            if (gt_fretted(a)) { if (a->fret < gmin) gmin = a->fret; if (a->fret > gmax) gmax = a->fret; }
+            j++;
+        }
+        bool fretted = gmin < 99, moved = false;
+        if (fretted && pos < 0) pos = gmin;
+        else if (fretted && (gmax > pos + 3 || gmin < pos)) {
+            /* the hand moves: the fretted notes left out of reach stop before */
+            int np = gmin < pos || gmax - gmin > 3 ? gmin : gmax - 3;
+            int d = np > pos ? np - pos : pos - np;
+            uint32_t lead = MS(22 + 4 * (d < 8 ? d : 8));
+            uint32_t cut = t0 > lead ? t0 - lead : 0;
+            for (int s = 0; s < 6; s++) {
+                int k = last[s];
+                if (k < 0 || !gt_fretted(&g->art[k])) continue;
+                int f = g->art[k].fret;
+                if (f >= np && f <= np + 3) continue;
+                note_event *e = &g->notes.events[k];
+                if (e->start + e->length <= cut) continue;
+                uint32_t end = cut > e->start + MS(30) ? cut : e->start + MS(30);
+                if (end < e->start + e->length) { e->length = end - e->start; g->art[k].ends = GT_END_LIFT; }
+            }
+            /* a person lands a little late after a jump */
+            uint32_t late = MS((1 - tight) * (3 + 2 * (d < 8 ? d : 8)));
+            if (late > 0) for (int k = i; k < j; k++) g->notes.events[order[k]].start += late;
+            pos = np;
+            moved = true;
+        }
+        /* the shape held: a move, a string wanted at another fret, an open
+         * string where a finger is, or a long pause ends it */
+        bool ends = moved || (t0 > prev_end + SECONDS(2) && i > 0);
+        for (int k = i; k < j && !ends; k++) {
+            gt_note *a = &g->art[order[k]];
+            if (a->sq_time > 0 || a->harmonic > 1) continue;
+            int s = a->string;
+            if (s < 0 || s >= 6) continue;
+            if (gt_fretted(a) && claim[s] > 0 && claim[s] != a->fret) ends = true;
+            if (a->fret == 0 && a->attack > 0 && claim[s] > 0) ends = true;
+        }
+        if (ends) {
+            gt_taps_for(g, claim, first, from);
+            for (int s = 0; s < 6; s++) claim[s] = -1;
+        }
+        bool none = true;
+        for (int s = 0; s < 6; s++) if (claim[s] > 0) none = false;
+        if (none) from = t0;
+        for (int k = i; k < j; k++) {
+            int o = order[k];
+            gt_note *a = &g->art[o];
+            int s = a->string;
+            if (s < 0 || s >= 6 || a->sq_time > 0) continue;
+            last[s] = o;
+            if (gt_fretted(a) && claim[s] <= 0) { claim[s] = a->fret; first[s] = g->notes.events[o].start; }
+        }
+        prev_end = t0;                                         /* (when the last group began) */
+        i = j;
+    }
+    gt_taps_for(g, claim, first, from);
+
+    /* the taps went on the end: everything back in time order, notes and their table together */
+    n = (int)g->notes.count;
+    for (int k = 0; k < n; k++) {
+        int j = k;
+        while (j > 0 && g->notes.events[order[j - 1]].start > g->notes.events[k].start) { order[j] = order[j - 1]; j--; }
+        order[j] = k;
+    }
+    part sorted = part_new(g->notes.length);
+    for (int k = 0; k < n; k++) {
+        note_event e = g->notes.events[order[k]];
+        part_note(&sorted, e.start, e.length, e.pitch, e.velocity);
+        gt_tab[k] = g->art[order[k]];
+    }
+    for (int k = 0; k < n; k++) g->art[k] = gt_tab[k];
+    sorted.length = g->notes.length;
+    g->notes = sorted;
+    g->count = n;
+}
+
 /* Everything played on g, as a sound: strings, then the body (acoustic,
  * classical, banjo) or the pickups (electric: put it through amp()). */
 sound perform(guitar *g) {
@@ -1604,6 +1780,7 @@ sound perform(guitar *g) {
     ins.knob[1] = g->action;
     ins.knob[7] = g->take;
     ins.tail = 12;
+    gt_plan(g);
     /* the notes, GT_MAX at a time: each lot is played with its own copy of the table */
     sound out = sound_silence(g->notes.length);
     int n = (int)g->notes.count;
