@@ -276,9 +276,10 @@ stereo cymbal_voice(voice v) {
             float w = 2 * PI * f / rate;
             float ring = hat ? 0.5 + 0.6 * (0.5 + 0.5 * hsh(salt * 1000 + m * 7 + 1))
                        : p == CRASH_N ? 1.4 + 1.6 * (0.5 + 0.5 * hsh(salt * 1000 + m * 7 + 1))
-                       : 2.0 + 2.5 * (0.5 + 0.5 * hsh(salt * 1000 + m * 7 + 1));
+                       : 1.2 + 1.4 * (0.5 + 0.5 * hsh(salt * 1000 + m * 7 + 1));
             ring *= pow(3000 / f, 0.3);                            /* the highs die first */
-            float shut = hat ? 0.03 + 0.03 * (0.5 + 0.5 * hsh(salt * 1000 + m * 7 + 2)) : 0.08;
+            /* what a stroke leaves when the next one lands (or the hand grabs a crash) */
+            float shut = hat ? 0.03 + 0.03 * (0.5 + 0.5 * hsh(salt * 1000 + m * 7 + 2)) : p == CRASH_N ? 0.5 : 0.22;
             float r = exp(-1 / ((closed ? shut : ring) * rate)), rc = exp(-1 / (shut * rate));
             st.c1[m] = 2 * r * cos(w); st.c2[m] = r * r;
             st.d1[m] = 2 * rc * cos(w); st.d2[m] = rc * rc;
@@ -288,7 +289,8 @@ stereo cymbal_voice(voice v) {
         }
         st.nenv = 1;
     }
-    if (!v->gate && !st.choked && p == OPEN_N) {              /* the foot closes the hat */
+    /* the foot closes the open hat; on the ride, the next stroke takes over the ring */
+    if (!v->gate && !st.choked && p != HAT_N && p != PEDAL_N) {
         st.choked = true;
         for (int m = 0; m < CY_N; m++) { st.c1[m] = st.d1[m]; st.c2[m] = st.d2[m]; }
     }
@@ -297,7 +299,7 @@ stereo cymbal_voice(voice v) {
     float click = t < contact ? sin(PI * t / contact) : 0;
     float ntau = closed ? 0.004 : p == CRASH_N ? 0.03 : p == OPEN_N ? 0.012 : 0.006;
     st.nenv *= exp(-1 / (ntau * rate));
-    float x = vel * (click * (p == BELL_N ? 2.5 : 1.2) + noise() * st.nenv * (p == CRASH_N ? 0.6 : 0.35));
+    float x = vel * (click * (p == BELL_N ? 2.5 : 1.2) + noise() * st.nenv * (p == CRASH_N ? 0.6 : hat ? 0.35 : 0.12));
     float l = 0, r = 0;
     for (int m = 0; m < CY_N; m++) {
         float y = st.g[m] * x + st.c1[m] * st.y1[m] - st.c2[m] * st.y2[m];
@@ -305,7 +307,7 @@ stereo cymbal_voice(voice v) {
         if (m % 2) r += y; else l += y;
     }
     /* and the sizzle between the modes: a closed hat is mostly this */
-    float sz = noise() * vel * exp(-t / (closed ? (p == PEDAL_N ? 0.012 : 0.022) : 0.25)) * (st.choked ? exp(-(t - v->held) / 0.02) : 1);
+    float sz = noise() * vel * exp(-t / (closed ? (p == PEDAL_N ? 0.012 : 0.022) : 0.25)) * (st.choked ? exp(-(t - v->held) / (hat ? 0.02 : 0.15)) : 1);
     float szw = hat ? 0.5 : 0.12;
     l += szw * sz; r += szw * sz;
     float k = 1 - exp(-2 * PI * (hat ? 2500 : 300) / rate);
@@ -327,6 +329,7 @@ bool machine = false;          /* the outro: quantized, every hit the same */
  * cymbals, the snare laid back, the kick on it, and none of it exact. */
 void hit(part *p, int bar, float sixteenth, int pitch, int vel, uint32_t len = 240) {
     uint32_t at = AT[bar] + (uint32_t)(sixteenth * 240);
+    if ((pitch == RIDE_N || pitch == BELL_N) && len == 240) len = pitch == BELL_N ? 720 : 480;
     hits++;
     float ms = 0;
     if (!machine) {
@@ -468,13 +471,13 @@ void drummer(void) {
 /* the kit, miked: each drum its own EQ, the overheads' spread, then the
  * bus: glued, and a crushed copy underneath (the processed, looped feel) */
 sound kit_mix(void) {
-    sound k = synth(kick_voice, p_kick);
+    sound k = sound_gain(synth(kick_voice, p_kick), -8);
     k = fx_eq(fx_eq(k, EQ_PEAK, 380, -5, 0.9), EQ_PEAK, 3800, 3, 1.0);
-    sound sn = synth(snare_voice, p_snare);
+    sound sn = sound_gain(synth(snare_voice, p_snare), 2);
     sn = fx_eq(fx_eq(sn, EQ_HIGHPASS, 90, 0, 0.7), EQ_PEAK, 240, 2, 1.0);
-    sound tm = sound_pan(synth(tom_voice, p_toms), -0.15);
+    sound tm = sound_pan(sound_gain(synth(tom_voice, p_toms), -7), -0.15);
     tm = fx_eq(tm, EQ_HIGHPASS, 55, 0, 0.7);
-    sound cy = synth(cymbal_voice, p_cym);
+    sound cy = sound_gain(synth(cymbal_voice, p_cym), -20);
     cy = fx_eq(cy, EQ_HIGHPASS, 280, 0, 0.7);
     sound kit = mix(mix(k, sn), mix(tm, cy));
     sound glued = fx_compress(kit, -18, 3, 12, 120, 3);
@@ -930,9 +933,11 @@ sound lead_part(bool climax) {
 /*  The mix                                                            */
 /* ------------------------------------------------------------------ */
 
-/* Levels: each part measured alone where it plays, then set against
- * the drums (constant gains: nothing waits for the whole song). */
-float G_KIT = 0, G_BASS = 0, G_RING = 0, G_WALL = 0, G_LEAD = 0, G_EP = 0, G_TRON = 0, G_GLOCK = 0, G_SWELL = 0;
+/* Levels: each part rendered alone and measured where it plays (dBFS,
+ * against a reference tone), then set to sit where it should: the drums
+ * and the voice in front, the bass under the kick, the keys behind
+ * (constant gains: nothing waits for the whole song). */
+float G_KIT = 0, G_BASS = 4.5, G_RING = -4.5, G_WALL = -12.5, G_LEAD = -9.5, G_EP = -11, G_TRON = -6.5, G_GLOCK = -5.5, G_SWELL = 4;
 
 sound song(void) {
     tempo(84bpm);
