@@ -79,6 +79,7 @@ sound in_room(sound s, float amount) { return fx_reverb(s, 0.22, 0.45, 0.55, amo
 /* the chain every guitar here goes through */
 bool CURVE_CAB = false, NO_ROOM = false, NO_HISS = false;
 sound rig(sound di, float gain_db) {
+    amp_noise(0);                                      /* the noise is ours, below */
     if (!NO_HISS) di = with_hiss(di, -66, -72);          /* before the amp: it amplifies its own noise */
     sound s = CURVE_CAB ? amp(di, gain_db) : amp_miked(di, gain_db);
     return NO_ROOM ? s : in_room(s, 0.14);

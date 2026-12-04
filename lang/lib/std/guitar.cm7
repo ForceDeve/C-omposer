@@ -115,6 +115,7 @@ typedef struct {
     float32 squeak;          /* fret noise: how much a finger moving on it is heard */
     float32 sq_time;         /* > 0: not a note but a finger moving along the string, this long (s) */
     int32_t tap;             /* a finger landing on the string (the hand grabbing a shape), not picked */
+    float32 push;            /* how much the pick's push before it lets go is heard (pick_attack) */
 } gt_note;
 #define GT_END_LIFT   0      /* the fretting hand lets go                        */
 #define GT_END_REPICK 1      /* the string is played again: the pick stops it    */
@@ -221,6 +222,7 @@ typedef struct {
     float damp, damp_k;            /* 0 ringing .. 1 stopped, and its slew */
     /* the pluck */
     float width, amp, scrape, exc_end, t_end;
+    float contact, pre;            /* the pick holding the string aside before it snaps off: how long, how much */
     float tilt_c, tilt_g, tilt, bright_c, bright, hp;
     int   comb_len, ci;
     float cb[GT_COMB];
@@ -363,7 +365,13 @@ gt_string_st gt_setup(voice v, int kind) {
     st.ci = 0;
     for (int i = 0; i < GT_COMB; i++) st.cb[i] = 0;
     st.exc_end = st.width + 0.02;
-    st.t_end = st.exc_end + st.comb_len / rate;
+    /* A pick doesn't strike: it pushes the string aside (a millisecond or
+     * three, quicker the harder) and the string snaps off it. The pickup
+     * hears the push as a slow swell the wrong way, then the snap: through
+     * gain, the "chuck" at the front of a note. Fingers roll off softer. */
+    st.contact = n.push > 0 && n.attack > 0 ? (0.0035 - 0.0024 * vel) * (1 - 0.7 * f) : 0;
+    st.pre = 0.09 * n.push * (1 - f);
+    st.t_end = st.contact + st.exc_end + st.comb_len / rate;
 
     /* electric pickups: positions as fractions of the string from the bridge
      * (25.5" single coils; 24.75" humbuckers, two coils each) */
@@ -498,17 +506,19 @@ stereo gt_string(voice v, int kind) {
     /* the pluck (only while it lasts) */
     float e = 0, air = 0;
     if (t < st.t_end) {
-        float push = t < st.width ? 0.5 - 0.5 * cos(2 * GT_PI * t / st.width) : 0;
+        float te = t - st.contact;                               /* from the moment it snaps off */
+        float push = te >= 0 && te < st.width ? 0.5 - 0.5 * cos(2 * GT_PI * te / st.width) : 0;
+        float pre = te < 0 ? -st.pre * sin(GT_PI * t / st.contact) : 0;   /* held aside, slowly */
         st.tilt += st.tilt_c * (push - st.tilt);
         float scr = 0;
-        if (t < st.exc_end) {
+        if (te >= 0 && te < st.exc_end) {
             float nz = noise();
-            scr = (nz - st.hp) * exp(-t / 0.003) * st.scrape;   /* a little scrape: highs of noise */
+            scr = (nz - st.hp) * exp(-te / 0.003) * st.scrape;   /* a little scrape: highs of noise */
             st.hp += 0.3 * (nz - st.hp);
             air = scr * 0.5;
         }
         st.bright += st.bright_c * (st.tilt * st.tilt_g + scr - st.bright);
-        float x = st.bright * st.amp;
+        float x = (st.bright + pre) * st.amp;
         int j = st.ci - st.comb_len;
         if (j < 0) j += GT_COMB;
         e = x - st.cb[j];                                      /* plucked at `where`: a comb */
@@ -776,6 +786,7 @@ typedef struct {
     float    press;                /* how sharp a fretting finger pushes a note, cents (most) */
     float    bend_miss;            /* how far a bend may land from where it was meant, cents */
     float    fret_noise;           /* fingers moving on the strings: chord changes, slides (fret_noise()) */
+    float    pick_attack;          /* the pick's push before the snap, heard (pick_attack()) */
     bool     hand_model;           /* the fretting hand: shifts and fingers landing (hand_model()) */
     float    press_noise;          /* how loud fingers landing on a shape are (press_noise()) */
     bool     planned;              /* perform() has planned the hand once */
@@ -803,6 +814,7 @@ guitar guitar_new(guitar_kind kind) {
     g.bend_miss = 12;
     g.fret_noise = kind == GUITAR_CLASSICAL ? 0.3 : 0.5;
     g.hand_model = true;
+    g.pick_attack = kind == GUITAR_ELECTRIC ? 0.6 : kind == GUITAR_CLASSICAL ? 0.2 : 0.4;
     g.press_noise = 0.3;
     g.planned = false;
     g.pickup = PICKUP_BRIDGE;
@@ -900,6 +912,11 @@ void fret_noise(guitar *g, float amount) { g->fret_noise = amount < 0 ? 0 : amou
  * grabbed: a string picked later in the arpeggio was pressed then, a very
  * faint tap (press_noise). Off: every note as written, nothing else. */
 void hand_model(guitar *g, bool on) { g->hand_model = on; }
+/* The pick's push before it lets go: the string held aside a millisecond
+ * or three, then snapping off. Gain makes it the front of every note.
+ * 0 none (the old, instant pluck), 0.6 an electric's default, 1 a lot. */
+void pick_attack(guitar *g, float amount) { g->pick_attack = amount < 0 ? 0 : amount > 1.5 ? 1.5 : amount; }
+
 /* how loud fingers landing on a shape are heard: 0 silent, 0.3 the default (faint), 1 clearly */
 void press_noise(guitar *g, float amount) { g->press_noise = amount < 0 ? 0 : amount > 1 ? 1 : amount; }
 
@@ -952,6 +969,7 @@ int gt_note_on(guitar *g, int s, int fret, uint32_t at, int vel, float attack, f
     a->squeak = gt_squeak_amt(g, s);
     a->sq_time = 0;
     a->tap = 0;
+    a->push = attack >= 0.9 && harmonic <= 1 ? g->pick_attack : 0;
     a->cents = fret > 0 && attack > 0 ? g->press * (0.35 + 0.65 * (0.5 + 0.5 * gt_hand(g))) * (1.15 - 0.3 * tight) : 0;
     g->on[s] = (int)g->notes.count - 1;
     g->on_fret[s] = fret;
@@ -1378,6 +1396,7 @@ void gt_fret_squeak(guitar *g, int s, uint32_t at, float len, float amount) {
     a->squeak = gt_squeak_amt(g, s) * amount;
     a->sq_time = len;
     a->tap = 0;
+    a->push = 0;
 }
 
 /* A strum across a shape: low to high going down; going up, from the top,
@@ -1663,7 +1682,7 @@ void gt_tap(guitar *g, int s, int f, uint32_t at, uint32_t until) {
     a->string = s; a->palm = 0; a->where = 0; a->fingers = 1; a->attack = 0.25; a->vibrato = 0;
     a->harmonic = 0; a->fret = f; a->nmoves = 0; a->ends = GT_END_REPICK; a->ring_out = 0; a->lift = 0;
     a->next_gap = 1e9; a->gauge_rel = g->gauge[s] / gt_gauge0(g->kind, s); a->wound = g->wound[s];
-    a->len = exp2(-(f + capo_here) / 12.0); a->cents = 0; a->squeak = 0; a->sq_time = 0; a->tap = 1;
+    a->len = exp2(-(f + capo_here) / 12.0); a->cents = 0; a->squeak = 0; a->sq_time = 0; a->tap = 1; a->push = 0;
 }
 
 /* the fingers claimed since the shape began: if they make a chart shape,
@@ -1946,15 +1965,115 @@ sound gt_biased(sound s, float amount) {
     return effect(s, b);
 }
 
-/* The head: two tube stages; gain_db drives it */
+/* How much the power stage is there (amp_power) and how loud the rig's
+ * own noise is (amp_noise): for every amp after the call */
+float gt_amp_power = 1, gt_amp_noise = 1, gt_amp_hum_hz = 50;
+
+/* The power stage, 0 to 1 (default 1): the supply sags when you dig in
+ * (the attack squashes, the note blooms as it recovers), the output tubes
+ * saturate and shift their bias on big chords, the transformer rounds the
+ * lows. 0: the two preamp stages only, as before. */
+void amp_power(float amount) { gt_amp_power = amount < 0 ? 0 : amount > 2 ? 2 : amount; }
+/* The rig's noise under everything: hiss, and mains hum (50 Hz, or 60),
+ * from before the preamp, so gain brings it up between notes, as on a
+ * real rig. 1 the default, 0 digital silence. */
+void amp_noise(float amount, float hum_hz = 50) { gt_amp_noise = amount < 0 ? 0 : amount; gt_amp_hum_hz = hum_hz; }
+
+typedef struct { float env, lf_l, lf_r; } gt_pow_st;
+stereo gt_power(voice v) {
+    keep gt_pow_st st;
+    float rate = v->rate, sag = v->knob[0], drive = v->knob[1];
+    float l = v->in.l, r = v->in.r;
+    /* the supply: charged slowly back, drained fast by a loud chord */
+    float p = 0.5 * (l * l + r * r);
+    float k = p > st.env ? 1 - exp(-1 / (0.004 * rate)) : 1 - exp(-1 / (0.14 * rate));
+    st.env += (p - st.env) * k;
+    float level = sqrt(st.env);
+    float gs = 1 / (1 + sag * 1.6 * level);
+    float bias = 0.22 * sag * level;                           /* the grid charges: one side clips sooner */
+    float yl = (tanh(drive * gs * l + bias) - tanh(bias)) / drive;
+    float yr = (tanh(drive * gs * r + bias) - tanh(bias)) / drive;
+    /* the transformer: its lows saturate first */
+    float c = 1 - exp(-2 * 3.14159265 * 120 / rate);
+    st.lf_l += c * (yl - st.lf_l);
+    st.lf_r += c * (yr - st.lf_r);
+    yl += 0.8 * tanh(1.25 * st.lf_l) - st.lf_l;
+    yr += 0.8 * tanh(1.25 * st.lf_r) - st.lf_r;
+    return stereo_of(yl * (1 + 0.6 * sag), yr * (1 + 0.6 * sag));   /* (about the same level as without) */
+}
+sound gt_power_amp(sound s, float sag, float drive) {
+    instrument b;
+    b.voice_stereo = gt_power;
+    b.knob[0] = sag;
+    b.knob[1] = drive;
+    return effect(s, b);
+}
+
+stereo gt_rig_noise(voice v) {
+    float a = v->knob[0], hz = v->knob[1], t = v->t;
+    float h = 0.0002 * a * (sin(6.2831853 * hz * t) + 0.5 * sin(6.2831853 * 3 * hz * t) + 0.3 * sin(6.2831853 * 5 * hz * t));
+    float n = 0.00025 * a * noise() + h;
+    return stereo_of(v->in.l + n, v->in.r + n);
+}
+sound gt_with_noise(sound s, float amount, float hum_hz) {
+    instrument b;
+    b.voice_stereo = gt_rig_noise;
+    b.knob[0] = amount;
+    b.knob[1] = hum_hz;
+    return effect(s, b);
+}
+
+/* A microphonic pickup: its cover or windings are loose, so they hear the
+ * speaker, which plays them back louder: a loop at the pickup's own
+ * resonance. While you play, the amp is full of the strings and the loop
+ * gives back less than it takes; stop, and it blooms into a squeal out of
+ * the noise. A broken cheap guitar did this on records people love. Put it
+ * on the guitar's sound before the amp: amp(squeal(perform(&g)), ...).
+ * amount 0..2 (1: it squeals in gaps of a beat or so; 2: almost at once),
+ * hz where the pickup rings (2-4 kHz). */
+typedef struct { float x1, x2, y1, y2, env; } gt_fb_st;
+stereo gt_feedback(voice v) {
+    keep gt_fb_st st;
+    float rate = v->rate, amount = v->knob[0], hz = v->knob[1], t = v->t;
+    float x = v->in.l + v->in.r;
+    float a = fabs(x);
+    float k = a > st.env ? 1 - exp(-1 / (0.002 * rate)) : 1 - exp(-1 / (0.09 * rate));
+    st.env += (a - st.env) * k;
+    /* what goes round the loop: more when the strings are quiet */
+    float G = (1 + 0.35 * amount) / (1 + st.env / (0.006 + 0.006 * amount));
+    /* the pickup's resonance, wandering as the guitar moves in front of the speaker */
+    float f = hz * (1 + 0.004 * sin(6.2831853 * 0.23 * t) + 0.0025 * sin(6.2831853 * 0.61 * t + 1));
+    float w = 6.2831853 * f / rate, al = sin(w) / (2 * 28);
+    float u = 0.03 * tanh(G * st.y1 / 0.03) + 1e-5 * noise();    /* the amp: it limits the loop; its hiss starts it */
+    float y = (al * u - al * st.x2 - (-2 * cos(w)) * st.y1 - (1 - al) * st.y2) / (1 + al);
+    st.x2 = st.x1; st.x1 = u;
+    st.y2 = st.y1; st.y1 = y;
+    return stereo_of(v->in.l + y, v->in.r + y);
+}
+sound squeal(sound di, float amount = 1, float hz = 2700) {
+    instrument b;
+    b.voice_stereo = gt_feedback;
+    b.knob[0] = amount;
+    b.knob[1] = hz;
+    return effect(di, b);
+}
+
+/* The head: the rig's noise, two tube stages, a power stage; gain_db drives it */
 sound amp_head(sound di, float gain_db) {
     float g1 = gain_db * 0.6, g2 = gain_db * 0.4;
+    if (gt_amp_noise > 0) di = gt_with_noise(di, gt_amp_noise, gt_amp_hum_hz);
     sound s = fx_eq(di, EQ_HIGHPASS, 110, 0, 0.7);
     s = fx_eq(s, EQ_PEAK, 720, gain_db > 15 ? 8 : 2, 0.7);
     s = fx_eq(s, EQ_LOWPASS, 6000, 0, 0.7);
     s = fx_drive(gt_biased(s, 0.25 / pow(10, g1 / 20)), g1, 0.55, 1);
     s = fx_eq(s, EQ_HIGHPASS, 30, 0, 0.7);
     s = fx_drive(gt_biased(s, 0.15 / pow(10, g2 / 20)), g2, 0.5, 1);
+    if (gt_amp_power > 0) {
+        /* more gain, a harder-worked power stage */
+        float sag = gt_amp_power * (gain_db < 10 ? 0.35 : gain_db < 25 ? 0.8 : 1.0);
+        float drive = gain_db < 10 ? 1.2 : gain_db < 25 ? 2.0 : 2.6;
+        s = gt_power_amp(s, sag, drive);
+    }
     return fx_eq(s, EQ_HIGHPASS, 30, 0, 0.7);
 }
 

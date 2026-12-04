@@ -39,6 +39,8 @@ const string P[4] = { "E", "G#m", "Amaj7", "Am6" };
 
 /* the A/B clips' levels (see the end): each to -18 dB RMS */
 float AB_OLD_ALONE = -3.53, AB_NEW_ALONE = -3.66, AB_OLD_SONG = 0.16, AB_NEW_SONG = -0.25;
+/* the pick's attack for the riff and the lead (the A/Bs switch it off) */
+float PICK = 0.6;
 
 #define INTRO 0
 #define VERSE 4
@@ -180,6 +182,7 @@ sound riff_take(uint32_t n, int bar0) {
     take(&g, n);
     gauge(&g, GAUGE_ELECTRIC_11);
     humanize(&g, 0.82);
+    pick_attack(&g, PICK);
     for (int bar = 0; bar < 4; bar++) {
         riff_chord cur = riff_at(bar, 'C');
         for (int i = 0; i < 8; i++) {
@@ -241,14 +244,15 @@ sound old_riff_take(uint32_t n, int bar0) {
 /*  The lead: down the neck, bends in tones                             */
 /* ------------------------------------------------------------------ */
 
-sound lead_part(void) {
+sound lead_at(int bar0) {
     guitar g = electric(HUMBUCKER_NECK);
     take(&g, 31);
     humanize(&g, 0.8);
+    pick_attack(&g, PICK);
     bend_miss(&g, 10);
     g.tone = 0.55;
     g.vibrato = 14;
-    uint32_t t = SOLO * 1bar;
+    uint32_t t = bar0 * 1bar;
     /* E, 12th position: B4, a full bend to C#5, back; E5 F#5 C#5 */
     pick(&g, 4, 12, t, 96);
     bend(&g, 4, 1, t + 0.5b, 0.5b);
@@ -280,12 +284,13 @@ sound lead_part(void) {
     release(&g, 5, t + 2b, 0.5b);
     pick(&g, 3, 5, t + 2.5b, 84);
     harmonic(&g, 4, 12, t + 3b, 90);               /* B4: the 5th, pointing home */
-    finish(&g, OUTRO * 1bar + 2b, 2b);
+    finish(&g, (bar0 + 4) * 1bar + 2b, 2b);
     sound s = fx_compress(perform(&g), -36, 5, 8, 220, 14);
     s = amp_miked(s, 26);
     s = fx_eq(s, EQ_HIGHPASS, 200, 0, 0.7);
     return fx_delay(s, 0.75b, 0.3, 0.35, 0.18, true);
 }
+sound lead_part(void) { return lead_at(SOLO); }
 
 /* ------------------------------------------------------------------ */
 /*  The outro: nylon harmonics, and the top of the last chord           */
@@ -354,3 +359,64 @@ sound ab_new_alone(void) { tempo(80bpm); return sound_gain(room(ab_two(riff_take
 /* in the song, over the acoustic: the old one's notes fight its chords */
 sound ab_old_in_song(void) { tempo(80bpm); return sound_gain(room(mix(ab_acoustic(), sound_gain(ab_two(old_riff_take(1, 0), old_riff_take(2, 0)), -7))), AB_OLD_SONG); } //viz
 sound ab_new_in_song(void) { tempo(80bpm); return sound_gain(room(mix(ab_acoustic(), sound_gain(ab_two(riff_take(1, 0), riff_take(2, 0)), -7))), AB_NEW_SONG); } //viz
+
+/* ------------------------------------------------------------------ */
+/*  A/B: the distorted tone, one thing at a time (the new riff alone,   */
+/*  two takes; each pair matched in loudness, measured once)            */
+/* ------------------------------------------------------------------ */
+
+float AB_POWER_OFF = -3.74, AB_POWER_ON = -2.53, AB_NOISE_OFF = 0.32, AB_NOISE_ON = 0.32;
+float AB_PICK_OFF = -2.48, AB_PICK_ON = -2.53, AB_LEAD_BEFORE = -1.72, AB_LEAD_AFTER = -1.10;
+
+sound riff_alone(void) { return room(ab_two(riff_take(1, 0), riff_take(2, 0))); }
+sound with_rig(float power, float noise, float pick, float gain) {
+    amp_power(power); amp_noise(noise); PICK = pick;
+    sound s = sound_gain(riff_alone(), gain);
+    amp_power(1); amp_noise(1); PICK = 0.6;
+    return s;
+}
+/* the power stage: the supply sagging under the chords, the output tubes, the transformer */
+sound ab_power_off(void) { tempo(80bpm); return with_rig(0, 0, 0.6, AB_POWER_OFF); } //viz
+sound ab_power_on(void)  { tempo(80bpm); return with_rig(1, 0, 0.6, AB_POWER_ON); } //viz
+/* the pick pushing the string before it snaps off */
+sound ab_pick_off(void) { tempo(80bpm); return with_rig(1, 1, 0, AB_PICK_OFF); } //viz
+sound ab_pick_on(void)  { tempo(80bpm); return with_rig(1, 1, 0.6, AB_PICK_ON); } //viz
+/* the lead you liked, before all three and after */
+sound ab_lead_before(void) {
+    tempo(80bpm); amp_power(0); amp_noise(0); PICK = 0;
+    sound s = lead_at(0);
+    amp_power(1); amp_noise(1); PICK = 0.6;
+    return sound_gain(room(s), AB_LEAD_BEFORE);
+} //viz
+sound ab_lead_after(void) { tempo(80bpm); return sound_gain(room(lead_at(0)), AB_LEAD_AFTER); } //viz
+
+/* ------------------------------------------------------------------ */
+/*  The squeal: a microphonic pickup feeding back in the gaps           */
+/* ------------------------------------------------------------------ */
+
+/* chords, then stops: in each stop the loop blooms out of the noise, and
+ * the next chord swallows it */
+sound stops(float squeal_amount) {
+    guitar g = electric(HUMBUCKER_BRIDGE);
+    gauge(&g, GAUGE_ELECTRIC_11);
+    humanize(&g, 0.82);
+    pick_attack(&g, PICK);
+    const string ch[4] = { "E5", "A5", "C5", "B5" };
+    for (int bar = 0; bar < 4; bar++) {
+        int f[6];
+        chord_shape(&g, ch[bar], f);
+        uint32_t t = bar * 1bar;
+        strum(&g, f, t, DOWN, 116, 7);
+        strum(&g, f, t + 0.5b, DOWN, 100, 7);
+        strum(&g, f, t + 1b, DOWN, 108, 7);
+        mute_all(&g, t + 1.5b);                         /* the stop: the hand damps it, the amp stays on */
+    }
+    finish(&g, 4bars, 1b);
+    sound di = perform(&g);
+    if (squeal_amount > 0) di = squeal(di, squeal_amount, 2900);
+    return room(fx_eq(amp_miked(di, AMP_CRUNCH), EQ_HIGHPASS, 90, 0, 0.7));
+}
+sound squeal_demo(void) { tempo(80bpm); return stops(1.2); } //viz
+/* the rig's hiss and hum: heard in the stops (under a riff that never stops, as on a record, it hides) */
+sound ab_noise_off(void) { tempo(80bpm); amp_noise(0); sound s = sound_gain(stops(0), AB_NOISE_OFF); amp_noise(1); return s; } //viz
+sound ab_noise_on(void)  { tempo(80bpm); return sound_gain(stops(0), AB_NOISE_ON); } //viz
