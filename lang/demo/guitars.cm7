@@ -8,6 +8,9 @@
  *   ▶ pickups                       one phrase on each pickup of an electric
  *   ▶ clean, riff, solo             the electric through its amp
  *   ▶ banjo_roll                    a five-string banjo
+ *   ▶ bass_groove                   a bass, fingers, a Precision into a clean rig
+ *   ▶ bass_pick                     a bass with a pick, a Jazz's bridge pickup, driven
+ *   ▶ bass5_low                     a five-string's low B
  *   ▶ main                          everything
  *
  * What a guitar does by itself (listen for it, then hear it taken away):
@@ -300,6 +303,57 @@ sound hand_run(bool on) {
 }
 sound hand_ab(void) { return sound_then(hand_run(true), hand_run(false)); } //viz
 
+/* A bass line in E minor. A bassist keeps it tight: the plucking hand's
+ * fingers come back onto the string (a short note), the fretting hand
+ * lifts off it, and the dead notes ('x') are the hand on the strings,
+ * plucked: the groove's percussion. Each step: string, fret (-1 a dead
+ * note on that string, -2 a rest), how long it rings in eighths. */
+const int BASS_LINE[31][3] = {                          /* 32 eighths: four bars */
+    { 0, 0, 1 }, { 0, 0, 1 }, { 0, -1, 1 }, { 0, 0, 1 }, { 0, 3, 1 }, { 1, 0, 1 }, { 1, -1, 1 }, { 1, 2, 1 },
+    { 0, 0, 2 }, { 0, 0, 1 }, { 0, -1, 1 }, { 2, 0, 1 }, { 1, 2, 1 }, { 1, 0, 1 }, { 0, 3, 1 },
+    { 0, 5, 1 }, { 0, 5, 1 }, { 1, -1, 1 }, { 0, 5, 1 }, { 1, 0, 1 }, { 1, 2, 1 }, { 1, -1, 1 }, { 2, 0, 1 },
+    { 1, 2, 1 }, { 1, 2, 1 }, { 1, -1, 1 }, { 1, 2, 1 }, { 2, 2, 1 }, { 2, 0, 1 }, { 1, 2, 1 }, { 1, 0, 1 },
+};
+void bass_line(guitar *g, uint32_t at, int vel) {
+    uint32_t t = at;
+    for (int i = 0; i < 31; i++) {
+        int s = BASS_LINE[i][0], f = BASS_LINE[i][1];
+        uint32_t len = BASS_LINE[i][2] * 0.5b;
+        if (f >= 0) {
+            pick(g, s, f, t, (i % 2 == 0 ? vel + 6 : vel - 4));
+            mute(g, s, t + len - 0.08b);                   /* lifted just before the next: tight */
+        } else if (f == -1) ghost(g, s, t, vel - 30);
+        t += len;
+    }
+}
+sound bass_groove(void) { //viz
+    tempo(96bpm);
+    guitar g = bass(BASS_P);
+    humanize(&g, 0.85);
+    bass_line(&g, 0, 92);
+    bass_line(&g, 4bars, 96);
+    finish(&g, 8bars, 1b);
+    return fx_reverb(sound_gain(bass_amp(perform(&g), AMP_CLEAN), 3), 0.2, 0.8, 0.6, 0.06);
+}
+sound bass_pick(void) { //viz
+    tempo(96bpm);
+    guitar g = bass(BASS_J_BRIDGE);
+    g.fingers = 0;                                          /* a pick */
+    humanize(&g, 0.9);
+    bass_line(&g, 0, 100);
+    finish(&g, 4bars, 1b);
+    return fx_reverb(sound_gain(bass_amp(perform(&g), AMP_CRUNCH, 0.75), 2), 0.2, 0.8, 0.6, 0.06);
+}
+sound bass5_low(void) { //viz
+    tempo(80bpm);
+    guitar g = bass5(BASS_HUMBUCKER);
+    humanize(&g, 0.85);
+    const int frets[8] = { 0, 0, 3, 5, 0, 0, 5, 3 };       /* B, B, D, E on the low string */
+    for (int i = 0; i < 8; i++) { pick(&g, 0, frets[i], i * 1b, 100); mute(&g, 0, i * 1b + 0.85b); }
+    finish(&g, 2bars, 1b);
+    return sound_gain(bass_amp(perform(&g), AMP_CLEAN), 3);
+}
+
 void main() {
     play(fingerpicking());
     play(strumming());
@@ -308,4 +362,5 @@ void main() {
     play(riff());
     play(riff_and_solo());
     play(banjo_roll());
+    play(bass_groove());
 }

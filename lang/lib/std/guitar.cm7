@@ -50,14 +50,18 @@
 /*  Kinds, pickups, tunings                                            */
 /* ------------------------------------------------------------------ */
 
-typedef enum { GUITAR_ACOUSTIC, GUITAR_CLASSICAL, GUITAR_ELECTRIC, GUITAR_BANJO } guitar_kind;
+typedef enum { GUITAR_ACOUSTIC, GUITAR_CLASSICAL, GUITAR_ELECTRIC, GUITAR_BANJO, GUITAR_BASS } guitar_kind;
 
 /* Which pickups an electric uses. Single coils (a Strat's five-way switch)
  * are glassy and bright; humbuckers (two coils side by side) are thick
  * and warm. In-between settings mix two pickups: the hollow "quack". */
 typedef enum {
     PICKUP_NECK, PICKUP_NECK_MIDDLE, PICKUP_MIDDLE, PICKUP_MIDDLE_BRIDGE, PICKUP_BRIDGE,
-    HUMBUCKER_NECK, HUMBUCKER_BOTH, HUMBUCKER_BRIDGE
+    HUMBUCKER_NECK, HUMBUCKER_BOTH, HUMBUCKER_BRIDGE,
+    /* a bass's: a Precision's split coil (round, punchy), a Jazz's two
+     * single coils (the neck warm, the bridge nasal and growly, both
+     * scooped), a MusicMan's humbucker near the bridge (bright, aggressive) */
+    BASS_P, BASS_J_NECK, BASS_J_BRIDGE, BASS_J_BOTH, BASS_HUMBUCKER
 } pickup;
 
 typedef enum { DOWN, UP } stroke;
@@ -69,6 +73,8 @@ const note TUNING_DADGAD[6]   = { D2, A2, D3, G3, A3, D4 };
 const note TUNING_OPEN_G[6]   = { D2, G2, D3, G3, B3, D4 };
 const note TUNING_OPEN_D[6]   = { D2, A2, D3, F#3, A3, D4 };
 const note TUNING_BANJO[6]    = { D3, G3, B3, D4, G4, G4 };    /* open G; the 6th is unused */
+const note TUNING_BASS[6]     = { E1, A1, D2, G2, G2, G2 };    /* four strings; the rest unused */
+const note TUNING_BASS_5[6]   = { B0, E1, A1, D2, G2, G2 };    /* five strings, a low B */
 
 /* String gauges (inches), low string first, as sold: a set's character is
  * in them. Thicker: stiffer (more inharmonic), longer ringing, darker;
@@ -81,6 +87,8 @@ const float GAUGE_ACOUSTIC_12[6] = { 0.053, 0.042, 0.032, 0.024, 0.016, 0.012 };
 const float GAUGE_ACOUSTIC_13[6] = { 0.056, 0.045, 0.035, 0.026, 0.017, 0.013 };
 const float GAUGE_NYLON[6]       = { 0.043, 0.035, 0.029, 0.040, 0.032, 0.028 };   /* normal tension: basses wound */
 const float GAUGE_BANJO[6]       = { 0.022, 0.012, 0.011, 0.010, 0.010, 0.010 };   /* light: the 4th wound; the 5th the drone */
+const float GAUGE_BASS[6]        = { 0.105, 0.085, 0.065, 0.045, 0.045, 0.045 };   /* roundwound, medium */
+const float GAUGE_BASS_5[6]      = { 0.130, 0.105, 0.085, 0.065, 0.045, 0.045 };
 
 /* ------------------------------------------------------------------ */
 /*  What each note asks of the string (read by the voices)             */
@@ -245,14 +253,17 @@ typedef struct {
  * steel-string: its open strings hold about 7 s, the G as long as the low E
  * (a pluck that dies in two seconds is a harpsichord's "plink") */
 float gt_ring(int kind, float low) {
+    if (kind == GUITAR_BASS) return 11.0 * pow(low, 0.25);     /* (low > 1 below the guitar's E) */
     return kind == GUITAR_ACOUSTIC ? 9.0 * pow(low, 0.3) : kind == GUITAR_CLASSICAL ? 6.0 * pow(low, 0.4)
          : kind == GUITAR_ELECTRIC ? 9.0 * pow(low, 0.38) : 2.4 * pow(low, 0.4);
 }
 float gt_ring_hi(int kind, float low) {
+    if (kind == GUITAR_BASS) return 1.2 * pow(low, 0.2);       /* fresh roundwounds: the zing fades in a second or so */
     return kind == GUITAR_ACOUSTIC ? 1.4 * pow(low, -0.5) : kind == GUITAR_CLASSICAL ? 0.8 * pow(low, -0.2)
          : kind == GUITAR_ELECTRIC ? 2.2 * pow(low, 0.2) : 0.7 * pow(low, 0.2);
 }
 float gt_inharm(int kind, float low) {
+    if (kind == GUITAR_BASS) return 1.2e-4 * pow(low, 0.4);    /* thick cores: the lowest the stiffest */
     float b = kind == GUITAR_ACOUSTIC ? 2.5e-5 : kind == GUITAR_CLASSICAL ? 3e-6 : kind == GUITAR_ELECTRIC ? 3e-5 : 4e-5;
     return b * pow(1 / low, 1.2);
 }
@@ -318,11 +329,11 @@ gt_string_st gt_setup(voice v, int kind) {
     float ap_delay = st.nap * gt_allpass_delay(st.ap_a, w0);
 
     /* two directions: one couples to the bridge (louder, shorter), one hardly does */
-    float split = kind == GUITAR_BANJO ? 0.28 : kind == GUITAR_ELECTRIC ? 0.75 : 0.72;   /* a banjo's head drinks the pluck */
+    float split = kind == GUITAR_BANJO ? 0.28 : kind == GUITAR_ELECTRIC || kind == GUITAR_BASS ? 0.75 : 0.72;   /* a banjo's head drinks the pluck */
     st.a = gt_loss(hz, ring * split, ring_hi * 0.8, 0.08 * split, 0.03, rate, ap_delay);
     st.detune = 1.00045 + 0.0002 * gt_rand(v, 2);
     st.b = gt_loss(hz * st.detune, ring, ring_hi, 0.1, 0.035, rate, 0);
-    st.mix_b = kind == GUITAR_ELECTRIC ? 0.4 : 0.55;
+    st.mix_b = kind == GUITAR_ELECTRIC || kind == GUITAR_BASS ? 0.4 : 0.55;
     st.damp = 0;
     st.damp_k = 1 - exp(-1 / (0.012 * rate));
     st.t_off = -1;
@@ -334,7 +345,8 @@ gt_string_st gt_setup(voice v, int kind) {
     st.ring_k = n.ring_out > 0 ? exp(-1 / (n.ring_out * hz)) : 0;   /* per trip: it fades over ring_out */
 
     /* hard plucks start sharp: the swing raises the tension */
-    float gl = kind == GUITAR_CLASSICAL ? 0.0016 : kind == GUITAR_BANJO ? 0.0012 : kind == GUITAR_ELECTRIC ? 0.0008 : 0.001;
+    float gl = kind == GUITAR_CLASSICAL ? 0.0016 : kind == GUITAR_BANJO ? 0.0012 : kind == GUITAR_ELECTRIC ? 0.0008
+             : kind == GUITAR_BASS ? 0.0016 : 0.001;                      /* a bass dug into goes sharp, audibly */
     float gt = kind == GUITAR_CLASSICAL ? 0.2 : kind == GUITAR_ELECTRIC ? 0.1 : 0.12;
     st.glide = gl * vel * vel * n.attack;
     st.glide_k = exp(-GT_CTRL / (gt * rate));
@@ -352,13 +364,14 @@ gt_string_st gt_setup(voice v, int kind) {
     st.tilt_c = 1 - exp(-2 * GT_PI * tilt_hz / rate);
     st.tilt_g = rate / (2 * GT_PI * tilt_hz) / (st.width * rate * 0.5);
     float bright_hz = kind == GUITAR_CLASSICAL ? (2200 + 4500 * vel) * (1 - 0.3 * f)
+                    : kind == GUITAR_BASS ? (3000 + 8000 * vel) * (1 - 0.45 * f)
                     : kind == GUITAR_BANJO ? 4500 + 6000 * vel             /* (a real banjo's sound sits around 500 Hz-1 kHz) */
                     : kind == GUITAR_ELECTRIC ? 4000 + 10000 * vel
                     : (7000 + 12000 * vel) * (1 - 0.5 * f);
     st.bright_c = 1 - exp(-2 * GT_PI * bright_hz / rate);
     st.tilt = 0; st.bright = 0; st.hp = 0;
     float where = n.where > 0 ? n.where : kind == GUITAR_CLASSICAL ? 0.2 : kind == GUITAR_BANJO ? 0.1
-                : kind == GUITAR_ELECTRIC ? 0.11 : 0.17;
+                : kind == GUITAR_ELECTRIC ? 0.11 : kind == GUITAR_BASS ? 0.15 : 0.17;   /* a bass: fingers ~5" from the bridge */
     where += 0.02 * gt_rand(v, 3);
     where = where / len < 0.45 ? where / len : 0.45;           /* the hand stays put: fretted higher, it's further along */
     if (hh > 1) { where = where * hh - floor(where * hh); if (where > 0.5) where = 1 - where; if (where < 0.03) where = 0.03; }
@@ -379,7 +392,7 @@ gt_string_st gt_setup(voice v, int kind) {
     /* electric pickups: positions as fractions of the string from the bridge
      * (25.5" single coils; 24.75" humbuckers, two coils each) */
     st.npu = 0;
-    if (kind == GUITAR_ELECTRIC) {
+    if (kind == GUITAR_ELECTRIC || kind == GUITAR_BASS) {
         int pu = (int)v->knob[0];
         float at[4], g[4];
         int k = 0;
@@ -388,6 +401,10 @@ gt_string_st gt_setup(voice v, int kind) {
         if (pu == PICKUP_BRIDGE || pu == PICKUP_MIDDLE_BRIDGE) { at[k] = 0.065; g[k++] = 1.1; }
         if (pu == HUMBUCKER_NECK || pu == HUMBUCKER_BOTH)     { at[k] = 0.231; g[k++] = 0.8; at[k] = 0.262; g[k++] = 0.8; }
         if (pu == HUMBUCKER_BRIDGE || pu == HUMBUCKER_BOTH)   { at[k] = 0.056; g[k++] = 1.0; at[k] = 0.084; g[k++] = 1.0; }
+        if (pu == BASS_P)                                     { at[k] = 0.185; g[k++] = 1.0; }
+        if (pu == BASS_J_NECK || pu == BASS_J_BOTH)           { at[k] = 0.19;  g[k++] = 1.0; }
+        if (pu == BASS_J_BRIDGE || pu == BASS_J_BOTH)         { at[k] = 0.075; g[k++] = 1.1; }
+        if (pu == BASS_HUMBUCKER)                             { at[k] = 0.105; g[k++] = 1.0; at[k] = 0.135; g[k++] = 1.0; }
         st.npu = k;
         for (int i = 0; i < k; i++) {
             float a = at[i] / len < 0.48 ? at[i] / len : 0.48;
@@ -592,6 +609,7 @@ stereo gt_voice_acoustic(voice v)  { return gt_string(v, GUITAR_ACOUSTIC); }
 stereo gt_voice_classical(voice v) { return gt_string(v, GUITAR_CLASSICAL); }
 stereo gt_voice_electric(voice v)  { return gt_string(v, GUITAR_ELECTRIC); }
 stereo gt_voice_banjo(voice v)     { return gt_string(v, GUITAR_BANJO); }
+stereo gt_voice_bass(voice v)      { return gt_string(v, GUITAR_BASS); }
 
 /* ------------------------------------------------------------------ */
 /*  The instrument around the strings (effects: once, on all of them)  */
@@ -654,7 +672,7 @@ stereo gt_bridge(voice v) {
         }
         for (int i = 0; i < 6 * GT_SYM_LEN; i++) st.buf[i] = 0;
         st.w = 0;
-        st.drive = v->knob[1] * (kind == GUITAR_ELECTRIC ? 0.0003 : kind == GUITAR_BANJO ? 0.003 : 0.004);
+        st.drive = v->knob[1] * (kind == GUITAR_ELECTRIC || kind == GUITAR_BASS ? 0.0003 : kind == GUITAR_BANJO ? 0.003 : 0.004);
         st.ready = true;
     }
     float bridge = v->in.l, air = v->in.r, ring = 0;
@@ -676,7 +694,7 @@ stereo gt_bridge(voice v) {
         st.buf[base + st.w] = y + st.drive * bridge;
     }
     st.w = st.w + 1 == GT_SYM_LEN ? 0 : st.w + 1;
-    if (kind == GUITAR_ELECTRIC) return stereo_of(bridge + ring, 0);
+    if (kind == GUITAR_ELECTRIC || kind == GUITAR_BASS) return stereo_of(bridge + ring, 0);
     float x = bridge + ring + 1.6 * air;
     return stereo_of(x, x);
 }
@@ -754,6 +772,9 @@ stereo gt_coil(voice v) {
     float tone = v->knob[1], volume = v->knob[2];
     bool hb = pu >= HUMBUCKER_NECK;
     float f = hb ? 2900 : 5200, res = hb ? 0.35 : 0.55;
+    if (pu == BASS_P)         { f = 2600; res = 0.45; }       /* many turns: lower, rounder */
+    if (pu == BASS_J_NECK || pu == BASS_J_BRIDGE || pu == BASS_J_BOTH) { f = 4200; res = 0.5; }
+    if (pu == BASS_HUMBUCKER) { f = 3400; res = 0.55; }
     f *= 0.35 + 0.65 * tone;
     float x = lowpass(v->in.l, f, res);
     x = onepole(x, 2000 + 18000 * tone * tone);
@@ -807,9 +828,9 @@ typedef struct {
 guitar guitar_new(guitar_kind kind) {
     guitar g;
     g.kind = kind;
-    g.strings = kind == GUITAR_BANJO ? 5 : 6;
+    g.strings = kind == GUITAR_BANJO ? 5 : kind == GUITAR_BASS ? 4 : 6;
     for (int s = 0; s < 6; s++) {
-        g.tuning[s] = kind == GUITAR_BANJO ? TUNING_BANJO[s] : TUNING_STANDARD[s];
+        g.tuning[s] = kind == GUITAR_BANJO ? TUNING_BANJO[s] : kind == GUITAR_BASS ? TUNING_BASS[s] : TUNING_STANDARD[s];
         g.on[s] = -1; g.on_fret[s] = -1; g.on_start[s] = 0;
     }
     g.capo = 0;
@@ -818,25 +839,25 @@ guitar guitar_new(guitar_kind kind) {
     g.lift = 0.6;
     for (int s = 0; s < 6; s++) {
         g.gauge[s] = kind == GUITAR_ELECTRIC ? GAUGE_ELECTRIC_10[s] : kind == GUITAR_CLASSICAL ? GAUGE_NYLON[s]
-                   : kind == GUITAR_BANJO ? GAUGE_BANJO[s] : GAUGE_ACOUSTIC_12[s];
+                   : kind == GUITAR_BANJO ? GAUGE_BANJO[s] : kind == GUITAR_BASS ? GAUGE_BASS[s] : GAUGE_ACOUSTIC_12[s];
         g.wound[s] = kind == GUITAR_CLASSICAL ? s < 3 : kind == GUITAR_BANJO ? s == 0 : g.gauge[s] >= 0.020;
     }
     g.press = kind == GUITAR_CLASSICAL ? 3 : 5;
     g.bend_miss = 12;
     g.fret_noise = kind == GUITAR_CLASSICAL ? 0.3 : 0.5;
     g.hand_model = true;
-    g.pick_attack = kind == GUITAR_ELECTRIC ? 0.6 : kind == GUITAR_CLASSICAL ? 0.2 : 0.4;
+    g.pick_attack = kind == GUITAR_ELECTRIC ? 0.6 : kind == GUITAR_CLASSICAL ? 0.2 : kind == GUITAR_BASS ? 0.5 : 0.4;
     g.press_noise = 0.3;
     g.dyn = 0;
     g.planned = false;
     g.pickup = PICKUP_BRIDGE;
     g.tone = 0.8; g.volume = 1.0;
-    g.fingers = kind == GUITAR_CLASSICAL ? 1.0 : 0.0;
-    g.loose_ms = kind == GUITAR_ELECTRIC ? 4 : 7;
+    g.fingers = kind == GUITAR_CLASSICAL || kind == GUITAR_BASS ? 1.0 : 0.0;   /* a bass: fingerstyle (0: a pick) */
+    g.loose_ms = kind == GUITAR_ELECTRIC || kind == GUITAR_BASS ? 4 : 7;
     g.palm = 0; g.vibrato = 0;
-    g.action = kind == GUITAR_CLASSICAL ? 3.2 : kind == GUITAR_ELECTRIC ? 2.0 : kind == GUITAR_BANJO ? 2.4 : 2.3;
+    g.action = kind == GUITAR_CLASSICAL ? 3.2 : kind == GUITAR_ELECTRIC ? 2.0 : kind == GUITAR_BANJO ? 2.4 : kind == GUITAR_BASS ? 2.5 : 2.3;
     g.sympathy = 1;
-    g.let_ring = kind != GUITAR_ELECTRIC;
+    g.let_ring = kind != GUITAR_ELECTRIC && kind != GUITAR_BASS;   /* a bassist keeps the strings quiet */
     g.take = 1;
     g.seed = 747796405u;
     g.notes = part_new(0);
@@ -850,6 +871,17 @@ guitar acoustic(void)               { return guitar_new(GUITAR_ACOUSTIC); }
 guitar classical(void)              { return guitar_new(GUITAR_CLASSICAL); }
 guitar electric(pickup p)           { guitar g = guitar_new(GUITAR_ELECTRIC); g.pickup = p; return g; }
 guitar banjo(void)                  { return guitar_new(GUITAR_BANJO); }
+/* A bass guitar: four strings (E1 A1 D2 G2), 34" scale, roundwounds,
+ * played with the fingers (g.fingers = 0 for a pick). Into bass_amp(). */
+guitar bass(pickup p = BASS_P)      { guitar g = guitar_new(GUITAR_BASS); g.pickup = p; return g; }
+/* a five-string: a low B under the four */
+guitar bass5(pickup p = BASS_P) {
+    guitar g = guitar_new(GUITAR_BASS);
+    g.pickup = p;
+    g.strings = 5;
+    for (int s = 0; s < 6; s++) { g.tuning[s] = TUNING_BASS_5[s]; g.gauge[s] = GAUGE_BASS_5[s]; g.wound[s] = true; }
+    return g;
+}
 
 void tune(guitar *g, const note t[6]) { for (int s = 0; s < 6; s++) g->tuning[s] = t[s]; }
 void capo(guitar *g, int fret)        { g->capo = fret < 0 ? 0 : fret; }
@@ -937,8 +969,16 @@ float gt_squeak_amt(guitar *g, int s) { return g->fret_noise * (g->wound[s] ? 0.
 
 /* the usual gauge of string s on this kind of guitar (what the model's tone is set by) */
 float gt_gauge0(guitar_kind kind, int s) {
+    if (kind == GUITAR_BASS) return GAUGE_BASS[s < 4 ? s : 3];
     return kind == GUITAR_ELECTRIC ? GAUGE_ELECTRIC_10[s] : kind == GUITAR_CLASSICAL ? GAUGE_NYLON[s]
          : kind == GUITAR_BANJO ? GAUGE_BANJO[s] : GAUGE_ACOUSTIC_12[s];
+}
+
+/* the usual gauge for this guitar's string s (a bass's by its open pitch) */
+float gt_gauge_ref(guitar *g, int s) {
+    if (g->kind != GUITAR_BASS) return gt_gauge0(g->kind, s);
+    float r = 0.105 - 0.004 * ((int)g->tuning[s] - 28);        /* E1 .105, A1 .085, D2 .065, G2 .045, B0 .125 */
+    return r > 0.03 ? r : 0.03;
 }
 
 /* a new note on string s; returns its number (-1: none) */
@@ -971,7 +1011,7 @@ int gt_note_on(guitar *g, int s, int fret, uint32_t at, int vel, float attack, f
     a->ring_out = g->ring_out;
     a->lift = g->lift;
     a->next_gap = 1e9;
-    a->gauge_rel = g->gauge[s] / gt_gauge0(g->kind, s);
+    a->gauge_rel = g->gauge[s] / gt_gauge_ref(g, s);
     a->wound = g->wound[s];
     int capo_here = fret > 0 || g->kind != GUITAR_BANJO || s != 4 ? g->capo : 0;
     a->len = exp2(-(fret + capo_here) / 12.0);
@@ -1216,7 +1256,7 @@ bool voicing(guitar *g, chord c, int frets[6]) {
     if (fifth >= 0 && distinct == 3 && fifth != bass) need[fifth] = false;   /* a triad: the 5th may go too */
     int alt_bass = bass == root ? fifth : -1;
 
-    int ns = g->strings == 5 ? 4 : g->strings;                 /* a banjo's 5th string only drones */
+    int ns = g->kind == GUITAR_BANJO ? 4 : g->strings;         /* a banjo's 5th string only drones */
     for (int s = 0; s < 6; s++) frets[s] = -1;
     if (distinct == 2 && fifth >= 0 && ns > 4 && bass == root) {
         /* a power chord: root, 5th and octave on three neighbouring strings,
@@ -1417,7 +1457,7 @@ void gt_fret_squeak(guitar *g, int s, uint32_t at, float len, float amount) {
 void strum(guitar *g, const int frets[6], uint32_t at, stroke dir, int vel, float spread_ms = 9) {
     shape(g, frets, at);
     int k = 0;
-    int ns = g->strings == 5 ? 4 : g->strings;
+    int ns = g->kind == GUITAR_BANJO ? 4 : g->strings;
     /* the strings marked x are held dead by the fretting hand, and the pick
      * still crosses those between the played ones (and, going down, the one
      * it starts from): a dead tick, part of a real strum's sound */
@@ -1720,7 +1760,7 @@ void gt_tap(guitar *g, int s, int f, uint32_t at, uint32_t until) {
     gt_note *a = &g->art[id % GT_MAX];
     a->string = s; a->palm = 0; a->where = 0; a->fingers = 1; a->attack = 0.25; a->vibrato = 0;
     a->harmonic = 0; a->fret = f; a->nmoves = 0; a->ends = GT_END_REPICK; a->ring_out = 0; a->lift = 0;
-    a->next_gap = 1e9; a->gauge_rel = g->gauge[s] / gt_gauge0(g->kind, s); a->wound = g->wound[s];
+    a->next_gap = 1e9; a->gauge_rel = g->gauge[s] / gt_gauge_ref(g, s); a->wound = g->wound[s];
     a->len = exp2(-(f + capo_here) / 12.0); a->cents = 0; a->squeak = 0; a->sq_time = 0; a->tap = 1; a->push = 0;
 }
 
@@ -1739,7 +1779,8 @@ void gt_taps_for(guitar *g, const int claim[6], const uint32_t first[6], uint32_
  * closer up the neck, and the hand turns (the index can lie on a high
  * string or a low one, as the shape asks) */
 #define GT_POS 20
-int gt_span(int p) { return p <= 4 ? 3 : p <= 9 ? 4 : 5; }
+bool gt_plan_bass;                                             /* set by gt_plan: a bass's frets are wider */
+int gt_span(int p) { return gt_plan_bass ? (p <= 7 ? 3 : 4) : p <= 4 ? 3 : p <= 9 ? 4 : 5; }
 float gt_dp[GT_MAX][GT_POS + 1];
 int   gt_dp_back[GT_MAX][GT_POS + 1];
 int   gt_grp_a[GT_MAX], gt_grp_b[GT_MAX], gt_pos_of[GT_MAX];
@@ -1900,11 +1941,12 @@ void gt_plan(guitar *g) {
 sound perform(guitar *g) {
     instrument ins;
     ins.voice_stereo = g->kind == GUITAR_CLASSICAL ? gt_voice_classical : g->kind == GUITAR_ELECTRIC ? gt_voice_electric
-                     : g->kind == GUITAR_BANJO ? gt_voice_banjo : gt_voice_acoustic;
+                     : g->kind == GUITAR_BANJO ? gt_voice_banjo : g->kind == GUITAR_BASS ? gt_voice_bass : gt_voice_acoustic;
     ins.knob[0] = g->pickup;
     ins.knob[1] = g->action;
     ins.knob[7] = g->take;
     ins.tail = 12;
+    gt_plan_bass = g->kind == GUITAR_BASS;
     gt_plan(g);
     /* the notes, GT_MAX at a time: each lot is played with its own copy of the table */
     sound out = sound_silence(g->notes.length);
@@ -1977,7 +2019,7 @@ sound perform(guitar *g) {
     br.tail = 4;
     out = effect(out, br);
 
-    if (g->kind == GUITAR_ELECTRIC) {
+    if (g->kind == GUITAR_ELECTRIC || g->kind == GUITAR_BASS) {
         instrument fx;
         fx.voice_stereo = gt_coil;
         fx.knob[0] = g->pickup;
@@ -2334,13 +2376,13 @@ sound amp(sound di, amp_kind kind) {
  * as EQ, and sounds like a plugin; cabinet() adds the breakup: the sound
  * straight, plus modes from 800 Hz up. Neighbours pull opposite ways, so
  * below the breakup their tails cancel and the low end stays the same. */
-typedef enum { CAB_4X12, CAB_1X12 } cab_kind;
+typedef enum { CAB_4X12, CAB_1X12, CAB_8X10 } cab_kind;
 
 modal_bank gt_cab_modes(cab_kind kind) {
     modal_bank b;
     b.n = 0;
-    uint32_t salt = kind == CAB_1X12 ? 977 : 0;
-    float f = kind == CAB_1X12 ? 950 : 800;
+    uint32_t salt = kind == CAB_1X12 ? 977 : kind == CAB_8X10 ? 1913 : 0;
+    float f = kind == CAB_1X12 ? 950 : kind == CAB_8X10 ? 650 : 800;     /* ten-inch cones break up a little lower in level, sooner */
     uint32_t k = 1;
     while (f < 9000 && b.n < 200) {
         float hz = f * (1 + 0.02 * gt_hash(k * 3 + 501 + salt));
@@ -2360,11 +2402,11 @@ modal_bank gt_cab_modes(cab_kind kind) {
     return b;
 }
 
-sound gt_cab[2];
-bool  gt_cab_made[2];
+sound gt_cab[3];
+bool  gt_cab_made[3];
 
 sound cab_ir(cab_kind kind) {
-    int k = kind == CAB_1X12 ? 1 : 0;
+    int k = kind == CAB_1X12 ? 1 : kind == CAB_8X10 ? 2 : 0;
     if (!gt_cab_made[k]) {
         modal_bank b = gt_cab_modes(kind);
         gt_cab[k] = modal_ir(&b, 0.05);
@@ -2379,3 +2421,35 @@ sound cabinet(sound s, cab_kind kind = CAB_4X12) { return fx_convolve(s, cab_ir(
 /* amp(), into a miked speaker instead of only its average curve */
 sound amp_miked(sound di, float gain_db, cab_kind cab = CAB_4X12) { return cabinet(amp(di, gain_db), cab); }
 sound amp_miked(sound di, amp_kind kind, cab_kind cab = CAB_4X12) { return cabinet(amp(di, kind), cab); }
+
+/* A bass rig, as most basses are recorded: the DI (compressed, every
+ * note even and deep) blended with a miked bass amp (a tube preamp, the
+ * same sagging power stage, an 8x10: lows to ~45 Hz, nothing much above
+ * 4 kHz, the growl around 700 Hz-1 kHz as it's driven). gain_db as amp():
+ * ~4 clean, ~14 a warm grind, ~26 a fuzz bass; blend 0 the DI only, 1 the
+ * amp only. */
+float BASS_DI_GAIN = 0, BASS_AMP_GAIN = -7;                   /* level matching: the amp path measured 7 dB over the DI */
+sound bass_amp(sound di, float gain_db, float blend = 0.6) {
+    if (gt_amp_noise > 0) di = gt_with_noise(di, 0.5 * gt_amp_noise, gt_amp_hum_hz);
+    /* the DI: a compressor, nothing else */
+    sound d = fx_compress(fx_eq(di, EQ_HIGHPASS, 28, 0, 0.7), -24, 3, 8, 120, 0);
+    /* the head */
+    sound s = fx_eq(di, EQ_HIGHPASS, 32, 0, 0.7);
+    s = fx_eq(s, EQ_LOWSHELF, 90, 2.5, 0.7);
+    s = fx_drive(gt_biased(s, 0.2 / pow(10, gain_db / 20)), gain_db, 0.5, 1);
+    s = fx_eq(s, EQ_PEAK, 850, gain_db > 10 ? 3 : 0.5, 0.8);   /* the growl, as it's driven */
+    s = fx_eq(s, EQ_PEAK, 400, -2, 0.8);
+    if (gt_amp_power > 0) s = gt_power_amp(s, gt_amp_power * (gain_db < 10 ? 0.4 : 0.8), gain_db < 10 ? 1.3 : 2.0);
+    /* the 8x10 */
+    s = fx_eq(s, EQ_HIGHPASS, 42, 0, 0.9);
+    s = fx_eq(s, EQ_PEAK, 65, 2.5, 1.2);
+    s = fx_eq(s, EQ_PEAK, 2200, 2, 1.2);
+    s = fx_eq(s, EQ_LOWPASS, 4000, 0, 0.8);
+    s = fx_eq(s, EQ_LOWPASS, 5500, 0, 0.6);
+    s = cabinet(s, CAB_8X10);
+    float b = blend < 0 ? 0 : blend > 1 ? 1 : blend;
+    return mix(sound_gain(d, BASS_DI_GAIN + 20 * log10(1 - b + 1e-6)), sound_gain(s, BASS_AMP_GAIN + 20 * log10(b + 1e-6)));
+}
+sound bass_amp(sound di, amp_kind kind, float blend = 0.6) {
+    return bass_amp(di, (float)(kind == AMP_CLEAN ? 4 : kind == AMP_CRUNCH ? 14 : kind == AMP_LEAD ? 22 : 28), blend);
+}

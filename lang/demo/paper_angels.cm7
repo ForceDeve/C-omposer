@@ -66,7 +66,7 @@ sound fade_out(sound s, float start, float len) {
 }
 
 /* An electric bass: the guitar's strings an octave down, played with fingers */
-const note TUNING_BASS[6] = { E1, A1, D2, G2, G2, G2 };
+/* (TUNING_BASS, E1 A1 D2 G2, is <guitar>'s now) */
 guitar bass_guitar(void) {
     guitar b = electric(PICKUP_NECK);
     tune(&b, TUNING_BASS);

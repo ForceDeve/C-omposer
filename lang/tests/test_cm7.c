@@ -715,6 +715,53 @@ static void test_guitar(void)
         sound_free(&a); sound_free(&b);
     } else CHECK(0, "render buzz: %s", cm7_last_error(p));
     cm7_free(p);
+
+    /* the bass: in tune down to a five-string's low B, its pickups heard
+     * where they are, and bass_amp's blend a tone, not a level jump */
+    const char *bs =
+        "#include <guitar>\n"
+        "sound note_on(guitar g, int s) { tempo(60bpm); pick(&g, s, 0, 0, 100); finish(&g, 3b, 0); return perform(&g); }\n"
+        "sound low_e(void) { return note_on(bass(BASS_P), 0); }\n"
+        "sound low_b(void) { return note_on(bass5(BASS_P), 0); }\n"
+        "sound j_neck(void) { return note_on(bass(BASS_J_NECK), 1); }\n"
+        "sound j_bridge(void) { return note_on(bass(BASS_J_BRIDGE), 1); }\n"
+        "sound blend(float b) { return bass_amp(note_on(bass(BASS_P), 0), 4.0, b); }\n"
+        "sound di_only(void) { return blend(0); }\n"
+        "sound amp_only(void) { return blend(1); }\n"
+        "sound half(void) { return blend(0.5); }\n"
+        "int roll_strings(void) { tempo(120bpm); guitar g = banjo(); roll(&g, \"G\", 0, 0.5b, 8);\n"
+        "    int used = 0; for (int i = 0; i < (int)g.notes.count; i++) used |= 1 << g.art[i].string; return used; }\n";
+    p = cm7_compile(bs, "b.cm7");
+    CHECK(cm7_ok(p), "bass program: %s", cm7_errors(p));
+    if (!cm7_ok(p)) { cm7_free(p); return; }
+    uint32_t r2 = audio.rate;
+    if (cm7_render(p, "low_e", &a) && cm7_render(p, "low_b", &b)) {
+        double ce = peak_cents(&a, r2 / 2, r2, 41.203), cb = peak_cents(&b, r2 / 2, r2, 30.868);
+        CHECK(fabs(ce) < 3, "a bass's low E is E1: %+.1f cents", ce);
+        CHECK(fabs(cb) < 3, "a five-string's low B is B0: %+.1f cents", cb);
+        double lv = rms_db(&a, 0, 1);
+        CHECK(lv > -40 && lv < -10, "a bass's level is sane: %.1f dB", lv);
+        sound_free(&a); sound_free(&b);
+    } else CHECK(0, "render bass: %s", cm7_last_error(p));
+    if (cm7_render(p, "j_neck", &a) && cm7_render(p, "j_bridge", &b)) {
+        /* the bridge pickup is off the upper partials' nodes: its 5th-12th against its 1st-3rd */
+        double mid[2] = { 0, 0 }, low[2] = { 0, 0 };
+        for (int k = 0; k < 2; k++)
+            for (int h = 1; h <= 12; h++) {
+                double v = level_at(k ? &b : &a, r2 / 10, r2 / 2, 55.0 * h * (1 + 0.00012 * h * h));
+                if (h <= 3) low[k] += v * v; else if (h >= 5) mid[k] += v * v;
+            }
+        double d = 10 * log10(mid[1] / low[1]) - 10 * log10(mid[0] / low[0]);
+        CHECK(d > 10, "a Jazz bass's bridge pickup has the upper mids its neck pickup lacks: %+.1f dB", d);
+        sound_free(&a); sound_free(&b);
+    } else CHECK(0, "render pickups: %s", cm7_last_error(p));
+    if (cm7_render(p, "di_only", &a) && cm7_render(p, "amp_only", &b) && cm7_render(p, "half", &c)) {
+        double da = rms_db(&a, 0, 2), db = rms_db(&b, 0, 2), dc = rms_db(&c, 0, 2);
+        CHECK(fabs(da - db) < 3 && fabs(dc - da) < 4, "bass_amp's blend changes the tone, not the level: DI %.1f, amp %.1f, half %.1f dB", da, db, dc);
+        sound_free(&a); sound_free(&b); sound_free(&c);
+    } else CHECK(0, "render bass_amp: %s", cm7_last_error(p));
+    num(bs, "roll_strings", 30, "a banjo still rolls on strings 1-4, the drone included (a five-string is told by its kind now, not its count)");
+    cm7_free(p);
 }
 
 /* GTK puts the editor in the user's locale; Romanian writes 0,5 */
