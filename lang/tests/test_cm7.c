@@ -476,6 +476,7 @@ static void test_guitar(void)
         "    int e[6] = { 0, 2, 2, 1, 0, 0 }; strum(&g, e, 0, DOWN, 120); finish(&g, 3b); return perform(&g); }\n"
         "sound normal(void) { return strum_at(2.3); }\n"
         "sound low(void) { return strum_at(1.2); }\n"
+        "sound cab(void) { return cab_ir(CAB_4X12); }\n"
         "sound rung(void) { tempo(120bpm); guitar g = acoustic(); strum(&g, \"G\", 0, DOWN, 100); finish(&g, 2b, 3b); return perform(&g); }\n";
     p = cm7_compile(sym, "s.cm7");
     CHECK(cm7_ok(p), "sympathy program: %s", cm7_errors(p));
@@ -497,6 +498,24 @@ static void test_guitar(void)
         CHECK(a.length == r && a.frames > 2 * r, "a guitar's length is finish()'s (%.2f s), its ring a tail (%.2f s)", a.length / (double)r, a.frames / (double)r);
         sound_free(&a);
     } else CHECK(0, "render rung: %s", cm7_last_error(p));
+
+    /* a miked speaker: the sound straight below the breakup, a jagged comb above */
+    if (cm7_render(p, "cab", &a)) {
+        double lo_err = 0, hi_min = 1e9, hi_max = -1e9;
+        for (int k = 0; k < 48; k++) {
+            double hz = k < 8 ? 80 * pow(2, k * 0.4) : 2000 * pow(3, (k - 8) / 40.0), re = 0, im = 0;
+            for (uint32_t i = 0; i < a.frames; i++) {
+                double w = 2 * M_PI * hz * i / audio.rate;
+                re += a.l[i] * cos(w); im -= a.l[i] * sin(w);
+            }
+            double db = 10 * log10(re * re + im * im + 1e-30);
+            if (k < 8) lo_err = fmax(lo_err, fabs(db));
+            else { hi_min = fmin(hi_min, db); hi_max = fmax(hi_max, db); }
+        }
+        CHECK(lo_err < 1.0, "a cabinet's breakup leaves 80..700 Hz alone (within %.2f dB)", lo_err);
+        CHECK(hi_max - hi_min > 9, "and is jagged from 2 to 6 kHz (%.1f dB between peak and dip)", hi_max - hi_min);
+        sound_free(&a);
+    } else CHECK(0, "render cab: %s", cm7_last_error(p));
 
     /* fret buzz: a low action rattles on a hard strum, a normal one doesn't */
     if (cm7_render(p, "normal", &a) && cm7_render(p, "low", &b)) {

@@ -1,0 +1,255 @@
+#include <guitar>
+
+/*
+ * Crumple Zone: a short song after the manner of late-90s English art rock
+ * (a chopped, stuttering drum loop, a bass that cuts in and out, guitars
+ * ringing open strings through echoes), and a set of A/B tests for the
+ * question "why does this guitar sound fake?".
+ *
+ * The harmony: the bass walks down D C B Bb under chords that keep the
+ * open D, G and E strings ringing on top:
+ *
+ *     D(add9)   D/C       G/B       Gm/Bb
+ *     I         I/bVII    IV/3      iv/b3  (the minor iv, borrowed)
+ *
+ * Over the C the D chord turns Lydian (its F# is C's #11). The lead holds
+ * one note while the bass moves under it, so the note changes meaning
+ * without moving: A is the 5th of D, the 13th over C, the 9th over G;
+ * then, as the minor iv arrives, it bends up a semitone to Bb, the chord's
+ * own third. The second time round it holds F#: the 3rd, the Lydian #11,
+ * the major 7th, and bends up to G, the minor chord's root.
+ *
+ * The A/B tests (play them in the editor, one after the other; each pair
+ * is the same notes at the same loudness, changing one thing):
+ *
+ *   ab_cab_curve / ab_cab_miked     the amp's cabinet as a smooth EQ curve
+ *                                   vs. a miked speaker's jagged breakup
+ *   ab_one_take / ab_two_takes      a double-track made by copying one
+ *                                   performance left and right vs. two
+ *   ab_dry / ab_room                the amp heard in a dead box vs. in a
+ *                                   small room, the mic a little away
+ *   ab_silent / ab_noisy            digital silence between notes vs. the
+ *                                   amp's own hiss and hum
+ */
+
+/* ------------------------------------------------------------------ */
+/*  Harmony                                                            */
+/* ------------------------------------------------------------------ */
+
+/* the ringing shapes, low E string first (-1: not played) */
+const int RING[4][6] = {
+    { -1, -1, 0, 2, 3, 0 },     /* D(add9): D A D E */
+    { -1,  3, 0, 2, 3, 0 },     /* D/C: C D A D E */
+    { -1,  2, 0, 0, 3, 3 },     /* G/B: B D G D G */
+    { -1,  1, 0, 0, 3, 3 },     /* Gm/Bb: Bb D G D G */
+};
+/* the same chords up the neck, for the second guitar */
+const int HIGH[4][6] = {
+    { -1, 5, 7, 7, 7, 5 },      /* D */
+    { -1, 3, 4, 2, 3, 2 },      /* D/C */
+    { -1, 2, 5, 4, 3, 3 },      /* G/B */
+    { -1, 1, 5, 3, 3, 3 },      /* Gm/Bb */
+};
+const note ROOT[4] = { D2, C2, B1, A#1 };
+
+/* five strings against four 16ths a beat: the figure turns over the bar line */
+const int CELL[5] = { 1, 4, 5, 3, 5 };
+
+#define INTRO 4
+#define BODY  8
+
+/* ------------------------------------------------------------------ */
+/*  The amp, its room and its noise                                    */
+/* ------------------------------------------------------------------ */
+
+/* the amp's own noise: hiss, and a little mains hum, under everything */
+stereo hiss_fx(voice v) {
+    float h = v->knob[1] * (sin(6.2831853 * 50 * v->t) + 0.5 * sin(6.2831853 * 150 * v->t) + 0.25 * sin(6.2831853 * 250 * v->t));
+    float n = noise() * v->knob[0] + h;
+    return stereo_of(v->in.l + n, v->in.r + n);
+}
+sound with_hiss(sound s, float hiss_db, float hum_db) {
+    instrument f = { .voice_stereo = hiss_fx };
+    f.knob[0] = pow(10, hiss_db / 20);
+    f.knob[1] = pow(10, hum_db / 20);
+    return effect(s, f);
+}
+
+/* a small room around the amp: early reflections, not a hall */
+sound in_room(sound s, float amount) { return fx_reverb(s, 0.22, 0.45, 0.55, amount); }
+
+/* the chain every guitar here goes through */
+bool CURVE_CAB = false, NO_ROOM = false, NO_HISS = false;
+sound rig(sound di, float gain_db) {
+    if (!NO_HISS) di = with_hiss(di, -66, -72);          /* before the amp: it amplifies its own noise */
+    sound s = CURVE_CAB ? amp(di, gain_db) : amp_miked(di, gain_db);
+    return NO_ROOM ? s : in_room(s, 0.14);
+}
+
+/* ------------------------------------------------------------------ */
+/*  The guitars                                                        */
+/* ------------------------------------------------------------------ */
+
+/* the ringing figure, bars [from, to) */
+sound ring_guitar(uint32_t n, int from, int to, int vel) {
+    guitar g = electric(PICKUP_NECK_MIDDLE);
+    take(&g, n);
+    g.fingers = 0.25;
+    humanize(&g, 0.8);
+    for (int bar = from; bar < to; bar++) {
+        const int *f = RING[bar % 4];
+        uint32_t t0 = bar * 1bar;
+        shape(&g, f, t0);
+        for (int i = 0; i < 16; i++) {
+            int k = bar * 16 + i;
+            int s = CELL[k % 5];
+            if (f[s] < 0) s = 2;
+            int v = vel + (k % 5 == 0 ? 8 : 0) + (i % 4 == 0 ? 5 : 0) - (i % 2 ? 7 : 0);
+            pick(&g, s, f[s], t0 + i * 0.25b, v);
+        }
+    }
+    finish(&g, to * 1bar, 3b);
+    return sound_until(rig(perform(&g), 9), to * 1bar);
+}
+
+/* the second guitar: one chord a bar, up the neck, pushed into the next */
+sound chord_guitar(uint32_t n, int from, int to) {
+    guitar g = electric(HUMBUCKER_NECK);
+    take(&g, n);
+    g.tone = 0.6;
+    humanize(&g, 0.75);
+    for (int bar = from; bar < to; bar++) {
+        uint32_t t0 = bar * 1bar;
+        strum(&g, HIGH[bar % 4], t0, DOWN, 70, 14);
+        strum(&g, HIGH[(bar + 1) % 4], t0 + 3.5b, UP, 50, 10);   /* the next chord, an 8th early */
+    }
+    finish(&g, to * 1bar, 3b);
+    return sound_until(rig(perform(&g), 16), to * 1bar);
+}
+
+/* the lead: one note held while the bass walks, then bent a semitone into
+ * the minor iv. On the B string at 10 (A4), then the high E at 14 (F#5). */
+sound lead_guitar(void) {
+    guitar g = electric(HUMBUCKER_NECK);
+    take(&g, 21);
+    g.tone = 0.5;
+    g.fingers = 0.3;
+    sympathy(&g, 0);
+    humanize(&g, 0.8);
+    for (int c = 0; c < 2; c++) {
+        int s = c == 0 ? 4 : 5, fret = c == 0 ? 10 : 14;
+        uint32_t t = (INTRO + 4 * c) * 1bar;
+        pick(&g, s, fret, t, 92);
+        pick(&g, s, fret, t + 1bar, 70);                         /* the bass moves: the same note, a new meaning */
+        pick(&g, s, fret, t + 2bars, 84);
+        g.vibrato = 0;
+        bend(&g, s, 1, t + 3bars + 0.5b, 1.25b);                 /* late and slow: it whines into the minor chord */
+        shake(&g, s, 18);
+        mute(&g, s, t + 4bars - 0.25b);
+    }
+    finish(&g, (INTRO + BODY) * 1bar, 3b);
+    sound s = fx_compress(perform(&g), -40, 6, 8, 250, 18);
+    s = rig(s, 28);
+    s = fx_eq(s, EQ_HIGHPASS, 200, 0, 0.7);
+    return sound_until(fx_delay(s, 0.75b, 0.3, 0.35, 0.18, true), (INTRO + BODY) * 1bar);
+}
+
+/* ------------------------------------------------------------------ */
+/*  The bass and the drums                                             */
+/* ------------------------------------------------------------------ */
+
+const note TUNING_BASS[6] = { E1, A1, D2, G2, G2, G2 };
+
+/* eighths on the root, cut in and out: which eighths play, per bar */
+const int GATE[8] = { 0xDB, 0xB6, 0xED, 0x5B, 0xDB, 0xAD, 0xF6, 0x6F };
+
+sound bass(int from, int to) {
+    guitar b = electric(PICKUP_NECK);
+    tune(&b, TUNING_BASS);
+    b.fingers = 1;
+    b.tone = 0.5;
+    humanize(&b, 0.8);
+    for (int bar = from; bar < to; bar++) {
+        note n = ROOT[bar % 4];
+        int st = n >= D2 ? 2 : n >= A1 ? 1 : 0;
+        for (int i = 0; i < 8; i++) {
+            if (!(GATE[bar % 8] >> (7 - i) & 1)) continue;
+            uint32_t t = bar * 1bar + i * 0.5b;
+            pick(&b, st, n - b.tuning[st], t, i % 2 ? 72 : 88);
+            mute(&b, st, t + 0.4b);                              /* short: the gaps are the part */
+        }
+    }
+    finish(&b, to * 1bar, 1b);
+    sound s = fx_drive(perform(&b), 8, 0.5, 0.5);
+    s = fx_eq(s, EQ_LOWPASS, 1500, 0, 0.7);
+    return sound_until(fx_compress(s, -20, 4, 8, 100, 6), to * 1bar);
+}
+
+/* a chopped loop: kick, snare, 16th hats, and every fourth bar the last
+ * beat stutters (32nds), as if the sampler caught on it */
+sound drums(int from, int to) {
+    part d = part_new(to * 1bar);
+    for (int bar = from; bar < to; bar++) {
+        uint32_t t = bar * 1bar;
+        bool stutter = bar % 4 == 3;
+        part_note(&d, t, 0.5b, KICK, 96);
+        part_note(&d, t + 1.75b, 0.25b, KICK, 70);
+        part_note(&d, t + 2.5b, 0.5b, KICK, 88);
+        part_note(&d, t + 1b, 0.5b, SNARE, 92);
+        part_note(&d, t + 3b, 0.5b, SNARE, 96);
+        part_note(&d, t + 2.25b, 0.25b, SNARE, 34);              /* ghosts */
+        part_note(&d, t + 3.75b, 0.25b, SNARE, 40);
+        for (int i = 0; i < (stutter ? 12 : 16); i++) part_note(&d, t + i * 0.25b, 0.2b, HAT, i % 2 ? 42 : i % 4 ? 58 : 66);
+        if (stutter)
+            for (int i = 0; i < 8; i++) part_note(&d, t + 3b + i * 0.125b, 0.1b, i < 4 ? HAT : SNARE, 40 + 6 * i);
+    }
+    part_note(&d, to * 1bar, 1b, KICK, 90);
+    sound s = drum_machine(KIT_LOFI, humanize(d, 0.85));
+    s = fx_eq(fx_drive(s, 6, 0.5, 0.4), EQ_HIGHPASS, 50, 0, 0.7);
+    s = fx_eq(s, EQ_LOWPASS, 9000, 0, 0.7);
+    return sound_until(fx_compress(s, -24, 4, 5, 80, 8), to * 1bar);
+}
+
+/* ------------------------------------------------------------------ */
+/*  The song                                                           */
+/* ------------------------------------------------------------------ */
+
+sound song(void) {
+    tempo(84bpm);
+    int end = INTRO + BODY;
+    sound gtrs = mix(sound_pan(ring_guitar(1, 0, end + 1, 64), -0.55), sound_pan(sound_gain(chord_guitar(2, INTRO, end + 1), -4), 0.55));
+    gtrs = mix(fx_delay(gtrs, 0.75b, 0.35, 0.4, 0.2, true), sound_gain(lead_guitar(), -1));
+    sound band = mix(gtrs, mix(sound_gain(bass(INTRO, end), -2), sound_gain(drums(2, end), -3)));
+    return fx_reverb(band, 0.6, 1.8, 0.5, 0.16);              /* one room for everyone */
+}
+
+void main() {
+    play(song());
+}
+
+/* ------------------------------------------------------------------ */
+/*  A/B tests: the ringing figure and the chords, four bars, one thing   */
+/*  changed. Each pair is matched in loudness (louder always sounds      */
+/*  better, so it would win the test for the wrong reason).              */
+/* ------------------------------------------------------------------ */
+
+sound ab_take(uint32_t right_take) {
+    tempo(84bpm);
+    sound l = ring_guitar(1, 0, 4, 64);
+    sound r = ring_guitar(right_take, 0, 4, 64);           /* take 1 again: the same performance, copied */
+    sound s = mix(sound_pan(l, -0.6), sound_pan(r, 0.6));
+    return mix(s, sound_gain(chord_guitar(2, 0, 4), -6));
+}
+sound ab_matched(sound s, float peak_db) {
+    float p = sound_peak(&s);
+    return sound_gain(s, peak_db - 20 * log10(p > 0 ? p : 1));
+}
+
+sound ab_cab_curve(void) { CURVE_CAB = true; sound s = ab_matched(ab_take(3), -3.73); CURVE_CAB = false; return s; } //viz
+sound ab_cab_miked(void) { return ab_matched(ab_take(3), -4); } //viz
+sound ab_one_take(void)  { return sound_gain(ab_matched(ab_take(1), -4), -1.32); } //viz    /* copies add up louder */
+sound ab_two_takes(void) { return ab_matched(ab_take(3), -4); } //viz
+sound ab_dry(void)       { NO_ROOM = true; sound s = ab_matched(ab_take(3), -4); NO_ROOM = false; return s; } //viz
+sound ab_room(void)      { return ab_matched(ab_take(3), -4); } //viz
+sound ab_silent(void)    { NO_HISS = true; sound s = ab_matched(ab_take(3), -4); NO_HISS = false; return s; } //viz
+sound ab_noisy(void)     { return ab_matched(ab_take(3), -4); } //viz
