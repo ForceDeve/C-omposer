@@ -248,7 +248,7 @@ sound lead_at(int bar0) {
     guitar g = electric(HUMBUCKER_NECK);
     take(&g, 31);
     humanize(&g, 0.8);
-    pick_attack(&g, PICK * 0.5);                     /* half: a held note's warble is the strings' own beating */
+    pick_attack(&g, PICK);
     bend_miss(&g, 10);
     g.tone = 0.55;
     g.vibrato = 14;
@@ -397,7 +397,7 @@ sound lead_only(float power, float pick, float gain) {
     return sound_gain(room(s), gain);
 }
 sound ab_lead_power_only(void) { return lead_only(1, 0, AB_LEAD_AFTER); } //viz
-sound ab_lead_pick_only(void)  { return lead_only(0, 1.2, AB_LEAD_BEFORE); } //viz
+sound ab_lead_pick_only(void)  { return lead_only(0, 0.6, AB_LEAD_BEFORE); } //viz
 
 /* ------------------------------------------------------------------ */
 /*  The squeal: a microphonic pickup feeding back in the gaps           */
@@ -422,10 +422,30 @@ sound stops(float squeal_amount) {
     }
     finish(&g, 4bars, 1b);
     sound di = perform(&g);
-    if (squeal_amount > 0) di = squeal(&g, di, squeal_amount, 2200);
+    if (squeal_amount > 0) di = overtone_feedback(&g, di, squeal_amount, 2200);
     return room(fx_eq(amp_miked(di, AMP_CRUNCH), EQ_HIGHPASS, 90, 0, 0.7));
 }
-sound squeal_demo(void) { tempo(80bpm); return stops(1.2); } //viz
+/* overtone feedback: in each stop a glassy cluster of the strings' overtones swells */
+sound overtone_demo(void) { tempo(80bpm); return stops(1.2); } //viz
+
+/* the squeal: each chord struck once and held; over it the feedback swells
+ * into one of the chord's own harmonics and sings, and jumps when the
+ * chord changes, as if someone were playing it */
+sound squeal_demo(void) { //viz
+    tempo(80bpm);
+    guitar g = electric(HUMBUCKER_BRIDGE);
+    gauge(&g, GAUGE_ELECTRIC_11);
+    humanize(&g, 0.82);
+    for (int bar = 0; bar < 8; bar++) {
+        int f[6];
+        chord_shape(&g, P[bar % 4], f);
+        strum(&g, f, bar * 1bar, DOWN, 112, 9);
+        strum(&g, f, bar * 1bar + 0.5b, DOWN, 84, 9);
+    }
+    finish(&g, 8bars, 2b);
+    sound di = squeal(&g, perform(&g), 1.0, 1300);
+    return sound_gain(room(fx_eq(amp_miked(di, AMP_CRUNCH), EQ_HIGHPASS, 90, 0, 0.7)), -3.8);
+}
 /* the rig's hiss and hum: heard in the stops (under a riff that never stops, as on a record, it hides) */
 sound ab_noise_off(void) { tempo(80bpm); amp_noise(0); sound s = sound_gain(stops(0), AB_NOISE_OFF); amp_noise(1); return s; } //viz
 sound ab_noise_on(void)  { tempo(80bpm); return sound_gain(stops(0), AB_NOISE_ON); } //viz

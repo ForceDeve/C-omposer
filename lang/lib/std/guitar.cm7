@@ -504,11 +504,18 @@ stereo gt_string(voice v, int kind) {
     st.damp += (dtarget - st.damp) * dk;
 
     /* the pluck (only while it lasts) */
-    float e = 0, air = 0;
+    float e = 0, air = 0, held = 0;
     if (t < st.t_end) {
         float te = t - st.contact;                               /* from the moment it snaps off */
         float push = te >= 0 && te < st.width ? 0.5 - 0.5 * cos(2 * GT_PI * te / st.width) : 0;
-        float pre = te < 0 ? -st.pre * sin(GT_PI * t / st.contact) : 0;   /* held aside, slowly */
+        /* held aside by the pick: the pickup sees the string pushed away,
+         * slowly, then let go. It isn't a wave on the string (the string
+         * isn't free), so it goes straight out, and the note itself is the
+         * same as without it: its beating, its warble, untouched */
+        if (st.contact > 0) {
+            float u = te < 0 ? t / st.contact : 1 - te / 0.0004;
+            held = u > 0 ? -st.pre * st.amp * 0.6 * u * u * (te < 0 ? 1 : u) : 0;
+        }
         st.tilt += st.tilt_c * (push - st.tilt);
         float scr = 0;
         if (te >= 0 && te < st.exc_end) {
@@ -518,7 +525,7 @@ stereo gt_string(voice v, int kind) {
             air = scr * 0.5;
         }
         st.bright += st.bright_c * (st.tilt * st.tilt_g + scr - st.bright);
-        float x = (st.bright + pre) * st.amp;
+        float x = st.bright * st.amp;
         int j = st.ci - st.comb_len;
         if (j < 0) j += GT_COMB;
         e = x - st.cb[j];                                      /* plucked at `where`: a comb */
@@ -568,13 +575,13 @@ stereo gt_string(voice v, int kind) {
         float out = 0;
         for (int i = 0; i < st.npu; i++)
             out += st.pu_g[i] * ((ya + 0.4 * yb) - tap(da, st.pu_at[i] * st.per / rate));
-        out += 0.3 * rattle;
+        out += 0.3 * rattle + held;
         if (st.sq.amt > 0) { gt_sq q = st.sq; out += gt_squeak(&q, rate); st.sq = q; }
         return stereo_of(out, 0);
     }
     float sq = 0;
     if (st.sq.amt > 0) { gt_sq q = st.sq; sq = gt_squeak(&q, rate); st.sq = q; }
-    return stereo_of(0.5 * (ya + st.mix_b * yb) + sq, 0.5 * air + 0.5 * rattle + 0.3 * sq);
+    return stereo_of(0.5 * (ya + st.mix_b * yb) + sq + held, 0.5 * air + 0.5 * rattle + 0.3 * sq);
 }
 
 /* the voices: one per kind (the instrument's sound is added after, once) */
@@ -2024,17 +2031,16 @@ sound gt_with_noise(sound s, float amount, float hum_hz) {
     return effect(s, b);
 }
 
-/* Feedback through the strings: the speaker shakes the guitar, the
- * strings ring along at their own frequencies, and the pickups hear them,
- * louder: a loop. It can only grow where a string can ring, at the
+/* Overtone feedback: the speaker shakes the guitar, the strings ring
+ * along at their own frequencies, and the pickups hear them, louder: a
+ * loop. It can only grow where a string can ring, at the
  * harmonics of the strings (the open ones, as the hand lets go), and most
  * where the pickup hears best; several grow at once and trade places as
  * the guitar moves in front of the speaker: a high, shifting chord of the
  * strings' own overtones. While you play, the amp is full of the notes and
  * the loop gives back less than it takes; stop, and it swells out of the
- * hiss. (A cheap guitar with loose, microphonic pickups did this on records
- * people love: its pickups heard the speaker even better.) Put it on the
- * guitar's sound before the amp: amp(squeal(&g, perform(&g)), ...).
+ * hiss: an eerie, glassy cluster above the music. Put it on the guitar's
+ * sound before the amp: amp(overtone_feedback(&g, perform(&g)), ...).
  * amount 0..2 (1: it swells in gaps of a beat or so; 2: almost at once),
  * hz where the pickup hears best (2-4 kHz). */
 #define GT_FB_MODES 28
@@ -2111,9 +2117,141 @@ sound gt_squeal(sound di, const note tuning[6], int capo, float amount, float hz
     return effect(di, b);
 }
 /* this guitar's strings, as tuned (and capoed) */
-sound squeal(guitar *g, sound di, float amount = 1, float hz = 2700) { return gt_squeal(di, g->tuning, g->capo, amount, hz); }
+sound overtone_feedback(guitar *g, sound di, float amount = 1, float hz = 2700) { return gt_squeal(di, g->tuning, g->capo, amount, hz); }
 /* a guitar in standard tuning */
-sound squeal(sound di, float amount = 1, float hz = 2700) { return gt_squeal(di, TUNING_STANDARD, 0, amount, hz); }
+sound overtone_feedback(sound di, float amount = 1, float hz = 2700) { return gt_squeal(di, TUNING_STANDARD, 0, amount, hz); }
+
+/* The squeal: feedback that sings like a lead. One voice at a time, as a
+ * loud amp makes it: the loop grows on a harmonic of the notes the guitar
+ * is holding (seeded by those notes themselves, as a held note blooms
+ * into its overtone), the strongest takes the amp and the others fall
+ * away, and when the chord changes it jumps to a harmonic of the new one.
+ * It wavers like a hand's vibrato (the guitar moving at the speaker).
+ * With nothing held it sings on the open strings. A cheap guitar with
+ * loose, microphonic pickups did this on records people love: you'd think
+ * someone was playing it. Put it on the guitar's sound before the amp,
+ * after perform: squeal(&g, perform(&g), amount, hz). amount 0..2 (1: it
+ * swells over a held chord in a beat or two); hz the pickup's best
+ * register (1300: a lead's high notes). */
+#define GT_SQ_SLOTS 4
+#define GT_SQ_NOTES 1024
+#define GT_SQ_MODES 10
+float gt_sq_a[GT_SQ_SLOTS][GT_SQ_NOTES], gt_sq_b[GT_SQ_SLOTS][GT_SQ_NOTES], gt_sq_hz[GT_SQ_SLOTS][GT_SQ_NOTES];
+float gt_sq_open[GT_SQ_SLOTS][6];
+int   gt_sq_n[GT_SQ_SLOTS];
+int   gt_sq_next;
+
+typedef struct {
+    int   n, block;
+    float f[GT_SQ_MODES], w[GT_SQ_MODES];
+    float x1[GT_SQ_MODES], x2[GT_SQ_MODES], y1[GT_SQ_MODES], y2[GT_SQ_MODES];
+    float env, out;
+} gt_lead_fb_st;
+
+/* the candidates now: harmonics 2..8 of what's held (else the open strings), best first */
+int gt_sq_modes(int slot, float t, float hz, float *f, float *w) {
+    /* the chord just struck (its notes within 0.3 s of the latest start):
+     * strings ring on from the last chord, but the hand is on this one */
+    float latest = -1;
+    for (int i = 0; i < gt_sq_n[slot]; i++)
+        if (gt_sq_a[slot][i] <= t && t < gt_sq_b[slot][i] && gt_sq_a[slot][i] > latest) latest = gt_sq_a[slot][i];
+    float held[12];
+    int nh = 0;
+    for (int i = 0; i < gt_sq_n[slot] && nh < 12; i++)
+        if (gt_sq_a[slot][i] <= t && t < gt_sq_b[slot][i] && gt_sq_a[slot][i] > latest - 0.3) held[nh++] = gt_sq_hz[slot][i];
+    if (nh == 0) for (int s = 0; s < 6; s++) held[nh++] = gt_sq_open[slot][s];
+    float cf[96], cw[96];
+    int nc = 0;
+    for (int i = 0; i < nh; i++)
+        for (int h = 2; h <= 8 && nc < 96; h++) {
+            float fr = h * held[i] * (1 + 0.00004 * h * h);
+            if (fr < 450 || fr > 3200) continue;
+            float d = (fr - hz) / (0.6 * hz);
+            cf[nc] = fr;
+            cw[nc] = 1 / (1 + d * d) / (1 + 0.15 * h);
+            nc++;
+        }
+    int n = 0;
+    for (int k = 0; k < GT_SQ_MODES && k < nc; k++) {
+        int best = 0;
+        for (int i = 1; i < nc; i++) if (cw[i] > cw[best]) best = i;
+        if (cw[best] < 0) break;
+        f[n] = cf[best]; w[n] = cw[best]; n++;
+        cw[best] = -1;
+    }
+    float top = n > 0 ? w[0] : 1;
+    for (int k = 0; k < n; k++) w[k] /= top;
+    return n;
+}
+
+stereo gt_lead_feedback(voice v) {
+    keep gt_lead_fb_st st;
+    float rate = v->rate, amount = v->knob[0], hz = v->knob[1], t = v->t;
+    int slot = (int)v->knob[2];
+    /* what's held changes: new candidates, every 10 ms. A harmonic that
+     * stays keeps what it has grown; a new one starts from the notes */
+    if (st.block <= 0) {
+        float nf[GT_SQ_MODES], nw[GT_SQ_MODES], nx1[GT_SQ_MODES], nx2[GT_SQ_MODES], ny1[GT_SQ_MODES], ny2[GT_SQ_MODES];
+        int n = gt_sq_modes(slot, t, hz, nf, nw);
+        for (int k = 0; k < n; k++) {
+            nx1[k] = 0; nx2[k] = 0; ny1[k] = 0; ny2[k] = 0;
+            for (int m = 0; m < st.n; m++)
+                if (fabs(st.f[m] - nf[k]) < 0.004 * nf[k]) { nx1[k] = st.x1[m]; nx2[k] = st.x2[m]; ny1[k] = st.y1[m]; ny2[k] = st.y2[m]; }
+        }
+        for (int k = 0; k < n; k++) { st.f[k] = nf[k]; st.w[k] = nw[k]; st.x1[k] = nx1[k]; st.x2[k] = nx2[k]; st.y1[k] = ny1[k]; st.y2[k] = ny2[k]; }
+        st.n = n;
+        st.block = (int)(0.01 * rate);
+    }
+    st.block -= 1;
+    float x = v->in.l + v->in.r;
+    float a = fabs(x);
+    float k = a > st.env ? 1 - exp(-1 / (0.003 * rate)) : 1 - exp(-1 / (0.12 * rate));
+    st.env += (a - st.env) * k;
+    /* the loop gives back more as the strings quieten: the strum chokes it
+     * (the amp is full), and as the chord rings it passes unity and swells.
+     * amount 1: unity at a ringing chord's level (about 0.2 here) */
+    float G = (1 + 0.5 * amount) / (1 + st.env / (0.2 + 0.2 * amount));
+    /* one amp for the whole loop: the strongest harmonic takes it (one voice) */
+    float u = 0.03 * tanh(G * st.out / 0.03) + 0.004 * x + 1e-5 * noise();
+    /* a hand's vibrato: the guitar moving at the speaker, and a slow drift */
+    float vib = 1 + 0.0011 * sin(6.2831853 * 4.7 * t) + 0.0006 * sin(6.2831853 * 0.31 * t);
+    float sum = 0;
+    for (int m = 0; m < st.n; m++) {
+        float w = 6.2831853 * st.f[m] * vib / rate, al = sin(w) / (2 * 160);
+        float y = (al * u - al * st.x2[m] + 2 * cos(w) * st.y1[m] - (1 - al) * st.y2[m]) / (1 + al);
+        st.x2[m] = st.x1[m]; st.x1[m] = u;
+        st.y2[m] = st.y1[m]; st.y1[m] = y;
+        sum += st.w[m] * y;
+    }
+    st.out = sum;
+    return stereo_of(v->in.l + 1.2 * sum, v->in.r + 1.2 * sum);
+}
+
+sound squeal(guitar *g, sound di, float amount = 1, float hz = 1300) {
+    int slot = gt_sq_next++ % GT_SQ_SLOTS;
+    /* what the guitar holds, and when (its notes, as performed) */
+    uint32_t tps = SECONDS(1);                              /* (as a float it would be seconds) */
+    float per_s = tps;
+    int n = 0;
+    for (int i = 0; i < (int)g->notes.count && n < GT_SQ_NOTES; i++) {
+        gt_note *a = &g->art[i % GT_MAX];
+        if (a->sq_time > 0 || a->attack <= 0) continue;
+        note_event e = g->notes.events[i];
+        gt_sq_a[slot][n] = e.start / per_s;
+        gt_sq_b[slot][n] = (e.start + e.length) / per_s;
+        gt_sq_hz[slot][n] = 440 * exp2(((int)e.pitch - 69) / 12.0)                  /* (int): note is 8-bit */ * (a->harmonic > 1 ? a->harmonic : 1);
+        n++;
+    }
+    gt_sq_n[slot] = n;
+    for (int s = 0; s < 6; s++)
+        gt_sq_open[slot][s] = 440 * exp2(((int)g->tuning[s] + (g->kind != GUITAR_BANJO || s != 4 ? g->capo : 0) - 69) / 12.0);
+    instrument b;
+    b.voice_stereo = gt_lead_feedback;
+    b.knob[0] = amount;
+    b.knob[1] = hz;
+    b.knob[2] = slot;
+    return effect(di, b);
+}
 
 /* The head: the rig's noise, two tube stages, a power stage; gain_db drives it */
 sound amp_head(sound di, float gain_db) {
