@@ -370,10 +370,16 @@ gt_string_st gt_setup(voice v, int kind) {
                     : (7000 + 12000 * vel) * (1 - 0.5 * f);
     st.bright_c = 1 - exp(-2 * GT_PI * bright_hz / rate);
     st.tilt = 0; st.bright = 0; st.hp = 0;
-    float where = n.where > 0 ? n.where : kind == GUITAR_CLASSICAL ? 0.2 : kind == GUITAR_BANJO ? 0.1
-                : kind == GUITAR_ELECTRIC ? 0.11 : kind == GUITAR_BASS ? 0.15 : 0.17;   /* a bass: fingers ~5" from the bridge */
-    where += 0.02 * gt_rand(v, 3);
-    where = where / len < 0.45 ? where / len : 0.45;           /* the hand stays put: fretted higher, it's further along */
+    float where;
+    if (n.where < 0) {                                         /* at the note's harmonic point: 1/n of what rings, aimed */
+        where = 1 / -n.where + 0.004 * gt_rand(v, 3);
+        where = where < 0.5 ? where : 0.5;
+    } else {
+        where = n.where > 0 ? n.where : kind == GUITAR_CLASSICAL ? 0.2 : kind == GUITAR_BANJO ? 0.1
+              : kind == GUITAR_ELECTRIC ? 0.11 : kind == GUITAR_BASS ? 0.15 : 0.17;   /* a bass: fingers ~5" from the bridge */
+        where += 0.02 * gt_rand(v, 3);
+        where = where / len < 0.45 ? where / len : 0.45;       /* the hand stays put: fretted higher, it's further along */
+    }
     if (hh > 1) { where = where * hh - floor(where * hh); if (where > 0.5) where = 1 - where; if (where < 0.03) where = 0.03; }
     st.comb_len = (int)(where * st.period0);
     if (st.comb_len > GT_COMB - 1) st.comb_len = GT_COMB - 1;
@@ -820,6 +826,8 @@ typedef struct {
     float    pick_attack;          /* the pick's push before the snap, heard (pick_attack()) */
     bool     hand_model;           /* the fretting hand: shifts and fingers landing (hand_model()) */
     float    press_noise;          /* how loud fingers landing on a shape are (press_noise()) */
+    float    pick_pos;             /* where the picking hand plays, fraction of the scale from the bridge (0: the kind's own) */
+    int      pick_harm;            /* > 0: at the note's harmonic point, 1/n of what rings (pick_harmonic()) */
     float    dyn;                  /* the picking hand's slow swell and ebb, -1..1 (fingerpick, roll) */
     bool     planned;              /* perform() has planned the hand once */
     bool     warned;
@@ -848,6 +856,8 @@ guitar guitar_new(guitar_kind kind) {
     g.hand_model = true;
     g.pick_attack = kind == GUITAR_ELECTRIC ? 0.6 : kind == GUITAR_CLASSICAL ? 0.2 : kind == GUITAR_BASS ? 0.5 : 0.4;
     g.press_noise = 0.3;
+    g.pick_pos = 0;
+    g.pick_harm = 0;
     g.dyn = 0;
     g.planned = false;
     g.pickup = PICKUP_BRIDGE;
@@ -959,6 +969,29 @@ void hand_model(guitar *g, bool on) { g->hand_model = on; }
 /* The pick's push before it lets go: the string held aside a millisecond
  * or three, then snapping off. Gain makes it the front of every note.
  * 0 none (the old, instant pluck), 0.6 an electric's default, 1 a lot. */
+/* Where the picking hand plays, from here on: a fraction of the scale
+ * from the bridge, or one of these. Nearer the bridge the string is
+ * stiffer under the pick: thin, bright, twangy; toward the middle it's
+ * round, soft, hollow (the partials that have a node there go missing).
+ * PICK_DEFAULT is each kind's own place (where they've always played). */
+#define PICK_DEFAULT   0
+#define PICK_BRIDGE    0.04      /* right against the bridge: thin, all edge (ponticello) */
+#define PICK_BACK      0.08      /* by the bridge pickup: bright, cutting */
+#define PICK_MIDDLE    0.14      /* between the pickups, or by an acoustic's soundhole edge */
+#define PICK_NECK      0.22      /* over the neck pickup: round, fat */
+#define PICK_FRETBOARD 0.32      /* over the end of the fretboard: soft, warm, flute-like (sul tasto) */
+void pick_position(guitar *g, float from_bridge) {
+    g->pick_pos = from_bridge <= 0 ? 0 : from_bridge < 0.02 ? 0.02 : from_bridge > 0.5 ? 0.5 : from_bridge;
+    g->pick_harm = 0;
+}
+/* Picking at the note's harmonic point: the hand follows the fretting hand
+ * and plucks 1/n of the way along what rings (n 2: 12 frets above the
+ * note, 3: 19 above, 4: 24 above, 5: 28 above). The note is the same; the
+ * partials with a node there (every n-th) go missing and the rest ring
+ * evenly: glassy, bell-like, the same colour all the way up the neck.
+ * 0: back to pick_position. */
+void pick_harmonic(guitar *g, int n = 2) { g->pick_harm = n < 2 ? 0 : n > 12 ? 12 : n; }
+
 void pick_attack(guitar *g, float amount) { g->pick_attack = amount < 0 ? 0 : amount > 1.5 ? 1.5 : amount; }
 
 /* how loud fingers landing on a shape are heard: 0 silent, 0.3 the default (faint), 1 clearly */
@@ -1000,7 +1033,7 @@ int gt_note_on(guitar *g, int s, int fret, uint32_t at, int vel, float attack, f
     gt_note *a = &g->art[id % GT_MAX];
     a->string = s;
     a->palm = g->palm;
-    a->where = 0;
+    a->where = g->pick_harm > 0 ? -(float)g->pick_harm : g->pick_pos;     /* (0: the kind's own place) */
     a->fingers = g->fingers;
     a->attack = attack;
     a->vibrato = g->vibrato;
@@ -1141,6 +1174,7 @@ void shake(guitar *g, int s, float cents) {
  * neighbouring strings. */
 
 #include <guitar_chords>
+#include <pedals>
 
 int  gt_db[GT_CHORD_DB_N][7];
 bool gt_db_made;
@@ -2329,8 +2363,27 @@ sound squeal(guitar *g, sound di, float amount = 1, float hz = 1300) {
     return effect(di, b);
 }
 
+/* The tone stack's knobs, 0..10 like an amp's, 5 the amp as it is (left
+ * out then: the same sound to the bit). Each knob swings about +-10 dB:
+ * bass (shelf, 250 Hz down), mid (650 Hz, broad), treble (shelf, 2.2 kHz)
+ * between the preamp and the power stage, so they change what distorts;
+ * presence (4 kHz up) and resonance (the low thump, 90 Hz) at the power
+ * stage, after the distortion. */
+float gt_knob_db(float k, float db_per) { return (k < 0 ? -5 : k > 10 ? 5 : k - 5) * db_per; }
+sound gt_tone_stack(sound s, float bass, float mid, float treble) {
+    if (bass != 5)   s = fx_eq(s, EQ_LOWSHELF, 250, gt_knob_db(bass, 2), 0.7);
+    if (mid != 5)    s = fx_eq(s, EQ_PEAK, 650, gt_knob_db(mid, 2), 0.6);
+    if (treble != 5) s = fx_eq(s, EQ_HIGHSHELF, 2200, gt_knob_db(treble, 2), 0.7);
+    return s;
+}
+sound gt_power_knobs(sound s, float presence, float resonance) {
+    if (presence != 5)  s = fx_eq(s, EQ_HIGHSHELF, 4000, gt_knob_db(presence, 1.8), 0.7);
+    if (resonance != 5) s = fx_eq(s, EQ_PEAK, 90, gt_knob_db(resonance, 1.6), 0.9);
+    return s;
+}
+
 /* The head: the rig's noise, two tube stages, a power stage; gain_db drives it */
-sound amp_head(sound di, float gain_db) {
+sound amp_head(sound di, float gain_db, float bass = 5, float mid = 5, float treble = 5, float presence = 5, float resonance = 5) {
     float g1 = gain_db * 0.6, g2 = gain_db * 0.4;
     if (gt_amp_noise > 0) di = gt_with_noise(di, gt_amp_noise, gt_amp_hum_hz);
     sound s = fx_eq(di, EQ_HIGHPASS, 110, 0, 0.7);
@@ -2339,19 +2392,21 @@ sound amp_head(sound di, float gain_db) {
     s = fx_drive(gt_biased(s, 0.25 / pow(10, g1 / 20)), g1, 0.55, 1);
     s = fx_eq(s, EQ_HIGHPASS, 30, 0, 0.7);
     s = fx_drive(gt_biased(s, 0.15 / pow(10, g2 / 20)), g2, 0.5, 1);
+    s = gt_tone_stack(s, bass, mid, treble);
     if (gt_amp_power > 0) {
         /* more gain, a harder-worked power stage */
         float sag = gt_amp_power * (gain_db < 10 ? 0.35 : gain_db < 25 ? 0.8 : 1.0);
         float drive = gain_db < 10 ? 1.2 : gain_db < 25 ? 2.0 : 2.6;
         s = gt_power_amp(s, sag, drive);
     }
+    s = gt_power_knobs(s, presence, resonance);
     return fx_eq(s, EQ_HIGHPASS, 30, 0, 0.7);
 }
 
 /* Two tube stages, a tone stack and a 4x12 cabinet as smooth EQ curves
  * (amp_miked() is the same head into a miked speaker) */
-sound amp(sound di, float gain_db) {
-    sound s = amp_head(di, gain_db);
+sound amp(sound di, float gain_db, float bass = 5, float mid = 5, float treble = 5, float presence = 5, float resonance = 5) {
+    sound s = amp_head(di, gain_db, bass, mid, treble, presence, resonance);
     s = fx_eq(s, EQ_LOWSHELF, 150, 2, 0.7);
     s = fx_eq(s, EQ_PEAK, 500, -3, 0.9);
     s = fx_eq(s, EQ_HIGHSHELF, 2500, 2, 0.7);
@@ -2363,9 +2418,9 @@ sound amp(sound di, float gain_db) {
     s = fx_eq(s, EQ_LOWPASS, 6500, 0, 0.6);
     return s;
 }
-sound amp(sound di, amp_kind kind) {
+sound amp(sound di, amp_kind kind, float bass = 5, float mid = 5, float treble = 5, float presence = 5, float resonance = 5) {
     float gain = kind == AMP_CLEAN ? 4 : kind == AMP_CRUNCH ? 20 : kind == AMP_LEAD ? 34 : 42;
-    sound s = amp(di, gain);
+    sound s = amp(di, gain, bass, mid, treble, presence, resonance);
     return kind == AMP_CLEAN ? sound_gain(s, 4) : kind == AMP_CRUNCH ? s : sound_gain(s, -2);
 }
 
@@ -2419,8 +2474,19 @@ sound cab_ir(cab_kind kind) {
 sound cabinet(sound s, cab_kind kind = CAB_4X12) { return fx_convolve(s, cab_ir(kind), 1, 0); }
 
 /* amp(), into a miked speaker instead of only its average curve */
-sound amp_miked(sound di, float gain_db, cab_kind cab = CAB_4X12) { return cabinet(amp(di, gain_db), cab); }
-sound amp_miked(sound di, amp_kind kind, cab_kind cab = CAB_4X12) { return cabinet(amp(di, kind), cab); }
+sound amp_miked(sound di, float gain_db, cab_kind cab = CAB_4X12, float bass = 5, float mid = 5, float treble = 5, float presence = 5, float resonance = 5) {
+    return cabinet(amp(di, gain_db, bass, mid, treble, presence, resonance), cab);
+}
+sound amp_miked(sound di, amp_kind kind, cab_kind cab = CAB_4X12, float bass = 5, float mid = 5, float treble = 5, float presence = 5, float resonance = 5) {
+    return cabinet(amp(di, kind, bass, mid, treble, presence, resonance), cab);
+}
+
+/* Your own cabinet: an impulse response (a .wav of a miked speaker, as
+ * sold and shared for amp sims) instead of the built-in curve. The head
+ * alone (amp_head) into it, as the real thing would be. */
+sound amp_ir(sound di, float gain_db, sound ir, float bass = 5, float mid = 5, float treble = 5, float presence = 5, float resonance = 5) {
+    return fx_convolve(amp_head(di, gain_db, bass, mid, treble, presence, resonance), ir, 1, 0);
+}
 
 /* A bass rig, as most basses are recorded: the DI (compressed, every
  * note even and deep) blended with a miked bass amp (a tube preamp, the
@@ -2429,7 +2495,14 @@ sound amp_miked(sound di, amp_kind kind, cab_kind cab = CAB_4X12) { return cabin
  * ~4 clean, ~14 a warm grind, ~26 a fuzz bass; blend 0 the DI only, 1 the
  * amp only. */
 float BASS_DI_GAIN = 0, BASS_AMP_GAIN = -7;                   /* level matching: the amp path measured 7 dB over the DI */
-sound bass_amp(sound di, float gain_db, float blend = 0.6) {
+/* bass_amp's knobs: 0..10, 5 as it is; bass 140 Hz down, mid 600 Hz, treble 2.5 kHz (the amp's side) */
+sound gt_bass_stack(sound s, float bass, float mid, float treble) {
+    if (bass != 5)   s = fx_eq(s, EQ_LOWSHELF, 140, gt_knob_db(bass, 2), 0.7);
+    if (mid != 5)    s = fx_eq(s, EQ_PEAK, 600, gt_knob_db(mid, 2), 0.7);
+    if (treble != 5) s = fx_eq(s, EQ_HIGHSHELF, 2500, gt_knob_db(treble, 2), 0.7);
+    return s;
+}
+sound bass_amp(sound di, float gain_db, float blend = 0.6, float bass = 5, float mid = 5, float treble = 5) {
     if (gt_amp_noise > 0) di = gt_with_noise(di, 0.5 * gt_amp_noise, gt_amp_hum_hz);
     /* the DI: a compressor, nothing else */
     sound d = fx_compress(fx_eq(di, EQ_HIGHPASS, 28, 0, 0.7), -24, 3, 8, 120, 0);
@@ -2439,6 +2512,7 @@ sound bass_amp(sound di, float gain_db, float blend = 0.6) {
     s = fx_drive(gt_biased(s, 0.2 / pow(10, gain_db / 20)), gain_db, 0.5, 1);
     s = fx_eq(s, EQ_PEAK, 850, gain_db > 10 ? 3 : 0.5, 0.8);   /* the growl, as it's driven */
     s = fx_eq(s, EQ_PEAK, 400, -2, 0.8);
+    s = gt_bass_stack(s, bass, mid, treble);
     if (gt_amp_power > 0) s = gt_power_amp(s, gt_amp_power * (gain_db < 10 ? 0.4 : 0.8), gain_db < 10 ? 1.3 : 2.0);
     /* the 8x10 */
     s = fx_eq(s, EQ_HIGHPASS, 42, 0, 0.9);
@@ -2450,6 +2524,6 @@ sound bass_amp(sound di, float gain_db, float blend = 0.6) {
     float b = blend < 0 ? 0 : blend > 1 ? 1 : blend;
     return mix(sound_gain(d, BASS_DI_GAIN + 20 * log10(1 - b + 1e-6)), sound_gain(s, BASS_AMP_GAIN + 20 * log10(b + 1e-6)));
 }
-sound bass_amp(sound di, amp_kind kind, float blend = 0.6) {
-    return bass_amp(di, (float)(kind == AMP_CLEAN ? 4 : kind == AMP_CRUNCH ? 14 : kind == AMP_LEAD ? 22 : 28), blend);
+sound bass_amp(sound di, amp_kind kind, float blend = 0.6, float bass = 5, float mid = 5, float treble = 5) {
+    return bass_amp(di, (float)(kind == AMP_CLEAN ? 4 : kind == AMP_CRUNCH ? 14 : kind == AMP_LEAD ? 22 : 28), blend, bass, mid, treble);
 }

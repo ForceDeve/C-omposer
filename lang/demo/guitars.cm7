@@ -11,6 +11,10 @@
  *   ▶ bass_groove                   a bass, fingers, a Precision into a clean rig
  *   ▶ bass_pick                     a bass with a pick, a Jazz's bridge pickup, driven
  *   ▶ bass5_low                     a five-string's low B
+ *   ▶ pedal_tour                    one lick through the pedals, a few bars each
+ *   ▶ pick_spots                    where the pick plays: bridge to fretboard, then
+ *                                   at each note's harmonic point (12, 19, 24 frets up)
+ *   ▶ amp_knobs                     one riff, the amp's knobs turned
  *   ▶ main                          everything
  *
  * What a guitar does by itself (listen for it, then hear it taken away):
@@ -352,6 +356,91 @@ sound bass5_low(void) { //viz
     for (int i = 0; i < 8; i++) { pick(&g, 0, frets[i], i * 1b, 100); mute(&g, 0, i * 1b + 0.85b); }
     finish(&g, 2bars, 1b);
     return sound_gain(bass_amp(perform(&g), AMP_CLEAN), 3);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Pedals, pick positions, amp knobs                                  */
+/* ------------------------------------------------------------------ */
+
+/* a lick in E minor: single notes, then a chord left ringing */
+sound lick(guitar g) {
+    tempo(100bpm);
+    tab(&g, 0, 0.5b,
+        "e|----------------|--------0-------|\n"
+        "B|------------3---|--------0-------|\n"
+        "G|------2--4------|--------0-------|\n"
+        "D|---2------------|--------2-------|\n"
+        "A|-2--------------|--------2-------|\n"
+        "E|0---------------|--------0-------|");
+    finish(&g, 2bars, 1b);
+    return perform(&g);
+}
+sound di_lick(void) { return lick(electric(HUMBUCKER_NECK)); }
+sound into_room(sound s) { return fx_reverb(s, 0.4, 1.4, 0.5, 0.12); }
+
+sound pedal_tour(void) { //viz
+    sound di = di_lick();
+    sound parts[16];
+    int n = 0;
+    parts[n++] = into_room(amp(di, AMP_CLEAN));                              /* the guitar alone */
+    parts[n++] = into_room(amp(overdrive(di, 0.6), AMP_CLEAN));              /* overdrive into a clean amp */
+    parts[n++] = into_room(amp(fuzz(di, 0.8, 0.45), AMP_CLEAN));             /* fuzz */
+    parts[n++] = into_room(amp(octave_fuzz(di), AMP_CLEAN));                 /* octave fuzz */
+    parts[n++] = into_room(amp(auto_wah(di, 1.67, 0.9), AMP_CRUNCH));        /* a wah rocked in time */
+    parts[n++] = into_room(phaser(amp(di, AMP_CLEAN), 0.4, 0.8, 0.4));
+    parts[n++] = into_room(univibe(amp(di, AMP_CLEAN), 1.5));
+    parts[n++] = into_room(rotary(amp(di, AMP_CLEAN), 0.9));
+    parts[n++] = into_room(tremolo(amp(di, AMP_CLEAN), 6.67, 0.7, 0.6));
+    parts[n++] = into_room(flanger(amp(di, AMP_CRUNCH), 0.2, 3, 0.6));
+    parts[n++] = into_room(amp(whammy(di, 12), AMP_CRUNCH));                 /* an octave up */
+    parts[n++] = into_room(amp(harmonizer(di, 7, 0.45), AMP_CRUNCH));        /* in fifths */
+    parts[n++] = tape_echo(amp(di, AMP_CLEAN), 0.75b, 0.5, 0.8, 0.5, 0.45);
+    parts[n++] = reverse_delay(amp(di, AMP_CLEAN), 1b, 0.35, 0.6);
+    parts[n++] = spring_reverb(amp(di, AMP_CLEAN), 2.5, 0.45);
+    parts[n++] = into_room(slicer(amp(volume_swell(di, 350), AMP_CLEAN), "x.xx.x.xx.x.x.xx", 0.25b, 0.9));
+    sound out = parts[0];
+    for (int i = 1; i < n; i++) out = sound_then(out, parts[i]);
+    return out;
+}
+
+/* the same lick on an acoustic: from the bridge to the fretboard, then at
+ * the harmonic point of each note (12, 19, 24 frets above it) */
+sound acoustic_lick(float where, int harm) {
+    guitar g = acoustic();
+    if (harm > 0) pick_harmonic(&g, harm); else pick_position(&g, where);
+    return acoustic_mix(lick(g));
+}
+sound pick_spots(void) { //viz
+    sound s = acoustic_lick(PICK_BRIDGE, 0);
+    s = sound_then(s, acoustic_lick(PICK_BACK, 0));
+    s = sound_then(s, acoustic_lick(PICK_DEFAULT, 0));
+    s = sound_then(s, acoustic_lick(PICK_NECK, 0));
+    s = sound_then(s, acoustic_lick(PICK_FRETBOARD, 0));
+    s = sound_then(s, acoustic_lick(0, 2));
+    s = sound_then(s, acoustic_lick(0, 3));
+    s = sound_then(s, acoustic_lick(0, 4));
+    return s;
+}
+
+/* the riff with the knobs turned: as it is; mids scooped, the bass and
+ * treble up (a metal sound); mids pushed, bass down (a lead that cuts);
+ * presence and resonance up (a modern high-gain amp) */
+sound knob_take(float bass, float mid, float treble, float presence, float resonance) {
+    tempo(120bpm);
+    guitar g = electric(HUMBUCKER_BRIDGE);
+    g.palm = 0.85;
+    for (int i = 0; i < 8; i++) strum(&g, i % 4 == 3 ? "G5" : "E5", i * 0.5b, DOWN, i % 4 == 3 ? 118 : 96, 3);
+    g.palm = 0;
+    strum(&g, "A5", 4b, DOWN, 118, 6);
+    finish(&g, 2bars, 1b);
+    return amp_miked(perform(&g), AMP_LEAD, CAB_4X12, bass, mid, treble, presence, resonance);
+}
+sound amp_knobs(void) { //viz
+    sound s = knob_take(5, 5, 5, 5, 5);
+    s = sound_then(s, knob_take(8, 1, 8, 6, 6));
+    s = sound_then(s, knob_take(3, 9, 6, 5, 5));
+    s = sound_then(s, knob_take(6, 5, 5, 9, 9));
+    return s;
 }
 
 void main() {

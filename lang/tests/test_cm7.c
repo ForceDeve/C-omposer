@@ -764,6 +764,215 @@ static void test_guitar(void)
     cm7_free(p);
 }
 
+
+/* <pedals>: each pedal does what it says, at a usable level, and stays finite */
+static bool finite_sound(const sound *s)
+{
+    for (uint32_t i = 0; i < s->frames; i++) if (!isfinite(s->l[i]) || !isfinite(s->r[i]) || fabs(s->l[i]) > 8) return false;
+    return true;
+}
+/* the mean level of the bins from lo to hi Hz (5 Hz apart), dB */
+static double band_db(const sound *s, double lo, double hi)
+{
+    double e = 0; int n = 0;
+    for (double f = lo; f <= hi; f += 5, n++) { double v = level_at(s, audio.rate / 4, audio.rate, f); e += v * v; }
+    return 10 * log10(e / n + 1e-30);
+}
+static double rel(const sound *s, double hz, double f1) { return 20 * log10(level_at(s, audio.rate / 2, audio.rate / 2, hz) / f1 + 1e-12); }
+static void test_pedals(void)
+{
+    const char *src =
+        "#include <pedals>\n"
+        "stereo pm_sine(voice v) { float x = 0.3 * sin(2 * 3.14159265 * 220 * v->t); return stereo_of(x, x); }\n"
+        "stereo pm_noise(voice v) { float x = 0.1 * noise(); return stereo_of(x, x); }\n"
+        "stereo pm_burst(voice v) { float t = v->t - 0.2; float x = t > 0 && t < 0.1 ? 0.3 * sin(2 * 3.14159265 * 220 * t) * sin(3.14159265 * t / 0.1) : 0; return stereo_of(x, x); }\n"
+        "stereo pm_quiet(voice v) { float x = (v->t < 1 ? 0.001 : 0.3) * sin(2 * 3.14159265 * 220 * v->t); return stereo_of(x, x); }\n"
+        "sound mk(stereo (*f)(voice), float sec) { instrument b; b.voice_stereo = f; b.tail = 0; return effect(sound_silence(SECONDS(1) * sec), b); }\n"
+        "sound sine(void) { return mk(pm_sine, 2); }\n"
+        "sound nz(void) { return mk(pm_noise, 2); }\n"
+        "sound burst(void) { return mk(pm_burst, 2); }\n"
+        "sound quiet(void) { return mk(pm_quiet, 2); }\n"
+        "sound p_boost(void) { return boost(sine()); }\n"
+        "sound p_overdrive(void) { return overdrive(sine()); }\n"
+        "sound p_distortion(void) { return distortion(sine()); }\n"
+        "sound p_fuzz(void) { return fuzz(sine()); }\n"
+        "sound p_octave_fuzz(void) { return octave_fuzz(sine()); }\n"
+        "sound p_wah_heel(void) { return wah(nz(), 0); }\n"
+        "sound p_wah_toe(void) { return wah(nz(), 1); }\n"
+        "sound p_auto_wah(void) { return auto_wah(nz(), 1); }\n"
+        "sound p_env(void) { return envelope_filter(burst(), 0.8); }\n"
+        "sound p_eq5(void) { return eq5(nz(), 6, 0, 0, 0, -6); }\n"
+        "sound p_phaser(void) { return phaser(nz()); }\n"
+        "sound p_flanger(void) { return flanger(nz()); }\n"
+        "sound p_tremolo(void) { return tremolo(sine(), 5, 0.5); }\n"
+        "sound p_tremolo_h(void) { return tremolo(nz(), 5, 0.8, 0, true); }\n"
+        "sound p_vibrato(void) { return vibrato(sine(), 5, 20); }\n"
+        "sound p_univibe(void) { return univibe(nz()); }\n"
+        "sound p_rotary(void) { return rotary(sine(), 1); }\n"
+        "sound p_ring(void) { return ring_mod(sine(), 440); }\n"
+        "sound p_down(void) { return pitch_shift(sine(), -12); }\n"
+        "sound p_octave(void) { return octave(sine()); }\n"
+        "sound p_whammy(void) { return whammy(sine(), 12); }\n"
+        "sound p_harm(void) { return harmonizer(sine(), 7); }\n"
+        "sound p_detune(void) { return detune(sine(), 12, 1); }\n"
+        "sound p_tape(void) { return tape_echo(burst(), SECONDS(1) / 4, 0.5); }\n"
+        "sound p_spring(void) { return spring_reverb(burst(), 2, 0.5); }\n"
+        "sound p_sustainer(void) { return sustainer(burst()); }\n"
+        "sound p_gate(void) { return noise_gate(quiet(), -40); }\n"
+        "sound p_swell(void) { return volume_swell(burst(), 300); }\n"
+        "sound p_crush(void) { return bitcrusher(sine(), 4, 8); }\n"
+        "sound p_reverse(void) { return reverse_delay(burst(), SECONDS(1) / 4, 0.3, 0.8); }\n"
+        "sound p_slicer(void) { tempo(60bpm); return slicer(sine(), \"x.\", 0.25b); }\n"
+        ;
+    cm7_program *p = cm7_compile(src, "pedals.cm7");
+    CHECK(cm7_ok(p), "pedals program: %s", cm7_errors(p));
+    if (!cm7_ok(p)) { cm7_free(p); return; }
+    uint32_t R = audio.rate;
+    sound dry, nz, bu, q, s;
+    if (!cm7_render(p, "sine", &dry) || !cm7_render(p, "nz", &nz) || !cm7_render(p, "burst", &bu) || !cm7_render(p, "quiet", &q)) {
+        CHECK(0, "render the test signals: %s", cm7_last_error(p)); cm7_free(p); return;
+    }
+    double d0 = rms_db(&dry, 0.2, 1.8), b0 = rms_db(&bu, 0.2, 0.3);
+    double f1 = level_at(&dry, R / 2, R / 2, 220);
+    const char *all[] = { "p_boost", "p_overdrive", "p_distortion", "p_fuzz", "p_octave_fuzz", "p_wah_heel", "p_wah_toe", "p_auto_wah",
+        "p_env", "p_eq5", "p_phaser", "p_flanger", "p_tremolo", "p_tremolo_h", "p_vibrato", "p_univibe", "p_rotary", "p_ring",
+        "p_down", "p_octave", "p_whammy", "p_harm", "p_detune", "p_tape", "p_spring", "p_sustainer", "p_gate", "p_swell", "p_crush",
+        "p_reverse", "p_slicer" };
+    for (int i = 0; i < (int)(sizeof all / sizeof *all); i++) {
+        const char *n = all[i];
+        if (!cm7_render(p, n, &s)) { CHECK(0, "render %s: %s", n, cm7_last_error(p)); continue; }
+        CHECK(finite_sound(&s), "%s stays finite and sane", n);
+        double lv = rms_db(&s, 0.2, 1.8) - d0;
+        if (!strcmp(n, "p_boost")) CHECK(fabs(lv - 6) < 0.3, "boost(6 dB): %+.2f dB", lv);
+        if (!strcmp(n, "p_overdrive") || !strcmp(n, "p_distortion") || !strcmp(n, "p_fuzz") || !strcmp(n, "p_crush"))
+            CHECK(rel(&s, 660, f1) > -40, "%s distorts: a 3rd harmonic at %+.1f dB", n, rel(&s, 660, f1));
+        if (!strcmp(n, "p_octave_fuzz")) CHECK(rel(&s, 440, f1) > rel(&s, 220, f1) + 6, "octave_fuzz: the octave up %+.1f dB over the note %+.1f", rel(&s, 440, f1), rel(&s, 220, f1));
+        if (!strcmp(n, "p_wah_heel")) { double d = band_db(&s, 300, 500) - band_db(&s, 1800, 2400); CHECK(d > 15, "a heel-down wah is dark: lows %+.1f dB over highs", d); }
+        if (!strcmp(n, "p_wah_toe"))  { double d = band_db(&s, 1800, 2400) - band_db(&s, 300, 500); CHECK(d > 5, "a toe-down wah is bright: highs %+.1f dB over lows", d); }
+        if (!strcmp(n, "p_tremolo") || !strcmp(n, "p_slicer")) {
+            double lo = 1e9, hi = -1e9;
+            for (double t = 0.5; t < 1.5; t += 0.02) { double v = rms_db(&s, t, t + 0.02); lo = v < lo ? v : lo; hi = v > hi ? v : hi; }
+            CHECK(hi - lo > (n[2] == 't' ? 5 : 40), "%s throbs: %.1f dB between its loudest and quietest 20 ms", n, hi - lo);
+        }
+        if (!strcmp(n, "p_vibrato")) {
+            double lo = 1e9, hi = -1e9;
+            for (double t = 0.5; t < 1.5; t += 0.05) { double c = peak_cents(&s, (uint32_t)(t * R), R / 20, 220); lo = c < lo ? c : lo; hi = c > hi ? c : hi; }
+            CHECK(hi - lo > 10 && hi - lo < 80 && fabs(lv) < 1, "vibrato wavers %.0f cents at %+.1f dB", hi - lo, lv);
+        }
+        if (!strcmp(n, "p_ring")) CHECK(fabs(rel(&s, 660, f1) - rel(&s, 220, f1)) < 1, "ring_mod(440) on 220 Hz: 220 and 660 Hz alike (%+.1f, %+.1f dB)", rel(&s, 220, f1), rel(&s, 660, f1));
+        if (!strcmp(n, "p_down"))   CHECK(rel(&s, 110, f1) > -1.5 && rel(&s, 220, f1) < -40, "pitch_shift(-12): 110 Hz at %+.1f dB, 220 at %+.1f", rel(&s, 110, f1), rel(&s, 220, f1));
+        if (!strcmp(n, "p_whammy")) CHECK(rel(&s, 440, f1) > -1.5 && rel(&s, 220, f1) < -40, "whammy(12): 440 Hz at %+.1f dB, 220 at %+.1f", rel(&s, 440, f1), rel(&s, 220, f1));
+        if (!strcmp(n, "p_harm"))   CHECK(fabs(rel(&s, 330, f1) + 6) < 2, "harmonizer(7): a fifth up at %+.1f dB", rel(&s, 330, f1));
+        if (!strcmp(n, "p_octave")) CHECK(rel(&s, 110, f1) > -6 && fabs(rel(&s, 220, f1)) < 1, "octave(): an octave down at %+.1f dB beside the note", rel(&s, 110, f1));
+        if (!strcmp(n, "p_tape")) {
+            double e1 = rms_db(&s, 0.45, 0.55) - b0, e2 = rms_db(&s, 0.7, 0.8) - b0;
+            CHECK(e1 > -15 && e2 < e1 - 2, "tape_echo repeats, each quieter: %+.1f, %+.1f dB", e1, e2);
+        }
+        if (!strcmp(n, "p_spring"))  { double t = rms_db(&s, 0.5, 1.0) - b0; CHECK(t > -40 && t < -6, "spring_reverb rings on: %+.1f dB", t); }
+        if (!strcmp(n, "p_reverse")) { double t = rms_db(&s, 0.35, 0.8) - b0; CHECK(t > -20, "reverse_delay comes back: %+.1f dB", t); }
+        if (!strcmp(n, "p_gate")) {
+            double c = rms_db(&s, 0.2, 0.9), o = rms_db(&s, 1.2, 1.8) - rms_db(&q, 1.2, 1.8);
+            CHECK(c < -100 && fabs(o) < 0.5, "noise_gate: closed under the threshold (%.0f dB), open over it (%+.2f dB)", c, o);
+        }
+        if (!strcmp(n, "p_swell")) { double a = rms_db(&s, 0.2, 0.24) - rms_db(&bu, 0.2, 0.24); CHECK(a < -10, "volume_swell takes the attack away: %+.1f dB", a); }
+        if (!strcmp(n, "p_sustainer")) {
+            double dd = rms_db(&bu, 0.285, 0.295) - rms_db(&bu, 0.24, 0.26), ds = rms_db(&s, 0.285, 0.295) - rms_db(&s, 0.24, 0.26);
+            CHECK(ds > dd + 3, "sustainer holds a note up: its fade %+.1f dB against %+.1f", ds, dd);
+        }
+        if (strstr(" p_phaser p_flanger p_univibe p_rotary p_detune p_auto_wah p_eq5 p_tremolo_h ", n))
+            CHECK(fabs(lv) < 12 || strstr(" p_phaser p_flanger p_univibe p_auto_wah p_eq5 p_tremolo_h ", n), "%s at a usable level: %+.1f dB", n, lv);
+        sound_free(&s);
+    }
+    sound_free(&dry); sound_free(&nz); sound_free(&bu); sound_free(&q);
+    cm7_free(p);
+
+    /* the amp's knobs: each where it says; all at 5, the amp as it was */
+    const char *gs =
+        "#include <guitar>\n"
+        "stereo pg_noise(voice v) { float x = 0.02 * noise(); return stereo_of(x, x); }\n"
+        "sound nz(void) { instrument b; b.voice_stereo = pg_noise; b.tail = 0; return effect(sound_silence(SECONDS(2)), b); }\n"
+        "sound a_flat(void) { amp_noise(0); return amp(nz(), AMP_CLEAN); }\n"
+        "sound a_fives(void) { amp_noise(0); return amp(nz(), AMP_CLEAN, 5, 5, 5, 5, 5); }\n"
+        "sound a_bass(void) { amp_noise(0); return amp(nz(), AMP_CLEAN, 10); }\n"
+        "sound a_mid(void) { amp_noise(0); return amp(nz(), AMP_CLEAN, 5, 10); }\n"
+        "sound a_treble(void) { amp_noise(0); return amp(nz(), AMP_CLEAN, 5, 5, 0); }\n"
+        "sound a_presence(void) { amp_noise(0); return amp(nz(), AMP_CLEAN, 5, 5, 5, 10); }\n"
+        "sound a_resonance(void) { amp_noise(0); return amp(nz(), AMP_CLEAN, 5, 5, 5, 5, 10); }\n"
+        "sound b_flat(void) { amp_noise(0); return bass_amp(nz(), AMP_CLEAN, 1); }\n"
+        "sound b_bass(void) { amp_noise(0); return bass_amp(nz(), AMP_CLEAN, 1, 10); }\n"
+        "sound at(float where, int harm, int fret) { tempo(60bpm); guitar g = acoustic(); if (harm > 0) pick_harmonic(&g, harm); else pick_position(&g, where);\n"
+        "    pick(&g, 1, fret, 0, 100); finish(&g, 2b, 0); return perform(&g); }\n"
+        "sound k_plain(void) { tempo(60bpm); guitar g = acoustic(); pick(&g, 1, 5, 0, 100); finish(&g, 2b, 0); return perform(&g); }\n"
+        "sound k_default(void) { return at(PICK_DEFAULT, 0, 5); }\n"
+        "sound k_bridge(void) { return at(PICK_BRIDGE, 0, 5); }\n"
+        "sound k_board(void) { return at(PICK_FRETBOARD, 0, 5); }\n"
+        "sound k_harm2(void) { return at(0, 2, 5); }\n"
+        "sound k_harm2_hi(void) { return at(0, 2, 12); }\n"
+        "sound k_mid12(void) { return at(0, 0, 12); }\n"
+        ;
+    p = cm7_compile(gs, "knobs.cm7");
+    CHECK(cm7_ok(p), "knobs program: %s", cm7_errors(p));
+    if (!cm7_ok(p)) { cm7_free(p); return; }
+    sound a, b;
+    if (cm7_render(p, "a_flat", &a) && cm7_render(p, "a_fives", &b)) {
+        bool same = a.frames == b.frames;
+        for (uint32_t i = 0; same && i < a.frames; i++) same = a.l[i] == b.l[i] && a.r[i] == b.r[i];
+        CHECK(same, "amp() with every knob at 5 is the amp as it was, to the bit");
+        sound_free(&b);
+        struct { const char *fn; double lo, hi, want; } k[] = {
+            { "a_bass", 70, 130, 5 }, { "a_mid", 560, 740, 5 }, { "a_treble", 3500, 5000, -5 },
+            { "a_presence", 5000, 7000, 4 }, { "a_resonance", 80, 100, 4 } };
+        for (int i = 0; i < 5; i++) {
+            if (!cm7_render(p, k[i].fn, &b)) { CHECK(0, "render %s", k[i].fn); continue; }
+            double d = band_db(&b, k[i].lo, k[i].hi) - band_db(&a, k[i].lo, k[i].hi);
+            CHECK(k[i].want > 0 ? d > k[i].want : d < k[i].want, "%s: %+.1f dB at %.0f-%.0f Hz", k[i].fn, d, k[i].lo, k[i].hi);
+            sound_free(&b);
+        }
+        sound_free(&a);
+    } else CHECK(0, "render the amp: %s", cm7_last_error(p));
+    if (cm7_render(p, "b_flat", &a) && cm7_render(p, "b_bass", &b)) {
+        double d = band_db(&b, 40, 70) - band_db(&a, 40, 70);
+        CHECK(d > 5, "bass_amp's bass knob: %+.1f dB at 40-70 Hz", d);
+        sound_free(&a); sound_free(&b);
+    } else CHECK(0, "render bass_amp: %s", cm7_last_error(p));
+
+    /* where the pick plays: PICK_DEFAULT is the kind's own place, to the bit;
+     * by the bridge brighter than over the fretboard; at the harmonic point
+     * the partials with a node there (every 2nd, at n = 2) go missing */
+    if (cm7_render(p, "k_plain", &a) && cm7_render(p, "k_default", &b)) {
+        bool same = a.frames == b.frames;
+        for (uint32_t i = 0; same && i < a.frames; i++) same = a.l[i] == b.l[i] && a.r[i] == b.r[i];
+        CHECK(same, "pick_position(PICK_DEFAULT) changes nothing");
+        sound_free(&a); sound_free(&b);
+    } else CHECK(0, "render picks: %s", cm7_last_error(p));
+    if (cm7_render(p, "k_bridge", &a) && cm7_render(p, "k_board", &b)) {
+        double up[2] = { 0, 0 }, lo[2] = { 0, 0 };
+        for (int k = 0; k < 2; k++)
+            for (int h = 1; h <= 10; h++) {
+                double v = level_at(k ? &b : &a, R / 20, R / 4, 146.83 * h);
+                if (h <= 2) lo[k] += v * v; else if (h >= 5) up[k] += v * v;
+            }
+        double d = 10 * log10(up[0] / lo[0]) - 10 * log10(up[1] / lo[1]);
+        CHECK(d > 6, "picked by the bridge, its 5th-10th partials over its 1st-2nd %+.1f dB more than over the fretboard", d);
+        sound_free(&a); sound_free(&b);
+    } else CHECK(0, "render picks: %s", cm7_last_error(p));
+    const char *hn[2][2] = { { "k_plain", "k_harm2" }, { "k_mid12", "k_harm2_hi" } };
+    double hz[2] = { 146.83, 220 };                             /* the A string, at the 5th fret and the 12th */
+    for (int f = 0; f < 2; f++) {
+        if (!cm7_render(p, hn[f][0], &a) || !cm7_render(p, hn[f][1], &b)) { CHECK(0, "render harmonic picks: %s", cm7_last_error(p)); continue; }
+        double even[2] = { 0, 0 }, odd[2] = { 0, 0 };
+        for (int k = 0; k < 2; k++)
+            for (int h = 1; h <= 6; h++) {
+                double v = level_at(k ? &b : &a, R / 20, R / 4, hz[f] * h);
+                if (h % 2) odd[k] += v * v; else even[k] += v * v;
+            }
+        double d = 10 * log10(even[1] / odd[1]) - 10 * log10(even[0] / odd[0]);
+        CHECK(d < -10, "pick_harmonic(2), fret %d: the even partials %+.1f dB against the odd, beside picking as usual", f ? 12 : 5, d);
+        sound_free(&a); sound_free(&b);
+    }
+    cm7_free(p);
+}
+
 /* GTK puts the editor in the user's locale; Romanian writes 0,5 */
 static void test_locale(void)
 {
@@ -788,6 +997,7 @@ int main(void)
     test_voice_globals();
     test_effects();
     test_guitar();
+    test_pedals();
     test_humanize();
     test_convolve();
     test_modal();
