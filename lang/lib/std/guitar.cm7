@@ -253,7 +253,11 @@ float gt_ring_hi(int kind, float low) {
          : kind == GUITAR_ELECTRIC ? 2.2 * pow(low, 0.2) : 0.7 * pow(low, 0.2);
 }
 float gt_inharm(int kind, float low) {
-    float b = kind == GUITAR_ACOUSTIC ? 2.5e-5 : kind == GUITAR_CLASSICAL ? 3e-6 : kind == GUITAR_ELECTRIC ? 3e-5 : 4e-5;
+    /* a steel-string: measured on a real one's low E (its 4th..20th partials
+     * +3..+37 cents: B ~1.1e-4), and the thin plain high E stiffest per
+     * length but far less so per its pitch (a 0.012" string: ~2e-5) */
+    if (kind == GUITAR_ACOUSTIC) return 1.1e-4 * pow(low, 1.24);
+    float b = kind == GUITAR_CLASSICAL ? 3e-6 : kind == GUITAR_ELECTRIC ? 3e-5 : 4e-5;
     return b * pow(1 / low, 1.2);
 }
 
@@ -799,6 +803,7 @@ typedef struct {
     float    pick_attack;          /* the pick's push before the snap, heard (pick_attack()) */
     bool     hand_model;           /* the fretting hand: shifts and fingers landing (hand_model()) */
     float    press_noise;          /* how loud fingers landing on a shape are (press_noise()) */
+    float    dyn;                  /* the picking hand's slow swell and ebb, -1..1 (fingerpick, roll) */
     bool     planned;              /* perform() has planned the hand once */
     bool     warned;
 } guitar;
@@ -826,6 +831,7 @@ guitar guitar_new(guitar_kind kind) {
     g.hand_model = true;
     g.pick_attack = kind == GUITAR_ELECTRIC ? 0.6 : kind == GUITAR_CLASSICAL ? 0.2 : 0.4;
     g.press_noise = 0.3;
+    g.dyn = 0;
     g.planned = false;
     g.pickup = PICKUP_BRIDGE;
     g.tone = 0.8; g.volume = 1.0;
@@ -1474,6 +1480,41 @@ void strum_pattern(guitar *g, string chord_name, uint32_t at, string pattern, ui
  *   B       the chord's bass string   b  the next string up (the alternate bass)
  *   .       nothing
  *   "B3" plays both at once (a pinch). The thumb (B, b, 4-6) is a little stronger. */
+/* The picking hand's digits. The thumb plucks nearer the neck with flesh
+ * (round, heavier); the fingers nearer the bridge with a little nail
+ * (crisper), the ring finger the weakest. A pattern leans on its first note
+ * and on the beats, the off-beats lighter, and the whole hand swells and
+ * ebbs slowly over the bars: a person, not a sequencer. */
+#define GT_THUMB  0
+#define GT_INDEX  1
+#define GT_MIDDLE 2
+#define GT_RING   3
+int gt_digit(guitar *g, int s, int fret, uint32_t at, int vel, int digit, int k) {
+    /* the hand's dynamics: a slow random walk, pulled back to the middle */
+    g->dyn = 0.92 * g->dyn + 0.18 * gt_hand(g);
+    if (g->dyn > 1) g->dyn = 1;
+    if (g->dyn < -1) g->dyn = -1;
+    int v = vel + (int)(6 * g->dyn);
+    v += k == 0 ? 8 : k % 2 == 0 ? 2 : -4;                   /* the first note, the beats, the off-beats */
+    if (digit == GT_THUMB) v += 6;
+    if (digit == GT_RING) v -= 6;
+    /* the thumb lands a hair early, the ring finger a hair late */
+    int ms = digit == GT_THUMB ? -2 : digit == GT_RING ? 2 : 0;
+    uint32_t t = (int)at + (int)MS(ms) > 0 ? (uint32_t)((int)at + (int)MS(ms)) : 0;
+    int id = pick(g, s, fret, t, v);
+    if (id < 0) return id;
+    gt_note *a = &g->art[id % GT_MAX];
+    float base = g->kind == GUITAR_CLASSICAL ? 0.2 : g->kind == GUITAR_BANJO ? 0.1 : 0.17;
+    if (digit == GT_THUMB) {
+        a->where = base * 1.3 + 0.01 * gt_hand(g);
+        a->fingers = g->kind == GUITAR_BANJO ? 0.15 : g->fingers + 0.25 < 1 ? g->fingers + 0.25 : 1;   /* a banjo's thumbpick: plastic, a little wider */
+    } else {
+        a->where = base * 0.85 + 0.01 * gt_hand(g);
+        a->fingers = g->kind == GUITAR_BANJO ? 0 : g->fingers * 0.8;                                   /* a little nail */
+    }
+    return id;
+}
+
 void fingerpick(guitar *g, const int frets[6], uint32_t at, string pattern, uint32_t step, int vel = 80) {
     int bass = -1;
     for (int s = 0; s < 6 && bass < 0; s++) if (frets[s] >= 0) bass = s;
@@ -1497,7 +1538,8 @@ void fingerpick(guitar *g, const int frets[6], uint32_t at, string pattern, uint
         else if (ch >= '1' && ch <= '6') s = g->strings - (ch - '0');
         if (s < 0 || s >= 6 || frets[s] < 0) continue;
         bool thumb = ch == 'B' || ch == 'b' || ch >= '4';
-        pick(g, s, frets[s], t, thumb ? vel + 8 : vel);
+        int digit = thumb ? GT_THUMB : ch == '3' ? GT_INDEX : ch == '2' ? GT_MIDDLE : GT_RING;
+        gt_digit(g, s, frets[s], t, vel, digit, (int)((t - at) / (step > 0 ? step : 1)));
     }
 }
 void fingerpick(guitar *g, string chord_name, uint32_t at, string pattern, uint32_t step, int vel = 80) {
@@ -1514,7 +1556,8 @@ void roll(guitar *g, string chord_name, uint32_t at, uint32_t step, int count, i
     for (int i = 0; i < count; i++) {
         int s = order[i % 8];
         if (f[s] < 0) s = 3;
-        pick(g, s, f[s] < 0 ? 0 : f[s], at + i * step, i % 3 == 0 ? vel + 8 : vel);
+        int digit = s == 4 || s <= 1 ? GT_THUMB : s == 2 ? GT_INDEX : GT_MIDDLE;
+        gt_digit(g, s, f[s] < 0 ? 0 : f[s], at + i * step, vel, digit, i);
     }
 }
 

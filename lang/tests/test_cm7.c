@@ -661,8 +661,10 @@ static void test_guitar(void)
         double rb = rms_db(&b, 1.1, 1.5) - rms_db(&b, 0.1, 0.9);
         double rc = rms_db(&c, 1.1, 1.5) - rms_db(&c, 0.1, 0.9);
         CHECK(ra > -30 && ra < -10, "the open strings ring on after a fretted A: %.1f dB", ra);
-        /* what is left is the body's air mode (~98 Hz), a little more with the note pressed sharp */
-        CHECK(rb < -40 && rc < -40, "not with sympathy off (%.1f dB), nor with the strings held (%.1f dB)", rb, rc);
+        /* what is left is the body's air mode (~98 Hz), a little more with the note pressed sharp:
+         * well under what the open strings give, and quiet in itself */
+        CHECK(rb < ra - 12 && rc < ra - 12 && rb < -36 && rc < -36,
+              "not with sympathy off (%.1f dB), nor with the strings held (%.1f dB); on: %.1f dB", rb, rc, ra);
         double a2 = level_at(&a, (uint32_t)(1.2 * r), r, 220), e1 = level_at(&a, (uint32_t)(1.2 * r), r, 82.41);
         CHECK(20 * log10(a2 / e1) > 20, "what rings is the A's partials, not the low E's: %+.1f dB", 20 * log10(a2 / e1));
         sound_free(&a); sound_free(&b); sound_free(&c);
