@@ -241,12 +241,15 @@ typedef struct {
 } gt_string_st;
 
 /* the model of each kind, for string s at hz */
+/* how long a string rings (T60 of its fundamental, s). Measured on a real
+ * steel-string: its open strings hold about 7 s, the G as long as the low E
+ * (a pluck that dies in two seconds is a harpsichord's "plink") */
 float gt_ring(int kind, float low) {
-    return kind == GUITAR_ACOUSTIC ? 6.0 * pow(low, 0.55) : kind == GUITAR_CLASSICAL ? 4.0 * pow(low, 0.6)
+    return kind == GUITAR_ACOUSTIC ? 9.0 * pow(low, 0.3) : kind == GUITAR_CLASSICAL ? 6.0 * pow(low, 0.4)
          : kind == GUITAR_ELECTRIC ? 9.0 * pow(low, 0.38) : 2.4 * pow(low, 0.4);
 }
 float gt_ring_hi(int kind, float low) {
-    return kind == GUITAR_ACOUSTIC ? 1.7 * pow(low, 0.2) : kind == GUITAR_CLASSICAL ? 0.55 * pow(low, 0.2)
+    return kind == GUITAR_ACOUSTIC ? 1.4 * pow(low, -0.5) : kind == GUITAR_CLASSICAL ? 0.8 * pow(low, -0.2)
          : kind == GUITAR_ELECTRIC ? 2.2 * pow(low, 0.2) : 0.7 * pow(low, 0.2);
 }
 float gt_inharm(int kind, float low) {
@@ -315,7 +318,7 @@ gt_string_st gt_setup(voice v, int kind) {
     float ap_delay = st.nap * gt_allpass_delay(st.ap_a, w0);
 
     /* two directions: one couples to the bridge (louder, shorter), one hardly does */
-    float split = kind == GUITAR_BANJO ? 0.4 : kind == GUITAR_ELECTRIC ? 0.75 : 0.55;
+    float split = kind == GUITAR_BANJO ? 0.28 : kind == GUITAR_ELECTRIC ? 0.75 : 0.72;   /* a banjo's head drinks the pluck */
     st.a = gt_loss(hz, ring * split, ring_hi * 0.8, 0.08 * split, 0.03, rate, ap_delay);
     st.detune = 1.00045 + 0.0002 * gt_rand(v, 2);
     st.b = gt_loss(hz * st.detune, ring, ring_hi, 0.1, 0.035, rate, 0);
@@ -349,7 +352,7 @@ gt_string_st gt_setup(voice v, int kind) {
     st.tilt_c = 1 - exp(-2 * GT_PI * tilt_hz / rate);
     st.tilt_g = rate / (2 * GT_PI * tilt_hz) / (st.width * rate * 0.5);
     float bright_hz = kind == GUITAR_CLASSICAL ? (2200 + 4500 * vel) * (1 - 0.3 * f)
-                    : kind == GUITAR_BANJO ? 9000 + 9000 * vel
+                    : kind == GUITAR_BANJO ? 4500 + 6000 * vel             /* (a real banjo's sound sits around 500 Hz-1 kHz) */
                     : kind == GUITAR_ELECTRIC ? 4000 + 10000 * vel
                     : (7000 + 12000 * vel) * (1 - 0.5 * f);
     st.bright_c = 1 - exp(-2 * GT_PI * bright_hz / rate);
@@ -606,7 +609,7 @@ const float gt_classic[8][3] = {
 /* a banjo head: a drum's modes (Bessel ratios) above the bridge's ring */
 const float gt_head[8][3] = {
     {  290, 9, 0.70 }, {  461, 8, 0.55 }, {  621, 8, 0.45 }, {  667, 7, 0.40 },
-    {  768, 7, 0.35 }, {  847, 6, 0.30 }, { 1550, 3, 0.60 }, { 3100, 2, 0.55 },
+    {  768, 7, 0.35 }, {  847, 6, 0.30 }, { 1550, 3, 0.22 }, { 3100, 2, 0.15 },
 };
 
 float gt_res(float q) { return (2.0 - 1.0 / q) / 1.98; }
@@ -708,7 +711,7 @@ modal_bank gt_body_modes(guitar_kind kind) {
     /* the forest: modes closer together the higher they go (about 60 per
      * octave), each with its own strength at each mic */
     float lo = kind == GUITAR_BANJO ? 520 : 330, hi = kind == GUITAR_CLASSICAL ? 7000 : 11000;
-    float top = kind == GUITAR_CLASSICAL ? 1800 : kind == GUITAR_BANJO ? 4500 : 3200;
+    float top = kind == GUITAR_CLASSICAL ? 1800 : kind == GUITAR_BANJO ? 1400 : 3200;
     float lvl = kind == GUITAR_BANJO ? 0.42 : kind == GUITAR_CLASSICAL ? 0.30 : 0.34;
     float f = lo;
     uint32_t k = 1;
@@ -724,8 +727,8 @@ modal_bank gt_body_modes(guitar_kind kind) {
         k += 1;
     }
     /* the string heard straight, not through the wood */
-    b.direct_l = kind == GUITAR_BANJO ? 0.35 : 0.22;
-    b.direct_r = kind == GUITAR_BANJO ? 0.55 : 0.42;
+    b.direct_l = kind == GUITAR_BANJO ? 0.12 : 0.22;          /* a banjo is heard through its head: the honk */
+    b.direct_r = kind == GUITAR_BANJO ? 0.2 : 0.42;
     return b;
 }
 
@@ -1954,7 +1957,9 @@ sound perform(guitar *g) {
         return sound_until(effect(out, fx), g->notes.length);
     }
     /* the music ends where finish() said: what still rings is a tail */
-    return sound_until(fx_convolve(out, gt_body_ir(g->kind), GT_BODY_GAIN, 0), g->notes.length);
+    /* (a banjo is heard through its head now, not straight off the strings: as loud as it was) */
+    float gain_db = g->kind == GUITAR_BANJO ? 4.5 : 0;
+    return sound_until(fx_convolve(out, gt_body_ir(g->kind), GT_BODY_GAIN * exp2(gain_db / 6.0206), 0), g->notes.length);
 }
 
 /* ------------------------------------------------------------------ */

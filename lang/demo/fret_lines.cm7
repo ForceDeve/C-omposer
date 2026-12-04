@@ -323,13 +323,14 @@ sound nylon_part(void) {
 sound song(void) {
     tempo(80bpm);
     /* levels set by ear-and-meter once (measured, not computed while
-     * playing: the editor would wait for the whole song before a sound) */
-    sound s = sound_pan(sound_gain(acoustic_part(), 5), -0.2);
-    s = mix(s, sound_pan(sound_gain(capo_part(), -2), 0.5));
+     * playing: the editor would wait for the whole song before a sound).
+     * The acoustics 2.5 dB down since they sustain like real ones */
+    sound s = sound_pan(sound_gain(acoustic_part(), 2.5), -0.2);
+    s = mix(s, sound_pan(sound_gain(capo_part(), -4.5), 0.5));
     s = mix(s, sound_pan(sound_gain(clean_part(), -1), 0.35));
     s = mix(s, sound_gain(riff_part(), -7));
     s = mix(s, sound_pan(sound_gain(lead_part(), -3), 0.1));
-    s = mix(s, sound_pan(sound_gain(nylon_part(), 3), 0.3));
+    s = mix(s, sound_pan(sound_gain(nylon_part(), 0.5), 0.3));
     return fx_limit(sound_gain(room(s), 3), -1);
 }
 
