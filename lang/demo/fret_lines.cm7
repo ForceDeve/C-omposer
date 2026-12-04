@@ -1,0 +1,272 @@
+#include <guitar>
+
+/*
+ * Fret Lines: a short song played only on guitars, to hear what the
+ * guitar library does. In E major at 80 bpm, about 70 seconds.
+ *
+ *   intro  0-4    natural harmonics on an acoustic: each open string's
+ *                 1:2, 1:3, 1:4 and 1:5, and a tab bar of <12> chimes
+ *   verse  4-12   the acoustic fingerpicks E  G#m  Amaj7  Am6 (by name,
+ *                 the chart shapes), louder each bar; the fingers land on
+ *                 the G#m barre before its strings are picked, and squeak
+ *                 on the wound strings as the hand moves. From bar 8 a
+ *                 clean electric holds one E4 on three strings at once
+ *                 (pressed a hair sharp each: they beat), then G#4, the
+ *                 Amaj7's 7th, which curls a quarter tone and then rises
+ *                 the other quarter into A: the root of the minor iv.
+ *   riff   12-16  an electric in drop D, heavier strings, two takes:
+ *                 one-finger power chords, palm muted, the C5 sliding up
+ *                 to D5 (the fingers heard on the strings)
+ *   solo   16-20  a lead that moves down the neck (12th, 9th, 5th
+ *                 position: the hand plans its moves), with a full bend,
+ *                 a 1.5-tone overbend, a quarter-tone curl, hammer-ons,
+ *                 pull-offs, a slide and a harmonic to end; under it the
+ *                 acoustic and a second acoustic with a capo at 4 (the
+ *                 same chord names: other shapes, other strings ringing)
+ *   outro  20-23  a nylon guitar's 4th-fret harmonics (1:5: a major
+ *                 third two octaves up), the last E let ring, and the
+ *                 nylon answering with the top note of what the acoustic
+ *                 sounds (sounding())
+ *
+ * The harmony: I  iii  IVmaj7  iv6. The iii shares two notes with I, the
+ * IVmaj7 keeps G# from both, and the minor iv (borrowed from E minor)
+ * turns G# into A and C# into C: the turn the electric's bend makes.
+ */
+
+const string P[4] = { "E", "G#m", "Amaj7", "Am6" };
+
+#define INTRO 0
+#define VERSE 4
+#define RIFF  12
+#define SOLO  16
+#define OUTRO 20
+#define END   23
+
+/* one room for everyone, mixed at the end */
+sound room(sound s) { return fx_reverb(s, 0.45, 1.5, 0.55, 0.16); }
+
+/* how an acoustic is recorded: a gentle compressor, the lows thinned so
+ * the electrics have room */
+sound acoustic_rec(sound s, float hp) {
+    s = fx_compress(s, -20, 2.5, 10, 150, 0);
+    s = fx_eq(s, EQ_HIGHPASS, hp, 0, 0.7);
+    return fx_limit(sound_gain(s, 9), -2);
+}
+
+/* ------------------------------------------------------------------ */
+/*  The acoustic: harmonics, then the fingerpicked verse, then strums   */
+/* ------------------------------------------------------------------ */
+
+sound acoustic_part(void) {
+    guitar g = acoustic();
+    humanize(&g, 0.85);
+    g.fingers = 0.8;
+    fret_noise(&g, 0.6);
+
+    /* intro: each open string's own series, from the low E up */
+    for (int s = 0; s < 6; s++) harmonic(&g, s, 12, INTRO * 1bar + s * 0.5b, 84);       /* 1:2 */
+    const int up[4] = { 0, 1, 4, 5 };                                                     /* E A B e */
+    for (int i = 0; i < 4; i++) harmonic(&g, up[i], 7, (INTRO + 1) * 1bar + i * 0.5b, 80);     /* 1:3 */
+    harmonic(&g, 0, 4, (INTRO + 1) * 1bar + 2b, 86);                                     /* 1:5: G#4 */
+    harmonic(&g, 4, 5, (INTRO + 1) * 1bar + 3b, 78);                                     /* 1:4: B5 */
+    tab(&g, (INTRO + 2) * 1bar, 0.5b,
+        "e|<12>---<5>-----|\n"
+        "B|<12>---<5>-----|\n"
+        "G|----<12>---<4>-|\n"
+        "D|----<12>-------|\n"
+        "A|<7>------------|\n"
+        "E|<12>-----------|");
+
+    /* verse: Travis picking, a little louder every bar */
+    for (int bar = VERSE; bar < RIFF; bar++)
+        fingerpick(&g, P[bar % 4], bar * 1bar, "B1 3 b 2 B 1 b 2", 0.5b, 58 + 3 * (bar - VERSE));
+
+    /* riff: big open strums under the electric, few of them */
+    for (int bar = RIFF; bar < SOLO; bar++)
+        strum_pattern(&g, P[bar % 4], bar * 1bar, "D..D..U.", 0.5b, 84);
+    /* solo: the most played strum there is, a bit lighter */
+    for (int bar = SOLO; bar < OUTRO; bar++)
+        strum_pattern(&g, P[bar % 4], bar * 1bar, "D.DU.UDU", 0.5b, 74);
+    /* outro: the last E, slow and soft, let ring */
+    strum(&g, "E", (OUTRO + 1) * 1bar, DOWN, 64, 30);
+    finish(&g, END * 1bar, 3b);
+    return acoustic_rec(perform(&g), 90);
+}
+
+/* the second acoustic: capo at 4, the same chord names, so other shapes
+ * (C for E, Em for G#m ...): it rings different strings, high and bright */
+sound capo_part(void) {
+    guitar g = acoustic();
+    take(&g, 7);
+    capo(&g, 4);
+    humanize(&g, 0.8);
+    gauge(&g, GAUGE_ACOUSTIC_11);
+    for (int bar = SOLO; bar < OUTRO; bar++)
+        strum_pattern(&g, P[bar % 4], bar * 1bar, "..DU.UDU", 0.5b, 66);
+    finish(&g, OUTRO * 1bar, 2b);
+    return acoustic_rec(perform(&g), 220);
+}
+
+/* ------------------------------------------------------------------ */
+/*  The clean electric: a unison, a curl into the minor iv              */
+/* ------------------------------------------------------------------ */
+
+sound clean_part(void) {
+    guitar g = electric(PICKUP_NECK);
+    gauge(&g, GAUGE_ELECTRIC_11);
+    press(&g, 7);                                   /* pressed a little hard: the unison beats */
+    humanize(&g, 0.85);
+    g.let_ring = true;
+    for (int c = 0; c < 2; c++) {
+        uint32_t t = (VERSE + 4 * c) * 1bar;
+        if (c == 0) continue;                       /* the first time round, only the acoustic */
+        /* E4 three ways: open e, B at 5, G at 9 */
+        pick(&g, 5, 0, t, 70);
+        pick(&g, 4, 5, t + MS(6), 66);
+        pick(&g, 3, 9, t + MS(12), 62);
+        mute_all(&g, t + 1bar + 1b);
+        /* G#4 on the B string, held from the iii into the IVmaj7 (its 7th) */
+        pick(&g, 4, 9, t + 1bar + 1b, 76);
+        pick(&g, 4, 9, t + 2bars, 64);
+        shake(&g, 4, 10);
+        /* the minor iv: a quarter-tone curl, then the other quarter, into A */
+        bend(&g, 4, 0.25, t + 3bars, 0.75b);
+        bend(&g, 4, 0.25, t + 3bars + 2b, 1b);
+        mute(&g, 4, t + 4bars);
+    }
+    finish(&g, RIFF * 1bar, 2b);
+    sound s = amp_miked(perform(&g), AMP_CLEAN);
+    s = fx_eq(s, EQ_HIGHPASS, 160, 0, 0.7);
+    return fx_delay(s, 0.75b, 0.28, 0.4, 0.16, true);
+}
+
+/* ------------------------------------------------------------------ */
+/*  The riff: drop D, heavier strings, two takes                        */
+/* ------------------------------------------------------------------ */
+
+const float GAUGE_DROP[6] = { 0.056, 0.042, 0.030, 0.017, 0.013, 0.010 };
+
+/* M a palm-muted E5   G A C an accented chord   > slide the C5 up to D5 */
+const string RIFF_BARS[4] = { "M.MM.M.MG...G.M.", "M.MM.M.MA...A.M.", "M.MM.M.MC...C.M.", "M.MM.M.MC...>..." };
+
+sound riff_take(uint32_t n) {
+    guitar g = electric(HUMBUCKER_BRIDGE);
+    take(&g, n);
+    tune(&g, TUNING_DROP_D);
+    gauge(&g, GAUGE_DROP);
+    humanize(&g, 0.8);
+    int held[6];
+    for (int bar = 0; bar < 4; bar++)
+        for (int step = 0; step < 16; step++) {
+            char c = RIFF_BARS[bar][step];
+            uint32_t at = (RIFF + bar) * 1bar + step * 0.25b;
+            if (c == '.') continue;
+            if (c == '>') {
+                for (int s = 0; s < 6; s++) if (held[s] >= 0) slide(&g, s, held[s] + 2, at, 0.5b);
+                continue;
+            }
+            string ch = c == 'M' ? "E5" : c == 'G' ? "G5" : c == 'A' ? "A5" : "C5";
+            g.palm = c == 'M' ? 0.85 : 0;
+            if (!chord_shape(&g, ch, held)) continue;
+            strum(&g, held, at, DOWN, c == 'M' ? 90 : 116, c == 'M' ? 3 : 6);
+        }
+    finish(&g, SOLO * 1bar, 1b);
+    sound s = amp_miked(perform(&g), AMP_CRUNCH);
+    return fx_eq(s, EQ_HIGHPASS, 80, 0, 0.7);
+}
+sound riff_part(void) { return mix(sound_pan(riff_take(1), -0.7), sound_pan(riff_take(2), 0.7)); }
+
+/* ------------------------------------------------------------------ */
+/*  The lead: down the neck, bends in tones                             */
+/* ------------------------------------------------------------------ */
+
+sound lead_part(void) {
+    guitar g = electric(HUMBUCKER_NECK);
+    take(&g, 31);
+    humanize(&g, 0.8);
+    bend_miss(&g, 10);
+    g.tone = 0.55;
+    g.vibrato = 14;
+    uint32_t t = SOLO * 1bar;
+    /* E, 12th position: B4, a full bend to C#5, back; E5 F#5 C#5 */
+    pick(&g, 4, 12, t, 96);
+    bend(&g, 4, 1, t + 0.5b, 0.5b);
+    release(&g, 4, t + 1.5b, 0.5b);
+    pick(&g, 5, 12, t + 2b, 90);
+    pick(&g, 5, 14, t + 2.5b, 86);
+    pick(&g, 4, 14, t + 3b, 88);
+    /* G#m: G#4 held and shaken, then D#5 C#5 B4 in one pick (pull-offs) */
+    t += 1bar;
+    pick(&g, 3, 13, t, 94);
+    shake(&g, 3, 22);
+    pick(&g, 4, 16, t + 2b, 88);
+    pull(&g, 4, 14, t + 2.5b);
+    pull(&g, 4, 12, t + 3b);
+    /* Amaj7, 9th position: C#5 overbent a tone and a half, to E5 */
+    t += 1bar;
+    pick(&g, 5, 9, t, 96);
+    bend(&g, 5, 1.5, t + 0.5b, 1b);
+    release(&g, 5, t + 2b, 0.5b);
+    pick(&g, 4, 9, t + 2.5b, 84);
+    pick(&g, 3, 9, t + 3b, 82);
+    hammer(&g, 3, 11, t + 3.25b);
+    slide(&g, 3, 13, t + 3.5b, 0.4b);              /* the fingers on a plain string: barely */
+    /* Am6, 5th position: E4 A4, a quarter-tone curl on the A, C4; a harmonic */
+    t += 1bar;
+    pick(&g, 4, 5, t, 92);
+    pick(&g, 5, 5, t + 0.5b, 90);
+    bend(&g, 5, 0.25, t + 1b, 0.5b);
+    release(&g, 5, t + 2b, 0.5b);
+    pick(&g, 3, 5, t + 2.5b, 84);
+    harmonic(&g, 4, 12, t + 3b, 90);               /* B4: the 5th, pointing home */
+    finish(&g, OUTRO * 1bar + 2b, 2b);
+    sound s = fx_compress(perform(&g), -36, 5, 8, 220, 14);
+    s = amp_miked(s, 26);
+    s = fx_eq(s, EQ_HIGHPASS, 200, 0, 0.7);
+    return fx_delay(s, 0.75b, 0.3, 0.35, 0.18, true);
+}
+
+/* ------------------------------------------------------------------ */
+/*  The outro: nylon harmonics, and the top of the last chord           */
+/* ------------------------------------------------------------------ */
+
+sound nylon_part(void) {
+    guitar g = classical();
+    humanize(&g, 0.85);
+    uint32_t t = OUTRO * 1bar;
+    harmonic(&g, 0, 4, t, 80);                     /* G#4 (1:5 of E2) */
+    harmonic(&g, 1, 4, t + 1b, 74);                /* C#5 (1:5 of A2): the 6th */
+    harmonic(&g, 4, 4, t + 2b, 70);                /* D#6 (1:5 of B3): the major 7th */
+    harmonic(&g, 3, 12, t + 3b, 72);               /* G4 ... 1:2 of G3, a blue note */
+    /* what the acoustic's last E sounds: its top note, answered */
+    guitar ac = acoustic();
+    int f[6];
+    chord_shape(&ac, "E", f);
+    chord c = sounding(&ac, f);
+    int top = (int)c.notes[(int)c.count - 1];
+    int fret = top - (int)g.tuning[5];
+    pick(&g, 5, fret < 0 ? 0 : fret, (OUTRO + 2) * 1bar, 60);
+    finish(&g, END * 1bar, 3b);
+    return acoustic_rec(perform(&g), 120);
+}
+
+/* ------------------------------------------------------------------ */
+/*  The song                                                           */
+/* ------------------------------------------------------------------ */
+
+sound song(void) {
+    tempo(80bpm);
+    /* levels set by ear-and-meter once (measured, not computed while
+     * playing: the editor would wait for the whole song before a sound) */
+    sound s = sound_pan(sound_gain(acoustic_part(), 5), -0.2);
+    s = mix(s, sound_pan(sound_gain(capo_part(), -2), 0.5));
+    s = mix(s, sound_pan(sound_gain(clean_part(), -1), 0.35));
+    s = mix(s, sound_gain(riff_part(), -7));
+    s = mix(s, sound_pan(sound_gain(lead_part(), -3), 0.1));
+    s = mix(s, sound_pan(sound_gain(nylon_part(), 3), 0.3));
+    return fx_limit(sound_gain(room(s), 3), -1);
+}
+
+void main() {
+    play(song());
+}

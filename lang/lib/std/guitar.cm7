@@ -887,10 +887,13 @@ void bend_miss(guitar *g, float cents) { g->bend_miss = cents < 0 ? 0 : cents; }
  * default (subtle; 0.3 on nylon), 1 a lot. */
 void fret_noise(guitar *g, float amount) { g->fret_noise = amount < 0 ? 0 : amount > 2 ? 2 : amount; }
 /* The fretting hand, worked out from the notes when the guitar is
- * performed (on by default). It sits in a position, four frets wide. When
- * the next notes are out of reach it moves, and the fretted notes it
- * leaves stop a moment before (longer the further it goes): the small
- * break you hear in a run that changes position. A humanized player
+ * performed (on by default), as by a player who has rehearsed the part:
+ * positions chosen over the whole part for the fewest, shortest moves
+ * that reach every note and keep held notes under the fingers. It reaches
+ * four frets low on the neck, five in the middle, six high up (the frets
+ * get closer; the hand turns, the index on a high string or a low one as
+ * the shape asks). When it must move, the fretted notes it leaves stop at
+ * the last moment (10 ms, 2 more per fret travelled). A humanized player
  * (humanize) also lands a little late; a perfect one doesn't. And when
  * the notes held in a position make a chord shape a player would grab
  * (one of the chart shapes), every finger goes down as the shape is
@@ -1599,7 +1602,10 @@ void tab(guitar *g, uint32_t at, uint32_t step, string text) {
                 for (int s = 0; s < 6; s++) {
                     if (picked[s] || g->on[s] < 0 || g->on_fret[s] <= 0) continue;
                     int d = g->on_fret[s] - f;
-                    if (d == 0 || d > 3 || d < -3) mute(g, s, t + MS(25));
+                    /* with the hand worked out (hand_model) it decides what's out
+                     * of reach; here only a finger rolling to the next string */
+                    bool roll = d == 0 && (s - n == 1 || n - s == 1);
+                    if (roll || (!g->hand_model && (d == 0 || d > 3 || d < -3))) mute(g, s, t + MS(25));
                 }
             }
         }
@@ -1671,6 +1677,15 @@ void gt_taps_for(guitar *g, const int claim[6], const uint32_t first[6], uint32_
     }
 }
 
+/* how far the hand reaches from where the index finger is: the frets get
+ * closer up the neck, and the hand turns (the index can lie on a high
+ * string or a low one, as the shape asks) */
+#define GT_POS 20
+int gt_span(int p) { return p <= 4 ? 3 : p <= 9 ? 4 : 5; }
+float gt_dp[GT_MAX][GT_POS + 1];
+int   gt_dp_back[GT_MAX][GT_POS + 1];
+int   gt_grp_a[GT_MAX], gt_grp_b[GT_MAX], gt_pos_of[GT_MAX];
+
 void gt_plan(guitar *g) {
     int n = (int)g->notes.count;
     if (g->planned || !g->hand_model || n == 0 || n > GT_MAX - 96) return;
@@ -1683,46 +1698,99 @@ void gt_plan(guitar *g) {
         order[j] = i;
     }
     float tight = g->human >= 0 ? g->human : 1;
-    int pos = -1, last[6], claim[6];
-    uint32_t first[6], from = 0, prev_end = 0;
-    for (int s = 0; s < 6; s++) { last[s] = -1; claim[s] = -1; first[s] = 0; }
-    int i = 0;
-    while (i < n) {
-        /* a group: what starts together (a strum, a chord) */
+    /* the groups: what starts together (a strum, a chord) */
+    int ng = 0;
+    for (int i = 0; i < n; ) {
         uint32_t t0 = g->notes.events[order[i]].start;
-        int j = i, gmin = 99, gmax = 0;
-        while (j < n && g->notes.events[order[j]].start < t0 + MS(60)) {
-            gt_note *a = &g->art[order[j]];
+        int j = i;
+        while (j < n && g->notes.events[order[j]].start < t0 + MS(60)) j++;
+        gt_grp_a[ng] = i; gt_grp_b[ng] = j; ng++;
+        i = j;
+    }
+
+    /* Where the hand is for each group, worked out for the whole part at
+     * once, as a player who has rehearsed it: as few and as short moves as
+     * reach every note and keep the held ones under the fingers */
+    int lastn[6];
+    for (int s = 0; s < 6; s++) lastn[s] = -1;
+    for (int q = 0; q < ng; q++) {
+        uint32_t t0 = g->notes.events[order[gt_grp_a[q]]].start;
+        bool here[6];
+        int gmin = 99, gmax = 0;
+        for (int s = 0; s < 6; s++) here[s] = false;
+        for (int k = gt_grp_a[q]; k < gt_grp_b[q]; k++) {
+            gt_note *a = &g->art[order[k]];
+            if (a->sq_time > 0 || a->tap) continue;
+            if (a->string >= 0 && a->string < 6) here[a->string] = true;
             if (gt_fretted(a)) { if (a->fret < gmin) gmin = a->fret; if (a->fret > gmax) gmax = a->fret; }
-            j++;
         }
-        bool fretted = gmin < 99, moved = false;
-        if (fretted && pos < 0) pos = gmin;
-        else if (fretted && (gmax > pos + 3 || gmin < pos)) {
-            /* the hand moves: the fretted notes left out of reach stop before */
-            int np = gmin < pos || gmax - gmin > 3 ? gmin : gmax - 3;
-            int d = np > pos ? np - pos : pos - np;
-            uint32_t lead = MS(22 + 4 * (d < 8 ? d : 8));
-            uint32_t cut = t0 > lead ? t0 - lead : 0;
-            for (int s = 0; s < 6; s++) {
-                int k = last[s];
-                if (k < 0 || !gt_fretted(&g->art[k])) continue;
-                int f = g->art[k].fret;
-                if (f >= np && f <= np + 3) continue;
-                note_event *e = &g->notes.events[k];
-                if (e->start + e->length <= cut) continue;
-                uint32_t end = cut > e->start + MS(30) ? cut : e->start + MS(30);
-                if (end < e->start + e->length) { e->length = end - e->start; g->art[k].ends = GT_END_LIFT; }
+        for (int p = 1; p <= GT_POS; p++) {
+            float c = 0.01 * p;                                     /* low on the neck, if it's all the same */
+            int span = gt_span(p);
+            if (gmin < 99 && (gmin < p || gmax > p + span)) c = 1e9;
+            else for (int s = 0; s < 6; s++) {
+                int k = lastn[s];
+                if (k < 0 || here[s] || !gt_fretted(&g->art[k])) continue;
+                note_event e = g->notes.events[k];
+                if (e.start + e.length <= t0) continue;
+                if (g->art[k].fret < p || g->art[k].fret > p + span) c += 4;   /* a held note let go */
             }
-            /* a person lands a little late after a jump */
-            uint32_t late = MS((1 - tight) * (3 + 2 * (d < 8 ? d : 8)));
+            if (q == 0) { gt_dp[q][p] = c; gt_dp_back[q][p] = p; continue; }
+            float best = 1e18;
+            int from_p = p;
+            for (int r = 1; r <= GT_POS; r++) {
+                float v = gt_dp[q - 1][r] + (r == p ? 0 : 3 + 0.25 * (r > p ? r - p : p - r));
+                if (v < best) { best = v; from_p = r; }
+            }
+            gt_dp[q][p] = best + c;
+            gt_dp_back[q][p] = from_p;
+        }
+        for (int k = gt_grp_a[q]; k < gt_grp_b[q]; k++) {
+            gt_note *a = &g->art[order[k]];
+            if (a->sq_time > 0 || a->string < 0 || a->string >= 6) continue;
+            lastn[a->string] = order[k];
+        }
+    }
+    {
+        int p = 1;
+        float best = 1e18;
+        for (int r = 1; r <= GT_POS; r++) if (gt_dp[ng - 1][r] < best) { best = gt_dp[ng - 1][r]; p = r; }
+        for (int q = ng - 1; q >= 0; q--) { gt_pos_of[q] = p; p = gt_dp_back[q][p]; }
+    }
+
+    /* Then play it so: a move lifts the fingers it leaves at the last
+     * moment; the shapes held in one place are grabbed whole */
+    int last[6], claim[6];
+    uint32_t first[6], from = 0, prev_t = 0;
+    for (int s = 0; s < 6; s++) { last[s] = -1; claim[s] = -1; first[s] = 0; }
+    for (int q = 0; q < ng; q++) {
+        int i = gt_grp_a[q], j = gt_grp_b[q];
+        uint32_t t0 = g->notes.events[order[i]].start;
+        int pos = gt_pos_of[q], span = gt_span(pos);
+        int d = q > 0 ? (pos > gt_pos_of[q - 1] ? pos - gt_pos_of[q - 1] : gt_pos_of[q - 1] - pos) : 0;
+        bool moved = d > 0;
+        bool here[6];
+        for (int s = 0; s < 6; s++) here[s] = false;
+        for (int k = i; k < j; k++) { int s = g->art[order[k]].string; if (s >= 0 && s < 6 && g->art[order[k]].sq_time <= 0) here[s] = true; }
+        uint32_t lead = moved ? MS(10 + 2 * (d < 8 ? d : 8)) : MS(8);
+        uint32_t cut = t0 > lead ? t0 - lead : 0;
+        for (int s = 0; s < 6; s++) {
+            int k = last[s];
+            if (k < 0 || here[s] || !gt_fretted(&g->art[k])) continue;
+            int f = g->art[k].fret;
+            if (f >= pos && f <= pos + span) continue;
+            note_event *e = &g->notes.events[k];
+            if (e->start + e->length <= cut) continue;
+            uint32_t end = cut > e->start + MS(30) ? cut : e->start + MS(30);
+            if (end < e->start + e->length) { e->length = end - e->start; g->art[k].ends = GT_END_LIFT; }
+        }
+        if (moved) {
+            uint32_t late = MS((1 - tight) * (2 + (d < 8 ? d : 8)));   /* a person lands a hair late after a jump */
             if (late > 0) for (int k = i; k < j; k++) g->notes.events[order[k]].start += late;
-            pos = np;
-            moved = true;
         }
         /* the shape held: a move, a string wanted at another fret, an open
          * string where a finger is, or a long pause ends it */
-        bool ends = moved || (t0 > prev_end + SECONDS(2) && i > 0);
+        bool ends = moved || (q > 0 && t0 > prev_t + SECONDS(2));
         for (int k = i; k < j && !ends; k++) {
             gt_note *a = &g->art[order[k]];
             if (a->sq_time > 0 || a->harmonic > 1) continue;
@@ -1746,8 +1814,7 @@ void gt_plan(guitar *g) {
             last[s] = o;
             if (gt_fretted(a) && claim[s] <= 0) { claim[s] = a->fret; first[s] = g->notes.events[o].start; }
         }
-        prev_end = t0;                                         /* (when the last group began) */
-        i = j;
+        prev_t = t0;
     }
     gt_taps_for(g, claim, first, from);
 

@@ -507,7 +507,11 @@ static void test_guitar(void)
         "    pick(&g, 0, 1, 0, 100); pick(&g, 2, 3, 1b, 90); pick(&g, 3, 2, 1.5b, 90); pick(&g, 4, 1, 2b, 90);\n"
         "    finish(&g, 4b, 0); return perform(&g); }\n"
         "sound grab_on(void) { return grab(1); }\n"
-        "sound grab_off(void) { return grab(0); }\n";
+        "sound grab_off(void) { return grab(0); }\n"
+        "sound reach(bool on) { tempo(60bpm); guitar g = acoustic(); hand_model(&g, on);\n"
+        "    pick(&g, 3, 5, 0, 100); pick(&g, 4, 9, 1b, 100); finish(&g, 3b, 0); return perform(&g); }\n"
+        "sound reach_on(void) { return reach(true); }\n"
+        "sound reach_off(void) { return reach(false); }\n";
     cm7_program *p = cm7_compile(src, "t.cm7");
     CHECK(cm7_ok(p), "guitar program: %s", cm7_errors(p));
     if (!cm7_ok(p)) { cm7_free(p); return; }
@@ -616,6 +620,12 @@ static void test_guitar(void)
         CHECK(db > -45 && db < -10, "fingers landing on a shape before they're picked: %.1f dB under the bass note", db);
         sound_free(&a); sound_free(&b);
     } else CHECK(0, "render grab: %s", cm7_last_error(p));
+    if (cm7_render(p, "reach_on", &a) && cm7_render(p, "reach_off", &b)) {
+        /* 5th fret then 9th: in the middle of the neck the hand reaches both, the first rings on */
+        double la = level_at(&a, (uint32_t)(1.3 * r), r / 2, 261.63), lb = level_at(&b, (uint32_t)(1.3 * r), r / 2, 261.63);
+        CHECK(fabs(20 * log10(la / lb)) < 2, "a note the hand still reaches keeps ringing: %+.1f dB", 20 * log10(la / lb));
+        sound_free(&a); sound_free(&b);
+    } else CHECK(0, "render reach: %s", cm7_last_error(p));
     cm7_free(p);
 
     /* sympathetic strings: a fretted A, stopped after a second. The open
