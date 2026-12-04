@@ -66,7 +66,7 @@ sound fade_out(sound s, float start, float len) {
 }
 
 /* An electric bass: the guitar's strings an octave down, played with fingers */
-const note TUNING_BASS[6] = { E1, A1, D2, G2, G2, G2 };
+/* (TUNING_BASS, E1 A1 D2 G2, is <guitar>'s now) */
 guitar bass_guitar(void) {
     guitar b = electric(PICKUP_NECK);
     tune(&b, TUNING_BASS);
@@ -277,11 +277,11 @@ sound turn_lead(void) {
         uint32_t prep = k * CHORD_LEN - 1b;                         /* prepared in the chord before, on its last beat */
         uint32_t change = k * CHORD_LEN;
         pick(&g, n.s, n.fret, prep, 92);
-        if (n.prebent) bend(&g, n.s, 1, prep, 0);                    /* bent before it is picked */
+        if (n.prebent) bend(&g, n.s, 0.5, prep, 0);                  /* bent before it is picked */
         g.vibrato = 0;
         /* held over the change: the dissonance, then late, slowly, the semitone */
         if (n.prebent) release(&g, n.s, change + 1b, 0.9b);
-        else bend(&g, n.s, 1, change + 1b, 0.7b);
+        else bend(&g, n.s, 0.5, change + 1b, 0.7b);
         shake(&g, n.s, 22);                                         /* and it sings once it has arrived */
         mute(&g, n.s, k == 6 ? change + 2bars : change + 1bar + 0.5b);
     }

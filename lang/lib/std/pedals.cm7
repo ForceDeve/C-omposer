@@ -1,0 +1,680 @@
+/*
+ * <pedals> — stompboxes, as effects on any sound.
+ *
+ *   #include <pedals>            (<guitar> includes it)
+ *
+ *   sound s = perform(&g);
+ *   s = wah(s, 0.6);             a cocked wah
+ *   s = fuzz(s, 0.8, 0.4);       into a fuzz
+ *   s = amp(s, AMP_CLEAN);       into the amp
+ *
+ * Put them where they'd go on a board: wah, compressor, octave, fuzz and
+ * drives before the amp (on the guitar's DI); modulation, echo and reverb
+ * after it. Every pedal streams like the built-in effects (live play
+ * starts at once). Gain: boost, overdrive, distortion, fuzz, octave_fuzz.
+ * Filter: wah, auto_wah, envelope_filter, eq5. Modulation: phaser,
+ * flanger, tremolo, vibrato, univibe, rotary, ring_mod. Pitch: pitch_shift,
+ * octave, whammy, harmonizer, detune.
+ * Time: tape_echo, reverse_delay, spring_reverb. Dynamics and the rest:
+ * sustainer, noise_gate, volume_swell, slicer, bitcrusher.
+ * (chorus, delay, reverb, shimmer are fx_chorus, fx_delay, fx_reverb,
+ * fx_shimmer.)
+ */
+
+#define PD_PI 3.14159265358979
+
+/* a state-variable filter (zero-delay, Simper's): one tick, all outputs */
+typedef struct { float ic1, ic2, lp, bp, hp; } pd_svf;
+pd_svf pd_svf_tick(pd_svf f, float x, float g, float k) {
+    float a1 = 1 / (1 + g * (g + k)), a2 = g * a1, a3 = g * a2;
+    float v3 = x - f.ic2;
+    float v1 = a1 * f.ic1 + a2 * v3;
+    float v2 = f.ic2 + a2 * f.ic1 + a3 * v3;
+    f.ic1 = 2 * v1 - f.ic1;
+    f.ic2 = 2 * v2 - f.ic2;
+    f.lp = v2; f.bp = v1; f.hp = x - k * v1 - v2;
+    return f;
+}
+float pd_g(float hz, float rate) {
+    float f = hz < 0.45 * rate ? hz : 0.45 * rate;
+    return tan(PD_PI * f / rate);
+}
+/* a one-pole's coefficient for hz */
+float pd_k(float hz, float rate) { return 1 - exp(-2 * PD_PI * hz / rate); }
+float pd_db(float db) { return pow(10.0, db / 20); }
+float pd_clamp(float x, float a, float b) { return x < a ? a : x > b ? b : x; }
+
+sound pd_run(sound s, instrument b, float tail) { b.tail = tail; return effect(s, b); }
+
+/* --- gain ---------------------------------------------------------------- */
+
+/* A clean boost: more level into what follows (the amp breaks up sooner).
+ * treble 0..1 lifts the highs before it, as a treble booster does. */
+typedef struct { float lp[2]; } pd_boost_st;
+stereo pd_boost(voice v) {
+    keep pd_boost_st st;
+    float g = pd_db(v->knob[0]), tr = v->knob[1], k = pd_k(1200, v->rate);
+    float in[2] = { v->in.l, v->in.r }, out[2];
+    for (int c = 0; c < 2; c++) {
+        st.lp[c] += k * (in[c] - st.lp[c]);
+        out[c] = g * (in[c] + 2 * tr * (in[c] - st.lp[c]));
+    }
+    return stereo_of(out[0], out[1]);
+}
+sound boost(sound s, float db = 6, float treble = 0) {
+    instrument b; b.voice_stereo = pd_boost; b.knob[0] = db; b.knob[1] = treble;
+    return pd_run(s, b, 0.02);
+}
+
+/* An overdrive of the green kind: only the mids and highs clip (the lows
+ * pass clean beside them), softly: a mid hump that pushes an amp.
+ * drive, tone 0..1; level in dB. */
+typedef struct { float lp[2], t[2]; } pd_od_st;
+stereo pd_overdrive(voice v) {
+    keep pd_od_st st;
+    float rate = v->rate, d = v->knob[0], tone = v->knob[1], lvl = pd_db(v->knob[2]);
+    float G = 1 + 120 * d * d, k720 = pd_k(720, rate), kt = pd_k(800 + 6000 * tone, rate);
+    float in[2] = { v->in.l, v->in.r }, out[2];
+    for (int c = 0; c < 2; c++) {
+        st.lp[c] += k720 * (in[c] - st.lp[c]);
+        float hp = in[c] - st.lp[c];
+        float y = in[c] + 0.5 * tanh(G * hp / 0.5);
+        st.t[c] += kt * (y - st.t[c]);
+        out[c] = 0.27 * lvl * st.t[c];          /* (level 0 dB: about +3 dB over the guitar alone) */
+    }
+    return stereo_of(out[0], out[1]);
+}
+sound overdrive(sound s, float drive = 0.5, float tone = 0.5, float level_db = 0) {
+    instrument b; b.voice_stereo = pd_overdrive; b.knob[0] = pd_clamp(drive, 0, 1); b.knob[1] = pd_clamp(tone, 0, 1); b.knob[2] = level_db;
+    return pd_run(s, b, 0.02);
+}
+
+/* A distortion of the op-amp kind: huge gain whose top end the op-amp
+ * can't keep up with (the more gain, the darker), then hard clipping.
+ * drive, tone 0..1 (tone 0: dark), level in dB. */
+typedef struct { float hp[2], gb[2], t[2]; } pd_dist_st;
+stereo pd_distortion(voice v) {
+    keep pd_dist_st st;
+    float rate = v->rate, d = v->knob[0], tone = v->knob[1], lvl = pd_db(v->knob[2]);
+    float G = 1 + 1500 * d * d;
+    float k60 = pd_k(60, rate), kgb = pd_k(pd_clamp(1e6 / G, 900, 20000), rate), kt = pd_k(1000 * pow(16.0, tone), rate);
+    float in[2] = { v->in.l, v->in.r }, out[2];
+    for (int c = 0; c < 2; c++) {
+        st.hp[c] += k60 * (in[c] - st.hp[c]);
+        st.gb[c] += kgb * (G * (in[c] - st.hp[c]) - st.gb[c]);
+        float u = st.gb[c] / 0.4;
+        float y = 0.4 * u / sqrt(sqrt(1 + u * u * u * u));
+        st.t[c] += kt * (y - st.t[c]);
+        out[c] = 0.29 * lvl * st.t[c];
+    }
+    return stereo_of(out[0], out[1]);
+}
+sound distortion(sound s, float drive = 0.6, float tone = 0.5, float level_db = 0) {
+    instrument b; b.voice_stereo = pd_distortion; b.knob[0] = pd_clamp(drive, 0, 1); b.knob[1] = pd_clamp(tone, 0, 1); b.knob[2] = level_db;
+    return pd_run(s, b, 0.02);
+}
+
+/* A fuzz: two clipping stages, nearly square, and a tone control that
+ * scoops the mids (tone 0: woolly, 1: cutting). gate 0..1 starves it:
+ * notes sputter and choke as they die (0: smooth). */
+typedef struct { float hp[2], mid[2], lo[2], hi[2], env[2]; } pd_fuzz_st;
+stereo pd_fuzz(voice v) {
+    keep pd_fuzz_st st;
+    float rate = v->rate, fz = v->knob[0], tone = v->knob[1], lvl = pd_db(v->knob[2]), gate = v->knob[3];
+    float G = 1 + 300 * fz * fz;
+    float k80 = pd_k(80, rate), k35 = pd_k(3500, rate), klo = pd_k(700, rate), khi = pd_k(1500, rate);
+    float ka = pd_k(200, rate), kr = pd_k(8, rate);
+    float in[2] = { v->in.l, v->in.r }, out[2];
+    for (int c = 0; c < 2; c++) {
+        st.hp[c] += k80 * (in[c] - st.hp[c]);
+        float x = in[c] - st.hp[c];
+        float a = fabs(x);
+        st.env[c] += (a > st.env[c] ? ka : kr) * (a - st.env[c]);
+        float s1 = tanh(G * x);
+        st.mid[c] += k35 * (s1 - st.mid[c]);
+        float s2 = tanh(3 * st.mid[c]);
+        st.lo[c] += klo * (s2 - st.lo[c]);
+        st.hi[c] += khi * (s2 - st.hi[c]);
+        float y = (1 - tone) * st.lo[c] + tone * 1.3 * (s2 - st.hi[c]);
+        float th = 0.03 * gate * gate;
+        float open = gate > 0 ? pd_clamp((st.env[c] - th) / (th + 1e-6), 0, 1) : 1;
+        out[c] = 0.27 * lvl * y * open;
+    }
+    return stereo_of(out[0], out[1]);
+}
+sound fuzz(sound s, float fuzz_amount = 0.7, float tone = 0.5, float level_db = 0, float gate = 0) {
+    instrument b; b.voice_stereo = pd_fuzz;
+    b.knob[0] = pd_clamp(fuzz_amount, 0, 1); b.knob[1] = pd_clamp(tone, 0, 1); b.knob[2] = level_db; b.knob[3] = pd_clamp(gate, 0, 1);
+    return pd_run(s, b, 0.02);
+}
+
+/* An octave fuzz: the wave folded over itself (rectified) sounds an
+ * octave up, ringing and synthy, best on single notes up the neck.
+ * octave 0..1 how much of the upper octave; fuzz 0..1. */
+typedef struct { float hp[2], dc[2]; } pd_ofz_st;
+stereo pd_octave_fuzz(voice v) {
+    keep pd_ofz_st st;
+    float rate = v->rate, oc = v->knob[0], fz = v->knob[1], lvl = pd_db(v->knob[2]);
+    float G = 1 + 60 * fz * fz, k100 = pd_k(100, rate), k20 = pd_k(20, rate);
+    float in[2] = { v->in.l, v->in.r }, out[2];
+    for (int c = 0; c < 2; c++) {
+        st.hp[c] += k100 * (in[c] - st.hp[c]);
+        float x = in[c] - st.hp[c];
+        float r = fabs(x);
+        st.dc[c] += k20 * (r - st.dc[c]);
+        float u = (1 - oc) * x + oc * 2 * (r - st.dc[c]);
+        out[c] = 0.155 * lvl * tanh(G * u);
+    }
+    return stereo_of(out[0], out[1]);
+}
+sound octave_fuzz(sound s, float octave_amount = 0.8, float fuzz_amount = 0.6, float level_db = 0) {
+    instrument b; b.voice_stereo = pd_octave_fuzz; b.knob[0] = pd_clamp(octave_amount, 0, 1); b.knob[1] = pd_clamp(fuzz_amount, 0, 1); b.knob[2] = level_db;
+    return pd_run(s, b, 0.02);
+}
+
+/* --- filters ------------------------------------------------------------- */
+
+/* The wah: a resonant peak the foot moves from ~350 Hz (heel) to ~2.2 kHz
+ * (toe). mode 0: the foot holds it at `position` (a cocked wah); 1: it
+ * rocks at rate_hz between position +- depth/2; 2: the playing moves it
+ * (an envelope filter: the harder, the higher). q 0.5..2 how vocal. */
+typedef struct { pd_svf f[2]; float env; } pd_wah_st;
+stereo pd_wah(voice v) {
+    keep pd_wah_st st;
+    float rate = v->rate, pos = v->knob[0], mode = v->knob[1], rate_hz = v->knob[2], depth = v->knob[3], q = v->knob[4], sens = v->knob[5];
+    float a = 0.5 * (fabs(v->in.l) + fabs(v->in.r));
+    st.env += (a > st.env ? pd_k(200, rate) : pd_k(7, rate)) * (a - st.env);
+    float p = pos;
+    if (mode > 0.5 && mode < 1.5) p = pos + 0.5 * depth * sin(2 * PD_PI * rate_hz * v->t);
+    if (mode > 1.5) p = pos + depth * pd_clamp(sens * 12 * st.env, 0, 1);
+    p = pd_clamp(p, 0, 1);
+    float fc = 350 * pow(2200.0 / 350, p);
+    float g = pd_g(fc, rate), k = 1 / (5 * q);
+    float in[2] = { v->in.l, v->in.r }, out[2];
+    for (int c = 0; c < 2; c++) {
+        st.f[c] = pd_svf_tick(st.f[c], in[c], g, k);
+        out[c] = 1.8 * k * st.f[c].bp + 0.25 * st.f[c].lp;
+    }
+    return stereo_of(out[0], out[1]);
+}
+sound pd_wah_run(sound s, float pos, float mode, float rate_hz, float depth, float q, float sens) {
+    instrument b; b.voice_stereo = pd_wah;
+    b.knob[0] = pd_clamp(pos, 0, 1); b.knob[1] = mode; b.knob[2] = rate_hz; b.knob[3] = depth;
+    b.knob[4] = pd_clamp(q, 0.3, 3); b.knob[5] = sens;
+    return pd_run(s, b, 0.05);
+}
+sound wah(sound s, float position = 0.5, float q = 1) { return pd_wah_run(s, position, 0, 0, 0, q, 0); }
+sound auto_wah(sound s, float rate_hz = 1.5, float depth = 0.8, float center = 0.5, float q = 1) { return pd_wah_run(s, center, 1, rate_hz, depth, q, 0); }
+/* the envelope filter: from `low` up by `range` as you dig in */
+sound envelope_filter(sound s, float sensitivity = 0.5, float low = 0.1, float range = 0.8, float q = 1.2) { return pd_wah_run(s, low, 2, 0, range, q, sensitivity); }
+
+/* A five-band EQ pedal: dB at 100, 250, 630, 1600, 4000 Hz */
+sound eq5(sound s, float db100, float db250, float db630, float db1600, float db4000) {
+    if (db100 != 0)  s = fx_eq(s, EQ_PEAK, 100, db100, 0.9);
+    if (db250 != 0)  s = fx_eq(s, EQ_PEAK, 250, db250, 0.9);
+    if (db630 != 0)  s = fx_eq(s, EQ_PEAK, 630, db630, 0.9);
+    if (db1600 != 0) s = fx_eq(s, EQ_PEAK, 1600, db1600, 0.9);
+    if (db4000 != 0) s = fx_eq(s, EQ_PEAK, 4000, db4000, 0.9);
+    return s;
+}
+
+/* --- modulation ---------------------------------------------------------- */
+
+/* A phaser: all-pass stages swept by a slow wave, mixed with the dry
+ * sound: notches that sweep. stages 2..12 (4: the classic orange one). */
+typedef struct { float x1[24], y1[24], fb[2]; } pd_ph_st;
+stereo pd_phaser(voice v) {
+    keep pd_ph_st st;
+    float rate = v->rate, rhz = v->knob[0], depth = v->knob[1], fb = v->knob[2], mix = v->knob[4];
+    int n = (int)v->knob[3];
+    float in[2] = { v->in.l, v->in.r }, out[2];
+    for (int c = 0; c < 2; c++) {
+        float l = 0.5 + 0.5 * sin(2 * PD_PI * rhz * v->t + c * 0.6);   /* the sides a little apart */
+        float fc = 180 * pow(2.0, depth * 3.2 * l);
+        float t = pd_g(fc, rate), a = (t - 1) / (t + 1);
+        float x = in[c] + fb * st.fb[c];
+        for (int i = 0; i < n; i++) {
+            int j = c * 12 + i;
+            float y = a * x + st.x1[j] - a * st.y1[j];
+            st.x1[j] = x; st.y1[j] = y;
+            x = y;
+        }
+        st.fb[c] = x;
+        out[c] = 1.25 * ((1 - mix) * in[c] + mix * x);     /* (the notches take ~2 dB of a guitar) */
+    }
+    return stereo_of(out[0], out[1]);
+}
+sound phaser(sound s, float rate_hz = 0.5, float depth = 0.8, float feedback = 0.3, int stages = 4, float mix = 0.5) {
+    instrument b; b.voice_stereo = pd_phaser;
+    b.knob[0] = rate_hz; b.knob[1] = pd_clamp(depth, 0, 1); b.knob[2] = pd_clamp(feedback, -0.9, 0.9);
+    b.knob[3] = stages < 2 ? 2 : stages > 12 ? 12 : stages; b.knob[4] = pd_clamp(mix, 0, 1);
+    return pd_run(s, b, 0.05);
+}
+
+/* A flanger: the sound against itself a few milliseconds late, the delay
+ * swept: the jet. feedback -0.95..0.95 (negative: hollower). */
+stereo pd_flanger(voice v) {
+    float rhz = v->knob[0], dms = v->knob[1], fb = v->knob[2], mix = v->knob[3];
+    float in[2] = { v->in.l, v->in.r }, out[2];
+    for (int c = 0; c < 2; c++) {
+        delay_line d = line(0.03);
+        float l = 0.5 + 0.5 * sin(2 * PD_PI * rhz * v->t + c * 0.5);
+        float y = tap(d, 0.0003 + 0.001 * dms * l);
+        feed(d, in[c] + fb * y);
+        out[c] = (in[c] + mix * y) / (1 + mix);
+    }
+    return stereo_of(out[0], out[1]);
+}
+sound flanger(sound s, float rate_hz = 0.25, float depth_ms = 2.5, float feedback = 0.5, float mix = 0.7) {
+    instrument b; b.voice_stereo = pd_flanger;
+    b.knob[0] = rate_hz; b.knob[1] = pd_clamp(depth_ms, 0.1, 10); b.knob[2] = pd_clamp(feedback, -0.95, 0.95); b.knob[3] = pd_clamp(mix, 0, 1);
+    return pd_run(s, b, 0.05);
+}
+
+/* Tremolo: the level throbs. shape 0 a sine .. 1 nearly square (choppy);
+ * harmonic: the lows and highs throb in turn (the brown amps' kind),
+ * a gentle phaser-like sway rather than a chop. */
+typedef struct { float lp[2]; } pd_tr_st;
+stereo pd_tremolo(voice v) {
+    keep pd_tr_st st;
+    float rhz = v->knob[0], depth = v->knob[1], shape = v->knob[2];
+    bool harm = v->knob[3] > 0.5;
+    float w = sin(2 * PD_PI * rhz * v->t);
+    float sq = tanh(6 * w) / tanh(6.0);
+    float l = (1 - shape) * w + shape * sq;
+    float g1 = 1 - depth * (0.5 + 0.5 * l), g2 = 1 - depth * (0.5 - 0.5 * l);
+    float k = pd_k(750, v->rate);
+    float in[2] = { v->in.l, v->in.r }, out[2];
+    for (int c = 0; c < 2; c++) {
+        st.lp[c] += k * (in[c] - st.lp[c]);
+        out[c] = harm ? st.lp[c] * g1 + (in[c] - st.lp[c]) * g2 : in[c] * g1;
+    }
+    return stereo_of(out[0], out[1]);
+}
+sound tremolo(sound s, float rate_hz = 5, float depth = 0.5, float shape = 0, bool harmonic = false) {
+    instrument b; b.voice_stereo = pd_tremolo;
+    b.knob[0] = rate_hz; b.knob[1] = pd_clamp(depth, 0, 1); b.knob[2] = pd_clamp(shape, 0, 1); b.knob[3] = harmonic ? 1 : 0;
+    return pd_run(s, b, 0.02);
+}
+
+/* Vibrato: the pitch wavers (a modulated delay, no dry). depth in cents. */
+stereo pd_vibrato(voice v) {
+    float rhz = v->knob[0], cents = v->knob[1];
+    float A = (pow(2.0, cents / 1200) - 1) / (2 * PD_PI * rhz);
+    float in[2] = { v->in.l, v->in.r }, out[2];
+    for (int c = 0; c < 2; c++) {
+        delay_line d = line(0.06);
+        out[c] = tap(d, 0.001 + A * (1 + sin(2 * PD_PI * rhz * v->t)));
+        feed(d, in[c]);
+    }
+    return stereo_of(out[0], out[1]);
+}
+sound vibrato(sound s, float rate_hz = 5, float depth_cents = 20) {
+    instrument b; b.voice_stereo = pd_vibrato; b.knob[0] = rate_hz < 0.1 ? 0.1 : rate_hz; b.knob[1] = pd_clamp(depth_cents, 0, 100);
+    return pd_run(s, b, 0.06);
+}
+
+/* The univibe: four phase stages at staggered frequencies, swept by a
+ * lamp (which glows up faster than it dims: a lopsided throb). mix 0.5 is
+ * its chorus setting, 1 its vibrato. */
+typedef struct { float x1[8], y1[8]; } pd_uv_st;
+stereo pd_univibe(voice v) {
+    keep pd_uv_st st;
+    float rate = v->rate, rhz = v->knob[0], depth = v->knob[1], mix = v->knob[2];
+    float l = 0.5 + 0.5 * sin(2 * PD_PI * rhz * v->t);
+    float lamp = pow(l, 1.8);
+    const float base[4] = { 90, 170, 340, 720 };
+    float in[2] = { v->in.l, v->in.r }, out[2];
+    for (int c = 0; c < 2; c++) {
+        float x = in[c];
+        for (int i = 0; i < 4; i++) {
+            float t = pd_g(base[i] * (1 + 5 * depth * lamp), rate), a = (t - 1) / (t + 1);
+            int j = c * 4 + i;
+            float y = a * x + st.x1[j] - a * st.y1[j];
+            st.x1[j] = x; st.y1[j] = y;
+            x = y;
+        }
+        out[c] = (1 - mix) * in[c] + mix * x * (1 - 0.15 * depth * lamp);
+    }
+    return stereo_of(out[0], out[1]);
+}
+sound univibe(sound s, float rate_hz = 1.2, float depth = 0.7, float mix = 0.5) {
+    instrument b; b.voice_stereo = pd_univibe; b.knob[0] = rate_hz; b.knob[1] = pd_clamp(depth, 0, 1); b.knob[2] = pd_clamp(mix, 0, 1);
+    return pd_run(s, b, 0.05);
+}
+
+/* A rotating speaker: a horn for the highs and a drum for the lows, each
+ * spinning at its own speed, coming and going (louder, and higher in
+ * pitch as it turns toward you): heard by two mics, left and right.
+ * speed 0 slow (chorale), 1 fast (tremolo); mix 0..1. */
+typedef struct { float lp[2], ph_h, ph_d; } pd_rot_st;
+stereo pd_rotary(voice v) {
+    keep pd_rot_st st;
+    float rate = v->rate, sp = v->knob[0], mix = v->knob[1];
+    float hz_h = 0.83 + (6.7 - 0.83) * sp, hz_d = 0.67 + (5.6 - 0.67) * sp;
+    st.ph_h += 2 * PD_PI * hz_h / rate; if (st.ph_h > 2 * PD_PI) st.ph_h -= 2 * PD_PI;
+    st.ph_d += 2 * PD_PI * hz_d / rate; if (st.ph_d > 2 * PD_PI) st.ph_d -= 2 * PD_PI;
+    float x = 0.5 * (v->in.l + v->in.r);
+    float k = pd_k(800, rate);
+    st.lp[0] += k * (x - st.lp[0]);
+    st.lp[1] += k * (st.lp[0] - st.lp[1]);
+    float lo = st.lp[1], hi = x - st.lp[1];
+    delay_line dh = line(0.01);
+    delay_line dd = line(0.01);
+    float out[2];
+    for (int c = 0; c < 2; c++) {
+        float off = c == 0 ? 0 : 0.5 * PD_PI;
+        float h = tap(dh, 0.0012 + 0.00045 * sin(st.ph_h + off)) * (1 - 0.45 * (0.5 - 0.5 * cos(st.ph_h + off)));
+        float d = tap(dd, 0.0010 + 0.00015 * sin(st.ph_d + off)) * (1 - 0.2 * (0.5 - 0.5 * cos(st.ph_d + off)));
+        out[c] = h + d;
+    }
+    feed(dh, hi);
+    feed(dd, lo);
+    return stereo_of((1 - mix) * v->in.l + mix * 1.2 * out[0], (1 - mix) * v->in.r + mix * 1.2 * out[1]);
+}
+sound rotary(sound s, float speed = 0, float mix = 1) {
+    instrument b; b.voice_stereo = pd_rotary; b.knob[0] = pd_clamp(speed, 0, 1); b.knob[1] = pd_clamp(mix, 0, 1);
+    return pd_run(s, b, 0.05);
+}
+
+/* A ring modulator: the sound times a sine; every note becomes its sum
+ * and difference with hz: bells, metal, robots. */
+stereo pd_ring(voice v) {
+    float m = sin(2 * PD_PI * v->knob[0] * v->t), mix = v->knob[1];
+    return stereo_of((1 - mix) * v->in.l + mix * v->in.l * m, (1 - mix) * v->in.r + mix * v->in.r * m);
+}
+sound ring_mod(sound s, float hz = 440, float mix = 1) {
+    instrument b; b.voice_stereo = pd_ring; b.knob[0] = hz; b.knob[1] = pd_clamp(mix, 0, 1);
+    return pd_run(s, b, 0.01);
+}
+
+/* --- pitch --------------------------------------------------------------- */
+
+/* A pitch shifter: two read heads gliding through a short delay, each
+ * faded in as the other runs out (the way the harmony pedals do it). Where
+ * a head starts again it's lined up with the other one's waveform (the
+ * best match within 20 ms), or the two would cancel at some pitches and
+ * beat at others. semitones -24..24; mix 0..1 against the dry sound. */
+typedef struct { float d[4], a[4]; } pd_ps_st;
+/* the head's new delay: d0 nudged later until it matches the other head's sound */
+float pd_ps_align(delay_line l, float d0, float other, float rate) {
+    float best = d0, bv = -1e30;
+    float step = 4 / rate;
+    for (int pass = 0; pass < 2; pass++) {
+        float lo = pass == 0 ? d0 : best - 3 / rate, hi = pass == 0 ? d0 + 0.02 : best + 3 / rate, st = pass == 0 ? step : 1 / rate;
+        for (float c = lo; c <= hi; c += st) {
+            if (c < d0) continue;
+            float xy = 0, yy = 1e-9;
+            for (int k = 0; k < 480; k += 4) {
+                float y = tap(l, c + k / rate);
+                xy += y * tap(l, other + k / rate);
+                yy += y * y;
+            }
+            float v = xy / sqrt(yy);
+            if (v > bv) { bv = v; best = c; }
+        }
+    }
+    return best;
+}
+stereo pd_pitch(voice v) {
+    keep pd_ps_st st;
+    float rate = v->rate, semis = v->knob[0], mix = v->knob[1], spread = v->knob[2];
+    float G = 0.06;                                        /* a grain: one head's life */
+    float in[2] = { v->in.l, v->in.r }, out[2];
+    if (v->t == 0) { st.a[1] = 0.5; st.a[3] = 0.5; }
+    for (int c = 0; c < 2; c++) {
+        float s = semis + (c == 0 ? -0.5 : 0.5) * spread;     /* detune: the sides apart */
+        float r = pow(2.0, s / 12);
+        float d0 = 0.003 + (r > 1 ? (r - 1) * G : 0);       /* where a head starts: going up it reads ahead of time */
+        delay_line l = line(0.2);
+        float y = 0;
+        for (int h = 0; h < 2; h++) {
+            int i = c * 2 + h, o = c * 2 + 1 - h;
+            if (st.a[i] >= 1 || st.d[i] == 0) {
+                st.a[i] -= floor(st.a[i]);
+                st.d[i] = st.d[o] == 0 ? d0 : pd_ps_align(l, d0, st.d[o], rate);
+            }
+            float w = sin(PD_PI * st.a[i]);
+            y += w * w * tap(l, st.d[i]);
+            st.d[i] += (1 - r) / rate;
+            st.a[i] += 1 / (G * rate);
+        }
+        feed(l, in[c]);
+        out[c] = (1 - mix) * in[c] + mix * y;
+    }
+    return stereo_of(out[0], out[1]);
+}
+sound pd_pitch_run(sound s, float semis, float mix, float spread) {
+    instrument b; b.voice_stereo = pd_pitch; b.knob[0] = pd_clamp(semis, -24, 24); b.knob[1] = pd_clamp(mix, 0, 1); b.knob[2] = spread;
+    return pd_run(s, b, 0.2);
+}
+sound pitch_shift(sound s, float semitones, float mix = 1) { return pd_pitch_run(s, semitones, mix, 0); }
+/* the whammy's fixed intervals: up or down, all wet */
+sound whammy(sound s, float semitones = 12) { return pd_pitch_run(s, semitones, 1, 0); }
+/* a parallel harmony a fixed interval away (3, 4, 7 ...) */
+sound harmonizer(sound s, float semitones = 7, float mix = 0.5) { return pd_pitch_run(s, semitones, mix, 0); }
+/* a doubler: the sides a few cents apart, wide and thick */
+sound detune(sound s, float cents = 12, float mix = 0.5) { return pd_pitch_run(s, 0, mix, 2 * cents / 100); }
+/* an octaver: an octave down (down), two down (down2), one up (up), against the dry */
+sound octave(sound s, float down = 0.7, float down2 = 0, float up = 0, float dry = 1) {
+    sound out = sound_gain(s, 20 * log10(dry + 1e-6));
+    if (down > 0)  out = mix(out, sound_gain(pd_pitch_run(s, -12, 1, 0), 20 * log10(down)));
+    if (down2 > 0) out = mix(out, sound_gain(pd_pitch_run(s, -24, 1, 0), 20 * log10(down2)));
+    if (up > 0)    out = mix(out, sound_gain(pd_pitch_run(s, 12, 1, 0), 20 * log10(up)));
+    return out;
+}
+
+/* --- time ---------------------------------------------------------------- */
+
+/* A tape echo: each repeat darker and grittier (the tape saturates, its
+ * heads lose the highs), wavering with the motor (wow) and the capstan
+ * (flutter). time in ticks (0.5b, 375ms); age 0..1 how worn. */
+typedef struct { float lp[2], hp[2]; } pd_te_st;
+stereo pd_tape(voice v) {
+    keep pd_te_st st;
+    float rate = v->rate, time = v->knob[0], fb = v->knob[1], wow = v->knob[2], age = v->knob[3], mix = v->knob[4];
+    float mod = 1 + wow * (0.003 * sin(2 * PD_PI * 0.7 * v->t) + 0.0008 * sin(2 * PD_PI * 9 * v->t + 1));
+    float klp = pd_k(4500 - 3000 * age, rate), khp = pd_k(150, rate);
+    float in[2] = { v->in.l, v->in.r }, out[2];
+    for (int c = 0; c < 2; c++) {
+        delay_line d = line(2.2);
+        float y = tap(d, time * mod);
+        st.lp[c] += klp * (y - st.lp[c]);
+        st.hp[c] += khp * (st.lp[c] - st.hp[c]);
+        float w = st.lp[c] - st.hp[c];
+        float sat = 1 + 3 * age;
+        float r = tanh(sat * w) / sat;
+        feed(d, in[c] + fb * r);
+        out[c] = in[c] + mix * r;
+    }
+    return stereo_of(out[0], out[1]);
+}
+sound tape_echo(sound s, uint32_t time, float feedback = 0.4, float wow = 0.5, float age = 0.4, float mix = 0.35) {
+    uint32_t tps = SECONDS(1);
+    float sec = (float)time / (float)tps;
+    sec = pd_clamp(sec, 0.02, 2.0);
+    float fb = pd_clamp(feedback, 0, 0.98);
+    instrument b; b.voice_stereo = pd_tape;
+    b.knob[0] = sec; b.knob[1] = fb; b.knob[2] = pd_clamp(wow, 0, 2); b.knob[3] = pd_clamp(age, 0, 1); b.knob[4] = pd_clamp(mix, 0, 1);
+    float tail = fb > 0.01 ? sec * (1 + log(0.001) / log(fb)) : sec;
+    return pd_run(s, b, tail < 20 ? tail : 20);
+}
+
+/* A spring reverb: a sound sent down coiled springs comes back smeared
+ * (high frequencies travel faster in a spring: each echo a "boing", a
+ * chirp), again and again. decay in seconds; tension 0..1 (tighter:
+ * shorter, quicker repeats). Surf guitar, dub, an amp's own tank. */
+typedef struct { float ax[32], ay[32], lp[2], hp[2]; } pd_sp_st;
+stereo pd_spring(voice v) {
+    keep pd_sp_st st;
+    float rate = v->rate, decay = v->knob[0], mix = v->knob[1], tension = v->knob[2];
+    float L0 = 0.042 - 0.016 * tension;
+    float a = 0.6 + 0.1 * tension;
+    float klp = pd_k(4200, rate), khp = pd_k(220, rate);
+    float in[2] = { v->in.l, v->in.r }, out[2];
+    for (int c = 0; c < 2; c++) {
+        float L = L0 * (c == 0 ? 1 : 1.13);                   /* two springs, not quite alike */
+        float g = pow(10.0, -3 * L / decay);
+        delay_line d = line(0.06);
+        float back = tap(d, L);
+        st.lp[c] += klp * (back - st.lp[c]);
+        float x = 0.5 * in[c] + g * st.lp[c];
+        for (int i = 0; i < 16; i++) {                         /* the dispersion: the chirp */
+            int j = c * 16 + i;
+            float y = -a * x + st.ax[j] + a * st.ay[j];
+            st.ax[j] = x; st.ay[j] = y;
+            x = y;
+        }
+        feed(d, x);
+        st.hp[c] += khp * (x - st.hp[c]);
+        out[c] = in[c] + mix * 1.5 * (x - st.hp[c]);
+    }
+    return stereo_of(out[0], out[1]);
+}
+sound spring_reverb(sound s, float decay = 2, float mix = 0.3, float tension = 0.5) {
+    instrument b; b.voice_stereo = pd_spring; b.knob[0] = pd_clamp(decay, 0.2, 8); b.knob[1] = pd_clamp(mix, 0, 1); b.knob[2] = pd_clamp(tension, 0, 1);
+    return pd_run(s, b, decay + 0.3);
+}
+
+/* --- dynamics and the rest ------------------------------------------------ */
+
+/* A sustainer (the squashy compressor pedals): every note held up, the
+ * attack popping out first. sustain 0..1 how much; attack_ms. */
+sound sustainer(sound s, float sustain = 0.5, float attack_ms = 8) {
+    float sus = pd_clamp(sustain, 0, 1);
+    s = fx_compress(s, -12 - 26 * sus, 4 + 16 * sus, attack_ms, 220, 0);
+    return sound_gain(s, 4 + 14 * sus);
+}
+
+/* A noise gate: below the threshold it closes (the hum and hiss between
+ * notes gone), above it opens at once; release_ms how gently it closes. */
+typedef struct { float env, g; bool open; } pd_gate_st;
+stereo pd_gate(voice v) {
+    keep pd_gate_st st;
+    float rate = v->rate, thr = pd_db(v->knob[0]), rel = v->knob[1];
+    float a = fabs(v->in.l) > fabs(v->in.r) ? fabs(v->in.l) : fabs(v->in.r);
+    st.env += (a > st.env ? pd_k(2000, rate) : pd_k(30, rate)) * (a - st.env);
+    if (st.env > thr) st.open = true;
+    if (st.env < thr * 0.63) st.open = false;                 /* 4 dB of hysteresis: no chatter */
+    float target = st.open ? 1 : 0;
+    float k = target > st.g ? pd_k(1000, rate) : 1 - exp(-1 / (rel * 0.001 * rate));
+    st.g += k * (target - st.g);
+    return stereo_of(v->in.l * st.g, v->in.r * st.g);
+}
+sound noise_gate(sound s, float threshold_db = -50, float release_ms = 80) {
+    instrument b; b.voice_stereo = pd_gate; b.knob[0] = threshold_db; b.knob[1] = release_ms < 1 ? 1 : release_ms;
+    return pd_run(s, b, 0.01);
+}
+
+/* A volume swell (the "slow gear"): each new note fades in from silence
+ * over attack_ms, no pick attack: a violin, a pad. sensitivity 0..1 how
+ * small a new note it notices. */
+typedef struct { float fast, slow, g, since; } pd_sw_st;
+stereo pd_swell(voice v) {
+    keep pd_sw_st st;
+    float rate = v->rate, att = v->knob[0] * 0.001, sens = v->knob[1];
+    float a = 0.5 * (fabs(v->in.l) + fabs(v->in.r));
+    st.fast += (a > st.fast ? pd_k(800, rate) : pd_k(40, rate)) * (a - st.fast);
+    st.slow += (a > st.slow ? pd_k(15, rate) : pd_k(3, rate)) * (a - st.slow);
+    st.since += 1 / rate;
+    float floor_lv = 0.01 * (1 - sens) + 0.0005;
+    if (st.fast > 2.2 * st.slow + floor_lv && st.since > 0.08) { st.g = 0; st.since = 0; }
+    st.g += 1 / (att * rate);
+    if (st.g > 1) st.g = 1;
+    float gg = st.g * st.g;
+    return stereo_of(v->in.l * gg, v->in.r * gg);
+}
+sound volume_swell(sound s, float attack_ms = 400, float sensitivity = 0.5) {
+    instrument b; b.voice_stereo = pd_swell; b.knob[0] = attack_ms < 5 ? 5 : attack_ms; b.knob[1] = pd_clamp(sensitivity, 0, 1);
+    return pd_run(s, b, 0.01);
+}
+
+/* A bitcrusher: fewer levels (bits) and fewer samples (downsample: hold
+ * each for that many): grit, aliasing, an old sampler, a toy. */
+typedef struct { float held[2]; int n; } pd_bc_st;
+stereo pd_crush(voice v) {
+    keep pd_bc_st st;
+    float bits = v->knob[0], mix = v->knob[2];
+    int ds = (int)v->knob[1];
+    float L = pow(2.0, bits - 1);
+    if (st.n <= 0) {
+        st.held[0] = floor(v->in.l * L + 0.5) / L;
+        st.held[1] = floor(v->in.r * L + 0.5) / L;
+        st.n = ds;
+    }
+    st.n -= 1;
+    return stereo_of((1 - mix) * v->in.l + mix * st.held[0], (1 - mix) * v->in.r + mix * st.held[1]);
+}
+sound bitcrusher(sound s, float bits = 8, int downsample = 4, float mix = 1) {
+    instrument b; b.voice_stereo = pd_crush; b.knob[0] = pd_clamp(bits, 1, 24); b.knob[1] = downsample < 1 ? 1 : downsample; b.knob[2] = pd_clamp(mix, 0, 1);
+    return pd_run(s, b, 0.01);
+}
+
+/* A reverse delay: each stretch of `time` comes back played backwards,
+ * swelling up to where it was played (the psych and shoegaze echo).
+ * Two heads, half a stretch apart, so it never gaps. */
+typedef struct { float ph; } pd_rv_st;
+stereo pd_reverse(voice v) {
+    keep pd_rv_st st;
+    float rate = v->rate, T = v->knob[0], fb = v->knob[1], mix = v->knob[2];
+    float in[2] = { v->in.l, v->in.r }, out[2];
+    for (int c = 0; c < 2; c++) {
+        delay_line d = line(4.5);
+        float y = 0;
+        for (int h = 0; h < 2; h++) {
+            float p = st.ph + 0.5 * h; p -= floor(p);
+            float w = sin(PD_PI * p);
+            y += w * w * tap(d, 0.002 + 2 * T * p);           /* reading back twice as fast as time passes: backwards */
+        }
+        feed(d, in[c] + fb * y);
+        out[c] = in[c] + mix * y;
+    }
+    st.ph += 1 / (T * rate);
+    st.ph -= floor(st.ph);
+    return stereo_of(out[0], out[1]);
+}
+sound reverse_delay(sound s, uint32_t time, float feedback = 0.3, float mix = 0.5) {
+    uint32_t tps = SECONDS(1);
+    float sec = pd_clamp((float)time / (float)tps, 0.05, 2.0);
+    float fb = pd_clamp(feedback, 0, 0.9);
+    instrument b; b.voice_stereo = pd_reverse; b.knob[0] = sec; b.knob[1] = fb; b.knob[2] = pd_clamp(mix, 0, 1);
+    float tail = fb > 0.01 ? 2 * sec * (1 + log(0.001) / log(fb)) : 2 * sec;
+    return pd_run(s, b, tail < 20 ? tail : 20);
+}
+
+/* A slicer: the sound chopped in time with the song. pattern is one
+ * character a step ('x' on, '.' off, up to 24 steps, repeating), step the
+ * length of one (0.25b: sixteenths); depth 0..1 how far it cuts. The
+ * edges are 3 ms, so it clicks no more than a real one. */
+stereo pd_slice(voice v) {
+    float step = v->knob[0], depth = v->knob[2];
+    int n = (int)v->knob[3];
+    uint32_t mask = (uint32_t)v->knob[1];
+    float pos = v->t / step;
+    int k = (int)floor(pos) % n;
+    float in_step = (pos - floor(pos)) * step;                /* seconds into this step */
+    bool on = (mask >> k) & 1;
+    bool next_on = (mask >> ((k + 1) % n)) & 1;
+    bool prev_on = (mask >> ((k + n - 1) % n)) & 1;
+    float e = 0.003;
+    float g = on ? 1 : 0;
+    if (on && !prev_on && in_step < e) g = in_step / e;               /* fade in */
+    if (on && !next_on && step - in_step < e) g = (step - in_step) / e;   /* fade out */
+    g = 1 - depth * (1 - g);
+    return stereo_of(v->in.l * g, v->in.r * g);
+}
+sound slicer(sound s, string pattern, uint32_t step, float depth = 1) {
+    uint32_t tps = SECONDS(1);
+    uint32_t mask = 0;
+    int n = 0;
+    for (int i = 0; pattern[i] && n < 24; i++) {
+        char ch = pattern[i];
+        if (ch == ' ' || ch == '|') continue;
+        if (ch != '.' && ch != '-' && ch != '_') mask |= 1u << n;
+        n++;
+    }
+    if (n == 0) return s;
+    instrument b; b.voice_stereo = pd_slice;
+    b.knob[0] = (float)step / (float)tps; b.knob[1] = (float)mask; b.knob[2] = pd_clamp(depth, 0, 1); b.knob[3] = n;
+    return pd_run(s, b, 0.01);
+}
