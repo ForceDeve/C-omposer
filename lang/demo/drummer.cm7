@@ -49,4 +49,72 @@ sound follow(void) { //viz
     return drums_mix(&k);
 }
 
+/* A/B: 4 bars on the classic (tonal) cymbals, then the same 4 on the natural ones */
+sound cymbals_ab(void) { //viz
+    tempo(112bpm);
+    uint32_t bar = groove_bar(GROOVE_ROCK);
+    drumkit a = drumkit_new(5 * bar);
+    a.cymbal_model = CYMBALS_CLASSIC;
+    drum_section(&a, 0, 4, GROOVE_ROCK, 0.6, 0.9);
+    drumkit b = drumkit_new(5 * bar);
+    drum_section(&b, 0, 4, GROOVE_ROCK, 0.6, 0.9);
+    return then(drums_mix(&a), drums_mix(&b));
+}
+
+/* the hi-hat opening a step at a time (eighths, closed to open), the foot
+ * swelling it open, then each cymbal on its own */
+sound hats_and_cymbals(void) { //viz
+    tempo(100bpm);
+    drumkit k = drumkit_new(40 * 4b);
+    uint32_t at = 0;
+    for (int step = 0; step <= 8; step++)
+        for (int i = 0; i < 8; i++) hat(&k, at + (uint32_t)(step * 8 + i) * 480, step / 8.0, 90, 400);
+    at += 9 * 8 * 480;
+    strike(&k, at, DRUM_SWELL, 90, 4 * 960);
+    strike(&k, at + 4 * 960, DRUM_HAT, 100);
+    at += 6 * 960;
+    const int c[6] = { DRUM_RIDE, DRUM_BELL, DRUM_CRASH, DRUM_CRASH2, DRUM_SPLASH, DRUM_CHINA };
+    for (int i = 0; i < 6; i++) {
+        if (c[i] == DRUM_RIDE || c[i] == DRUM_BELL) for (int j = 0; j < 8; j++) strike(&k, at + (uint32_t)j * 480, c[i], j % 2 ? 80 : 100);
+        else { strike(&k, at, DRUM_KICK, 100); strike(&k, at, c[i], 115, 3 * 960); }
+        at += 4 * 960;
+    }
+    return drums_mix(&k);
+}
+
+/* the same groove on each kit: studio, rock, jazz, funk, metal, lo-fi */
+sound kits(void) { //viz
+    tempo(104bpm);
+    uint32_t bar = groove_bar(GROOVE_ROCK);
+    sound out = sound_silence(0);
+    for (int p = DRUMKIT_STUDIO; p <= DRUMKIT_LOFI; p++) {
+        drumkit k = drumkit_new(4 * bar);
+        drumkit_preset(&k, p);
+        drum_section(&k, 0, 3, GROOVE_ROCK, 0.55, 0.85);
+        out = then(out, drums_mix(&k));
+    }
+    return out;
+}
+
+/* sympathy, where you'd hear it: a sparse kick and toms, 4 bars without, 4 with
+ * (listen to the snare's faint buzz after each kick, the rack tom humming) */
+sound sympathy_ab(void) { //viz
+    tempo(80bpm);
+    uint32_t bar = groove_bar(GROOVE_ROCK);
+    sound out = sound_silence(0);
+    for (int on = 0; on <= 1; on++) {
+        drumkit k = drumkit_new(5 * bar);
+        k.sympathy = on;
+        for (int b = 0; b < 4; b++) {
+            uint32_t a = (uint32_t)b * bar;
+            strike(&k, a, DRUM_KICK, 110); strike(&k, a + 1440, DRUM_KICK, 90);
+            strike(&k, a + 1920, DRUM_SNARE, 100);
+            if (b % 2) { strike(&k, a + 2880, DRUM_HTOM, 96); strike(&k, a + 3360, DRUM_FLOOR, 104); }
+            for (int i = 0; i < 4; i++) hat(&k, a + (uint32_t)i * 960, 0, 70);
+        }
+        out = then(out, drums_mix(&k));
+    }
+    return out;
+}
+
 sound main(void) { return follow(); }

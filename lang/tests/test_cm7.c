@@ -1043,7 +1043,7 @@ static void test_drummer(void)
         "int e2(void) { return at_energy(0.2); }\n"
         "int e5(void) { return at_energy(0.5); }\n"
         "int e9(void) { return at_energy(0.95); }\n"
-        "int stop_hits(void) { tempo(120bpm); drumkit k = drumkit_new(8 * 4b); k.machine = true;\n"
+        "int stop_hits(void) { tempo(120bpm); drumkit k = drumkit_new(8 * 4b); k.machine = true; k.sympathy = 0;\n"
         "    drum_section(&k, 0, 2, GROOVE_ROCK, 0.8, 0.8, END_STOP, false); int n = 0; part *ps[4] = { &k.kick, &k.snare, &k.toms, &k.cymbals };\n"
         "    for (int i = 0; i < 4; i++) for (uint32_t j = 0; j < ps[i]->count; j++) if (ps[i]->events[j].start >= 3840) n++; return n; }\n"
         /* a fill over the whole last bar at full energy: toms in it, and no hats left from the groove */
@@ -1064,7 +1064,7 @@ static void test_drummer(void)
         "int follow_crash(void) { tempo(120bpm); float e[6] = { 0.1, 0.1, 0.9, 0.9, 0.1, 0.1 }; drumkit k = drumkit_new(8 * 4b); k.machine = true;\n"
         "    drums_follow(&k, 0, GROOVE_ROCK, e, 6); int n = 0;\n"
         "    for (uint32_t j = 0; j < k.cymbals.count; j++) if (k.cymbals.events[j].pitch == DRUM_CRASH && k.cymbals.events[j].start == 2 * 3840) n++; return n; }\n"
-        "int follow_stop(void) { tempo(120bpm); float e[6] = { 0.1, 0.1, 0.9, 0.9, 0.1, 0.1 }; drumkit k = drumkit_new(8 * 4b); k.machine = true;\n"
+        "int follow_stop(void) { tempo(120bpm); float e[6] = { 0.1, 0.1, 0.9, 0.9, 0.1, 0.1 }; drumkit k = drumkit_new(8 * 4b); k.machine = true; k.sympathy = 0;\n"
         "    drums_follow(&k, 0, GROOVE_ROCK, e, 6); int n = 0; part *ps[4] = { &k.kick, &k.snare, &k.toms, &k.cymbals };\n"
         "    for (int i = 0; i < 4; i++) for (uint32_t j = 0; j < ps[i]->count; j++) if (ps[i]->events[j].start >= 4 * 3840 && ps[i]->events[j].start < 5 * 3840) n++; return n; }\n"
         "sound every(void) { tempo(120bpm); drumkit k = drumkit_new(40 * 4b); uint32_t at = 0;\n"
@@ -1098,6 +1098,98 @@ static void test_drummer(void)
     cm7_free(p);
 }
 
+/* how tonal a stretch is between f0 and f1: its loudest bin over its median, dB
+ * (a triangle: tens of dB; a hiss: a few) */
+static int cmp_d(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+static double peakiness_db(const sound *s, uint32_t a, uint32_t n, double f0, double f1)
+{
+    double v[512];
+    int m = 0;
+    for (double f = f0; f < f1 && m < 512; f += (f1 - f0) / 400) v[m++] = level_at(s, a, n, f) + 1e-12;
+    qsort(v, (size_t)m, sizeof *v, cmp_d);
+    return 20 * log10(v[m - 1] / v[m / 2]);
+}
+
+/* the kit's controls: cymbals that wash, hats half open, tunings, wires, sympathy, presets */
+static void test_drum_kit(void)
+{
+    const char *src =
+        "#include <drums>\n"
+        "sound cym(int model, int piece, float beats) { tempo(60bpm); drumkit k = drumkit_new(4b); k.machine = true; k.cymbal_model = model;\n"
+        "    strike(&k, 0, piece, 100, (uint32_t)(beats * 960)); return drums_stem(&k, STEM_CYMBALS); }\n"
+        "sound hat_classic(void) { return cym(CYMBALS_CLASSIC, DRUM_HAT, 0.25); }\n"
+        "sound hat_natural(void) { return cym(CYMBALS_NATURAL, DRUM_HAT, 0.25); }\n"
+        "sound ride_classic(void) { return cym(CYMBALS_CLASSIC, DRUM_RIDE, 1); }\n"
+        "sound ride_natural(void) { return cym(CYMBALS_NATURAL, DRUM_RIDE, 1); }\n"
+        "sound hatk(float o) { tempo(60bpm); drumkit k = drumkit_new(4b); k.machine = true; hat(&k, 0, o, 100, 1920); return drums_stem(&k, STEM_CYMBALS); }\n"
+        "sound h_closed(void) { return hatk(0); }\n"
+        "sound h_half(void) { return hatk(0.45); }\n"
+        "sound h_open(void) { return hatk(1); }\n"
+        "sound open_choked(void) { tempo(60bpm); drumkit k = drumkit_new(4b); k.machine = true; hat(&k, 0, 1, 100, 240); return drums_stem(&k, STEM_CYMBALS); }\n"
+        "sound kick_at(float tune) { tempo(60bpm); drumkit k = drumkit_new(4b); k.machine = true; k.kick_tune = tune; k.sympathy = 0; strike(&k, 0, DRUM_KICK, 100); return drums_stem(&k, STEM_KICK); }\n"
+        "sound kick_up(void) { return kick_at(12); }\n"
+        "sound snare_w(float w) { tempo(60bpm); drumkit k = drumkit_new(4b); k.machine = true; k.wires = w; strike(&k, 0, DRUM_SNARE, 100); return drums_stem(&k, STEM_SNARE); }\n"
+        "sound wires_on(void) { return snare_w(1); }\n"
+        "sound wires_off(void) { return snare_w(0); }\n"
+        "sound sym(float a, int stem) { tempo(60bpm); drumkit k = drumkit_new(4b); k.machine = true; k.sympathy = a; strike(&k, 0, DRUM_KICK, 110); return drums_stem(&k, stem); }\n"
+        "sound sym_wires(void) { return sym(1, STEM_SNARE); }\n"
+        "sound sym_hum(void) { return sym(1, STEM_TOMS); }\n"
+        "sound sym_off(void) { return sym(0, STEM_SNARE); }\n"
+        "sound pieces(void) { tempo(120bpm); drumkit k = drumkit_new(16b); k.machine = true;\n"
+        "    const int p[8] = { DRUM_SPLASH, DRUM_CHINA, DRUM_CRASH2, DRUM_SWELL, DRUM_HALF, DRUM_CRASH, DRUM_RIDE, DRUM_BELL };\n"
+        "    for (int i = 0; i < 8; i++) strike(&k, i * 1920, p[i], 120, 1500); for (int i = 0; i < 10; i++) hat(&k, 960 * i + 480, i / 9.0, 90, 400); return drums_mix(&k); }\n"
+        "sound presets(void) { tempo(120bpm); drumkit k = drumkit_new(8 * 4b * 8); uint32_t at = 0;\n"
+        "    for (int p = DRUMKIT_STUDIO; p <= DRUMKIT_HALOGEN; p++) { drumkit_preset(&k, p); at = drum_section(&k, at, 1, GROOVE_ROCK, 0.9, 0.9, END_FILL); }\n"
+        "    return drums_mix(&k); }\n";
+    cm7_program *p = cm7_compile(src, "kit.cm7");
+    CHECK(cm7_ok(p), "kit program: %s", cm7_errors(p));
+    if (!cm7_ok(p)) { cm7_free(p); return; }
+    uint32_t R = audio.rate;
+    sound a, b, c;
+    if (cm7_render(p, "hat_classic", &a) && cm7_render(p, "hat_natural", &b)) {
+        double pa = peakiness_db(&a, 0, R / 16, 4000, 12000), pb = peakiness_db(&b, 0, R / 16, 4000, 12000);
+        CHECK(pb < 20 && pa > pb + 10, "the natural hat is a hiss, the classic one rings tones: %.0f dB vs %.0f dB peak over median", pb, pa);
+        sound_free(&a); sound_free(&b);
+    } else CHECK(0, "render hats: %s", cm7_last_error(p));
+    if (cm7_render(p, "ride_classic", &a) && cm7_render(p, "ride_natural", &b)) {
+        double pa = peakiness_db(&a, R / 10, R / 8, 3000, 12000), pb = peakiness_db(&b, R / 10, R / 8, 3000, 12000);
+        CHECK(pb < pa - 10, "the natural ride washes, the classic one rings: %.0f vs %.0f dB", pb, pa);
+        sound_free(&a); sound_free(&b);
+    } else CHECK(0, "render rides: %s", cm7_last_error(p));
+    if (cm7_render(p, "h_closed", &a) && cm7_render(p, "h_half", &b) && cm7_render(p, "h_open", &c)) {
+        double x = rms_db(&a, 0.15, 0.4), y = rms_db(&b, 0.15, 0.4), z = rms_db(&c, 0.15, 0.4);
+        CHECK(x < y - 6 && y < z, "a half-open hat rings between closed and open: %.0f < %.0f < %.0f dB", x, y, z);
+        sound_free(&a); sound_free(&b); sound_free(&c);
+    } else CHECK(0, "render hat openings: %s", cm7_last_error(p));
+    if (cm7_render(p, "h_open", &a) && cm7_render(p, "open_choked", &b)) {
+        double d = rms_db(&a, 0.4, 0.7) - rms_db(&b, 0.4, 0.7);
+        CHECK(d > 20, "the foot closes an open hat when the note ends: %.0f dB less after", d);
+        sound_free(&a); sound_free(&b);
+    } else CHECK(0, "render choke: %s", cm7_last_error(p));
+    if (cm7_render(p, "kick_up", &a)) {
+        double cts = peak_cents(&a, R / 12, R / 4, 104);
+        CHECK(fabs(cts) < 30, "kick_tune +12: the kick an octave up, at 104 Hz (%+.0f cents)", cts);
+        sound_free(&a);
+    } else CHECK(0, "render kick tune: %s", cm7_last_error(p));
+    if (cm7_render(p, "wires_on", &a) && cm7_render(p, "wires_off", &b)) {
+        double ea = 0, eb = 0;
+        for (double f = 3000; f <= 8000; f += 250) { double x = level_at(&a, 0, R / 8, f), y = level_at(&b, 0, R / 8, f); ea += x * x; eb += y * y; }
+        double d = 10 * log10(ea / (eb + 1e-30));
+        CHECK(d > 10, "wires 0: the snare's buzz goes (%.0f dB less 3-8 kHz)", d);
+        sound_free(&a); sound_free(&b);
+    } else CHECK(0, "render wires: %s", cm7_last_error(p));
+    if (cm7_render(p, "sym_wires", &a) && cm7_render(p, "sym_hum", &b) && cm7_render(p, "sym_off", &c)) {
+        double w = rms_db(&a, 0, 0.3), h = rms_db(&b, 0, 0.5), o = rms_db(&c, 0, 0.3);
+        CHECK(w > -70 && h > -80 && o < -120, "sympathy: a kick stirs the snare's wires (%.0f dB) and the rack tom (%.0f dB); off, nothing (%.0f dB)", w, h, o);
+        sound_free(&a); sound_free(&b); sound_free(&c);
+    } else CHECK(0, "render sympathy: %s", cm7_last_error(p));
+    if (cm7_render(p, "pieces", &a)) { CHECK(finite_sound(&a), "splash, china, crash 2, the swell and every hat opening stay finite"); sound_free(&a); }
+    else CHECK(0, "render pieces: %s", cm7_last_error(p));
+    if (cm7_render(p, "presets", &a)) { CHECK(finite_sound(&a), "every kit preset renders finite"); sound_free(&a); }
+    else CHECK(0, "render presets: %s", cm7_last_error(p));
+    cm7_free(p);
+}
+
 /* GTK puts the editor in the user's locale; Romanian writes 0,5 */
 static void test_locale(void)
 {
@@ -1125,6 +1217,7 @@ int main(void)
     test_pedals();
     test_drums();
     test_drummer();
+    test_drum_kit();
     test_humanize();
     test_convolve();
     test_modal();

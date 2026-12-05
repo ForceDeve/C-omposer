@@ -138,6 +138,8 @@ void tom_fill(int bar, int from16, int vel) {
 void drummer(void) {
     build();
     KIT = drumkit_new(AT[NBARS] + 4 * 960);
+    KIT.cymbal_model = CYMBALS_CLASSIC;     /* the kit this song was mixed on: tonal cymbals, no sympathy */
+    KIT.sympathy = 0;
     for (int bar = 0; bar < NBARS; bar++) {
         int s = SEC[bar], i = IN[bar], n = N16[bar];
         bool last = i == SEC_BARS[s] - 1;
