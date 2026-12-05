@@ -326,7 +326,7 @@ stereo drum_cymbal_voice(voice v) {
         } else if (p == DRUM_SPLASH) {
             lo = 900; span = 3.6; ring = 0.3; hp = 1300; st.l0 = 15000; st.l1 = 8000; st.tau = 0.45 + 0.4 * vel; st.bloom = 0.004; st.ml = 0.2; st.ctau = 0.06; salt = 41;
         } else if (p == DRUM_CHINA) {
-            lo = 300; span = 3.8; ring = 0.6; hp = 420; st.l0 = 9000; st.l1 = 4000; st.tau = 1.2 + 0.6 * vel; st.bloom = 0.005; st.ml = 0.35; st.ctau = 0.08; salt = 43;
+            lo = 300; span = 3.8; ring = 0.6; hp = 420; st.l0 = 9000; st.l1 = 4000; st.tau = 1.2 + 0.6 * vel; st.bloom = 0.005; st.ml = 0.15; st.ctau = 0.08; salt = 43;
         } else {                                       /* DRUM_CRASH, DRUM_CRASH2 */
             bool two = p == DRUM_CRASH2;
             lo = two ? 520 : 420; hp = two ? 600 : 450; st.tau = (two ? 1.4 : 1.8) + 1.2 * vel; salt = two ? 29 : 23;
@@ -340,10 +340,17 @@ stereo drum_cymbal_voice(voice v) {
             float f = lo * exp2(span * (0.5 + 0.5 * dr_hash(salt * 1000 + m * 7)));
             float w = 2 * DR_PI * f / rate;
             float rg = ring * (0.6 + 0.8 * (0.5 + 0.5 * dr_hash(salt * 1000 + m * 7 + 1))) * pow(3000 / f, 0.3);
+            /* a struck cymbal's tones are the colour of the hit; the wash carries the ring (tones
+             * that outlast it stand bare: a howl). The bell and the hats keep theirs. */
+            float cap = hat || p == DRUM_BELL ? 1e9 : p == DRUM_RIDE ? 0.6 : 0.35;
+            if (rg > cap) rg = cap;
             float r = exp(-1 / (rg * rate)), rc = exp(-1 / (st.ctau * rate));
             st.c1[m] = 2 * r * cos(w); st.c2[m] = r * r;
             st.d1[m] = 2 * rc * cos(w); st.d2[m] = rc * rc;
             st.g[m] = sin(w) * (0.4 + 0.6 * (0.5 + 0.5 * dr_hash(salt * 1000 + m * 7 + 3)));
+            /* a tone below the wash's band has no hiss around it to hide in: it would stand bare */
+            float edge = 1.5 * hp;
+            if (!hat && p != DRUM_BELL && f < edge) st.g[m] *= (f / edge) * (f / edge);
             if (p == DRUM_BELL && f < 1600) st.g[m] *= 3;
             st.y1[m] = 0; st.y2[m] = 0;
         }
@@ -417,8 +424,11 @@ stereo drum_cymbal_voice(voice v) {
     float ck = 0;
     if (st.chick > 0) { ck = st.chick * noise(); st.chick *= exp(-1 / (0.006 * rate)); }
     float lvl = hat ? (st.open > 0.5 ? 1.15 : 2.0) : p == DRUM_BELL ? 0.03 : p == DRUM_RIDE ? 0.75 : p == DRUM_SPLASH ? 1.1 : 0.95;   /* (struck: the level of the hit, the ring 12 dB under) */
-    float l = st.wl * 3 * wl + st.ml * 0.2 * ml + 0.25 * ck * vel;
-    float r = st.wl * 3 * wr + st.ml * 0.2 * mr + 0.25 * ck * vel;
+    /* a struck cymbal's level is its hit; its ring (wash) is 12 dB under that, and its tones go
+     * with the ring, or they stand bare over the fading wash: a howl, like feedback */
+    float mg = hat || p == DRUM_BELL ? 0.2 : 0.05;
+    float l = st.wl * 3 * wl + st.ml * mg * ml + 0.25 * ck * vel;
+    float r = st.wl * 3 * wr + st.ml * mg * mr + 0.25 * ck * vel;
     return stereo_of(lvl * l, lvl * r);
 }
 
@@ -440,6 +450,7 @@ typedef struct {
     float wires;                   /* the snare's wires: 1 stock, 0 off (a tom-like snare), 2 loose and buzzy */
     int cymbal_model;              /* CYMBALS_NATURAL (real cymbals: a wash), CYMBALS_CHIME (ringing pitched tones, like a triangle or chimes: an effect) */
     float sympathy;                /* the kit ringing along: the wires stirred by the kick and toms, a tom humming (0 off) */
+    float dr_hum_at, dr_wires_at;  /* (when the last sympathy note started: a drum rings once, it doesn't stack) */
     /* the mix, in dB from the stock mix */
     float kick_db, snare_db, tom_db, cymbal_db;
     float room_db, crush_db;       /* the room, the crushed parallel copy (-100: off) */
@@ -470,7 +481,7 @@ drumkit drumkit_new(uint32_t length) {
     k.seed = 0;
     k.kick_tune = 0; k.snare_tune = 0; k.tom_tune = 0; k.wires = 1;
     k.cymbal_model = CYMBALS_NATURAL;
-    k.sympathy = 1;
+    k.sympathy = 1; k.dr_hum_at = -1e9; k.dr_wires_at = -1e9;
     k.kick_db = 0; k.snare_db = 0; k.tom_db = 0; k.cymbal_db = 0;
     k.room_db = 0; k.crush_db = 0; k.glue = 1;
     k.kick_decay = 1; k.kick_click = 1; k.snare_ring = 1; k.tom_decay = 1; k.cym_bright = 1; k.cym_size = 1;
@@ -505,11 +516,20 @@ void strike(drumkit *k, uint32_t at, int piece, int vel, uint32_t len = 240) {
         bool tom = pitch == DRUM_FLOOR || pitch == DRUM_LTOM || pitch == DRUM_HTOM;
         if (pitch == DRUM_KICK || tom) {
             int sv = (int)(vel * k->sympathy * (tom ? 0.28 : 0.4));
-            if (sv > 0) part_note(&k->snare, at2, 240, (note)DR_SYM_WIRES, (uint8_t)(sv > 127 ? 127 : sv));
+            /* the wires are already buzzing from a hit an eighth ago: they don't buzz twice */
+            if (sv > 0 && fabs((float)at2 - k->dr_wires_at) >= 480) {
+                part_note(&k->snare, at2, 240, (note)DR_SYM_WIRES, (uint8_t)(sv > 127 ? 127 : sv));
+                k->dr_wires_at = at2;
+            }
         }
         if ((pitch == DRUM_KICK || (pitch == DRUM_SNARE && vel >= 70)) && k->sympathy > 0) {
             int hv = (int)(vel * k->sympathy * 0.5);
-            if (hv > 0) part_note(&k->toms, at2, 480, (note)DR_SYM_HUM, (uint8_t)(hv > 127 ? 127 : hv));
+            /* one tom, one hum: a second hum on top of the first beats against it (a wobble)
+             * and stacks louder than a tom can ring, so a new one only once the last has faded */
+            if (hv > 0 && fabs((float)at2 - k->dr_hum_at) >= 960) {
+                part_note(&k->toms, at2, 480, (note)DR_SYM_HUM, (uint8_t)(hv > 127 ? 127 : hv));
+                k->dr_hum_at = at2;
+            }
         }
     }
 }
