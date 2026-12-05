@@ -136,7 +136,9 @@ Each string is a string, not a pitch. `gauge(&g, GAUGE_ELECTRIC_10)` (also `_9`,
   - `k.room_db` and `k.crush_db` (-100 turns either off);
   - `k.glue` (0 none, 1 stock, 2 squashed).
 - **Stems:** `drums_stem(&k, STEM_KICK / SNARE / TOMS / CYMBALS)` for your own mix.
-- **Presets:** `drumkit_preset(&k, DRUMKIT_STUDIO / ROCK / JAZZ / FUNK / METAL / LOFI / HALOGEN)`.
+- **Character:** `k.kick_decay`, `k.kick_click`, `k.snare_ring`, `k.tom_decay` (1 stock: 0.5 dead, 1.5 long), and the natural cymbals' `k.cym_bright`, `k.cym_size`.
+- **Bus colour:** `k.drive` (tape/console saturation 0..1), `k.tilt_db` (a high shelf), `k.lofi` (band-limited and crunchy).
+- **Presets:** `drumkit_preset(&k, DRUMKIT_STUDIO / ROCK / JAZZ / FUNK / METAL / LOFI / VINTAGE / HALOGEN)`. Each changes the drums themselves, not just the mix: a booming rock kit, a small high-tuned jazz kit with a dark ride, a dead funk kit, a clicky metal kick, a '60s kit on tape.
 - **Sympathy:** `k.sympathy` (1 by default, 0 off). The kit rings along: a kick or a tom stirs the snare's wires, and a kick or a hard snare hit makes the rack tom hum. It sits about 22–25 dB under the drum itself, and costs about 4% render time.
 
 `demo/drummer.cm7` plays each groove rising from 0.2 to 1, a song's arc as sections, the same arc from an energy curve, the cymbals A/B (classic, natural), every hat opening and cymbal, each kit preset, and sympathy A/B.

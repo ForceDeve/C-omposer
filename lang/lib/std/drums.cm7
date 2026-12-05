@@ -62,8 +62,8 @@ float dr_hash(uint32_t x) {
 /* a struck head's modes: a circular membrane's (Bessel zeros over the first) */
 /* What the voices are told about the kit (drums_mix sets it before each
  * synth(), which keeps its own copy): tunings as frequency ratios. */
-typedef struct { float kick, snare, toms, wires; } dr_tune_t;
-dr_tune_t DR_TUNE = { 1, 1, 1, 1 };
+typedef struct { float kick, snare, toms, wires, kick_decay, kick_click, snare_ring, tom_decay, cym_bright, cym_size; } dr_tune_t;
+dr_tune_t DR_TUNE = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
 
 const float DR_MEMB[8] = { 1.0, 1.594, 2.136, 2.296, 2.653, 2.918, 3.156, 3.501 };
 
@@ -78,7 +78,7 @@ float drum_kick_voice(voice v) {
     const float tau[5] = { 0.38, 0.10, 0.07, 0.05, 0.035 };
     if (!st.init) {
         st.init = true;
-        for (int m = 0; m < 5; m++) { st.env[m] = amp[m]; st.k[m] = exp(-1 / (tau[m] * rate)); st.ph[m] = 0; }
+        for (int m = 0; m < 5; m++) { st.env[m] = amp[m]; st.k[m] = exp(-1 / (tau[m] * DR_TUNE.kick_decay * rate)); st.ph[m] = 0; }
     }
     float f0 = 52 * DR_TUNE.kick * (1 + 0.28 * vel * exp(-t / 0.022));
     float contact = 0.0035 - 0.0015 * vel;
@@ -95,7 +95,7 @@ float drum_kick_voice(voice v) {
     st.click_lp += (1 - exp(-2 * DR_PI * 6000 / rate)) * (n - st.click_lp);
     st.click_hp += (1 - exp(-2 * DR_PI * 1200 / rate)) * (st.click_lp - st.click_hp);
     float click = (st.click_lp - st.click_hp) * (0.5 + 0.8 * vel);
-    float y = a * body * pow(vel, 1.3) + 0.35 * click * vel;
+    float y = a * body * pow(vel, 1.3) + 0.35 * DR_TUNE.kick_click * click * vel;
     return 0.9 * tanh(1.3 * y);
 }
 
@@ -131,7 +131,7 @@ float drum_snare_voice(voice v) {
     const float rim_hz2[4] = { 1020, 1460, 2350, 3410 };       /* a rimshot: the hoop rings */
     if (!st.init) {
         st.init = true;
-        for (int m = 0; m < 8; m++) { st.env[m] = amp[m]; st.k[m] = exp(-1 / (tau[m] * rate)); st.ph[m] = 0; }
+        for (int m = 0; m < 8; m++) { st.env[m] = amp[m]; st.k[m] = exp(-1 / (tau[m] * DR_TUNE.snare_ring * rate)); st.ph[m] = 0; }
         for (int m = 0; m < 4; m++) {
             st.renv[m] = art == 1 ? 1.0 / (1 + m) : 0.5 / (1 + m);
             st.rk[m] = exp(-1 / ((art == 1 ? 0.045 - 0.008 * m : 0.07) * rate));
@@ -198,7 +198,7 @@ float drum_tom_voice(voice v) {
     const float tau[6] = { 0.62, 0.24, 0.16, 0.13, 0.1, 0.07 };
     if (!st.init) {
         st.init = true;
-        for (int m = 0; m < 6; m++) { st.env[m] = amp[m]; st.k[m] = exp(-1 / (tau[m] * rate * (base < 100 ? 1.2 : 1))); st.ph[m] = 0; }
+        for (int m = 0; m < 6; m++) { st.env[m] = amp[m]; st.k[m] = exp(-1 / (tau[m] * DR_TUNE.tom_decay * rate * (base < 100 ? 1.2 : 1))); st.ph[m] = 0; }
     }
     float f0 = base * (1 + 0.12 * vel * exp(-t / 0.03));
     float contact = 0.002 - 0.0009 * vel;
@@ -333,6 +333,9 @@ stereo drum_wash_voice(voice v) {
             st.ml = 0.1;
         }
         st.kind = p;
+        /* the kit's cymbals: brighter or darker, bigger (longer) or smaller */
+        st.l0 *= DR_TUNE.cym_bright; st.l1 *= DR_TUNE.cym_bright;
+        if (!hat) { st.tau *= DR_TUNE.cym_size; ring *= DR_TUNE.cym_size; }
         for (int m = 0; m < DR_WN; m++) {
             float f = lo * exp2(span * (0.5 + 0.5 * dr_hash(salt * 1000 + m * 7)));
             float w = 2 * DR_PI * f / rate;
@@ -360,7 +363,13 @@ stereo drum_wash_voice(voice v) {
         float o = v->held > 0 ? t / v->held : 1;
         o = o > 1 ? 1 : o;
         env = 0.15 + 0.85 * o * o;                     /* opening: the hiss grows as the plates part */
-    } else env = (st.bloom > 0 ? 1 - exp(-t / st.bloom) : 1) * exp(-t / st.tau);
+    } else if (hat) env = exp(-t / st.tau);
+    else {
+        /* a struck cymbal: loud for a moment (the whole plate thrashing), then
+         * the long ring, ~12 dB down within a fifth of a second */
+        float fast = 0.08 + 0.04 * DR_TUNE.cym_size;
+        env = (st.bloom > 0 ? 1 - exp(-t / st.bloom) : 1) * (0.75 * exp(-t / fast) + 0.25 * exp(-t / st.tau));
+    }
     if (st.choked) env *= exp(-(t - v->held) / st.ctau);
     /* a half-open hat: the plates clashing, a burst every 12-30 ms */
     float am = 1;
@@ -374,7 +383,7 @@ stereo drum_wash_voice(voice v) {
     /* the shimmer: the big cymbals' wash breathes a little */
     if (!hat && p != DRUM_SPLASH) {
         st.ph1 += 2 * DR_PI * 3.1 / rate; st.ph2 += 2 * DR_PI * 5.3 / rate;
-        am *= 1 + 0.18 * sin(st.ph1) * sin(st.ph2 + 1);
+        am *= 1 + 0.06 * sin(st.ph1) * sin(st.ph2 + 1);
     }
     float nl = noise(), nr = hat ? 0.6 * nl + 0.8 * noise() : noise();
     if (p == DRUM_CHINA) {                             /* trash: the noise chopped by a few clashing tones */
@@ -407,7 +416,7 @@ stereo drum_wash_voice(voice v) {
     /* the foot closing the hat: the plates meet, a short low "chick" */
     float ck = 0;
     if (st.chick > 0) { ck = st.chick * noise(); st.chick *= exp(-1 / (0.006 * rate)); }
-    float lvl = hat ? (st.open > 0.5 ? 1.15 : 2.0) : p == DRUM_BELL ? 0.022 : p == DRUM_RIDE ? 0.43 : p == DRUM_SPLASH ? 0.7 : 0.55;
+    float lvl = hat ? (st.open > 0.5 ? 1.15 : 2.0) : p == DRUM_BELL ? 0.03 : p == DRUM_RIDE ? 0.75 : p == DRUM_SPLASH ? 1.1 : 0.95;   /* (struck: the level of the hit, the ring 12 dB under) */
     float l = st.wl * 3 * wl + st.ml * 0.2 * ml + 0.25 * ck * vel;
     float r = st.wl * 3 * wr + st.ml * 0.2 * mr + 0.25 * ck * vel;
     return stereo_of(lvl * l, lvl * r);
@@ -435,6 +444,14 @@ typedef struct {
     float kick_db, snare_db, tom_db, cymbal_db;
     float room_db, crush_db;       /* the room, the crushed parallel copy (-100: off) */
     float glue;                    /* the bus compressor: 1 stock, 0 off, 2 squashed */
+    /* the drums' character (1 stock) */
+    float kick_decay, kick_click;  /* how long the kick booms (0.5 a dead, pillowed kick); its beater (2 metal's click) */
+    float snare_ring, tom_decay;   /* how long the snare's head rings; the toms' */
+    float cym_bright, cym_size;    /* the natural cymbals: darker (0.6) or brighter; smaller (0.6) or bigger (1.5) */
+    /* the bus */
+    float drive;                   /* tape / console saturation: 0 none .. 1 a lot */
+    float tilt_db;                 /* + brighter, - darker (a shelf at 4 kHz) */
+    bool lofi;                     /* band-limited and crunchy, as if sampled off a record */
 } drumkit;
 
 #define CYMBALS_NATURAL 0
@@ -456,6 +473,8 @@ drumkit drumkit_new(uint32_t length) {
     k.sympathy = 1;
     k.kick_db = 0; k.snare_db = 0; k.tom_db = 0; k.cymbal_db = 0;
     k.room_db = 0; k.crush_db = 0; k.glue = 1;
+    k.kick_decay = 1; k.kick_click = 1; k.snare_ring = 1; k.tom_decay = 1; k.cym_bright = 1; k.cym_size = 1;
+    k.drive = 0; k.tilt_db = 0; k.lofi = false;
     return k;
 }
 
@@ -503,17 +522,38 @@ void strike(drumkit *k, uint32_t at, int piece, int vel, uint32_t len = 240) {
 #define DRUMKIT_METAL   4              /* a clicky tight kick, low toms, squashed, the cymbals back a little */
 #define DRUMKIT_LOFI    5              /* crushed and boxy, dark cymbals: a sampled-from-vinyl feel */
 #define DRUMKIT_HALOGEN 6              /* Halogen's: tonal cymbals, no sympathy */
+#define DRUMKIT_VINTAGE 7              /* the '60s: dead toms, a ringing snare, small dark cymbals, tape */
 void drumkit_preset(drumkit *k, int preset) {
     k->kick_tune = 0; k->snare_tune = 0; k->tom_tune = 0; k->wires = 1;
     k->cymbal_model = CYMBALS_NATURAL; k->sympathy = 1;
     k->kick_db = 0; k->snare_db = 0; k->tom_db = 0; k->cymbal_db = 0;
     k->room_db = 0; k->crush_db = 0; k->glue = 1;
-    if (preset == DRUMKIT_ROCK) { k->kick_tune = -1; k->tom_tune = -2; k->room_db = 4; k->crush_db = 2; k->glue = 1.3; k->tom_db = 1; }
-    else if (preset == DRUMKIT_JAZZ) { k->kick_tune = 7; k->tom_tune = 5; k->snare_tune = 3; k->wires = 0.7; k->crush_db = -100; k->room_db = 4; k->glue = 0.4; k->kick_db = -3; k->cymbal_db = 1; }
-    else if (preset == DRUMKIT_FUNK) { k->snare_tune = 4; k->wires = 0.8; k->room_db = -6; k->crush_db = -3; k->glue = 1.2; k->snare_db = 1; }
-    else if (preset == DRUMKIT_METAL) { k->kick_tune = 2; k->tom_tune = -3; k->snare_tune = -1; k->room_db = -4; k->crush_db = 2; k->glue = 1.6; k->cymbal_db = -2; k->kick_db = 1; }
-    else if (preset == DRUMKIT_LOFI) { k->crush_db = 8; k->room_db = -6; k->glue = 1.5; k->cymbal_db = -4; k->wires = 1.3; }
-    else if (preset == DRUMKIT_HALOGEN) { k->cymbal_model = CYMBALS_CLASSIC; k->sympathy = 0; }
+    k->kick_decay = 1; k->kick_click = 1; k->snare_ring = 1; k->tom_decay = 1; k->cym_bright = 1; k->cym_size = 1;
+    k->drive = 0; k->tilt_db = 0; k->lofi = false;
+    if (preset == DRUMKIT_ROCK) {          /* big: a booming kick, deep singing toms, big crashes, a loud room */
+        k->kick_tune = -2; k->kick_decay = 1.35; k->kick_click = 1.3; k->tom_tune = -3; k->tom_decay = 1.5; k->tom_db = 2;
+        k->snare_ring = 1.4; k->cym_size = 1.4; k->room_db = 6; k->crush_db = 1; k->glue = 1.4; k->drive = 0.35;
+    } else if (preset == DRUMKIT_JAZZ) {   /* a bop kit: small, tuned high, open; a big dark washy ride; barely compressed */
+        k->kick_tune = 9; k->kick_decay = 0.75; k->kick_click = 0.4; k->kick_db = -4; k->tom_tune = 7; k->tom_decay = 1.6;
+        k->snare_tune = 4; k->snare_ring = 1.6; k->wires = 0.6; k->cym_bright = 0.75; k->cym_size = 1.6; k->cymbal_db = 3;
+        k->crush_db = -100; k->room_db = 4; k->glue = 0.3; k->tilt_db = -1.5;
+    } else if (preset == DRUMKIT_FUNK) {   /* dead and tight: a pillowed kick, a high cracking snare, small crashes, dry */
+        k->kick_tune = 2; k->kick_decay = 0.45; k->kick_click = 1.3; k->snare_tune = 6; k->snare_ring = 0.55; k->wires = 0.85; k->snare_db = 1.5;
+        k->tom_tune = 3; k->tom_decay = 0.6; k->cym_size = 0.65; k->cym_bright = 1.1;
+        k->room_db = -10; k->crush_db = -2; k->glue = 1.3; k->tilt_db = 1;
+    } else if (preset == DRUMKIT_METAL) {  /* a clicky, tight, triggered-sounding kick, low toms, squashed, bright */
+        k->kick_tune = 4; k->kick_decay = 0.55; k->kick_click = 2.6; k->kick_db = 1.5; k->tom_tune = -4; k->tom_decay = 0.85;
+        k->snare_tune = -1; k->snare_ring = 0.9; k->cym_bright = 1.2; k->cymbal_db = -2;
+        k->room_db = -5; k->crush_db = 3; k->glue = 1.8; k->drive = 0.25; k->tilt_db = 1.5;
+    } else if (preset == DRUMKIT_LOFI) {   /* crushed, boxy, dark: a beat sampled off a record */
+        k->kick_tune = -2; k->kick_decay = 0.8; k->kick_click = 0.5; k->snare_ring = 0.8; k->wires = 1.3;
+        k->cym_bright = 0.6; k->cym_size = 0.8; k->cymbal_db = -3;
+        k->crush_db = 6; k->room_db = -6; k->glue = 1.6; k->lofi = true;
+    } else if (preset == DRUMKIT_VINTAGE) { /* the '60s: dead toms, a ringing snare, small dark cymbals, a room, tape */
+        k->kick_tune = 1; k->kick_decay = 0.6; k->kick_click = 0.6; k->tom_decay = 0.5; k->tom_tune = 2;
+        k->snare_ring = 1.5; k->wires = 1.2; k->cym_bright = 0.7; k->cym_size = 0.75;
+        k->crush_db = -100; k->room_db = 5; k->glue = 0.8; k->drive = 0.5; k->tilt_db = -2.5;
+    } else if (preset == DRUMKIT_HALOGEN) { k->cymbal_model = CYMBALS_CLASSIC; k->sympathy = 0; }
 }
 
 /* the hi-hat, open as much as you like: 0 closed .. 1 open (a half-open
@@ -536,6 +576,9 @@ void dr_tune_from(drumkit *k) {
     DR_TUNE.snare = exp2(k->snare_tune / 12);
     DR_TUNE.toms = exp2(k->tom_tune / 12);
     DR_TUNE.wires = k->wires;
+    DR_TUNE.kick_decay = k->kick_decay; DR_TUNE.kick_click = k->kick_click;
+    DR_TUNE.snare_ring = k->snare_ring; DR_TUNE.tom_decay = k->tom_decay;
+    DR_TUNE.cym_bright = k->cym_bright; DR_TUNE.cym_size = k->cym_size;
 }
 
 #define STEM_KICK    0
@@ -577,6 +620,9 @@ sound drums_mix(drumkit *dk) {
         out = mix(out, sound_gain(crushed, -13 + dk->crush_db));
     }
     if (dk->room_db > -90) out = mix(out, sound_gain(fx_reverb(kit, 0.22, 0.5, 0.6, 1), -14 + dk->room_db));
+    if (dk->drive > 0) out = fx_drive(out, 12 * dk->drive, 0.5, 0.5 * dk->drive);
+    if (dk->tilt_db != 0) out = fx_eq(out, EQ_HIGHSHELF, 4000, dk->tilt_db, 0.7);
+    if (dk->lofi) out = fx_eq(fx_eq(fx_drive(out, 10, 0.3, 0.6), EQ_HIGHPASS, 110, 0, 0.7), EQ_LOWPASS, 5200, 0, 0.9);
     return out;
 }
 
@@ -863,7 +909,7 @@ void drum_stop(drumkit *k, uint32_t at, float e = 0.8) {
 }
 
 /* a crash on the downbeat (it rings `len`, then the hand grabs it) */
-void drum_crash(drumkit *k, uint32_t at, float e = 0.8, uint32_t len = 2 * 960) {
+void drum_crash(drumkit *k, uint32_t at, float e = 0.8, uint32_t len = 4 * 960) {
     dr_hit(k, at, 0, DRUM_CRASH, dr_vel(116, e), len);
     dr_hit(k, at, 0, DRUM_KICK, dr_vel(112, e));
 }

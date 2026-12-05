@@ -62,10 +62,11 @@ sound cymbals_ab(void) { //viz
 }
 
 /* the hi-hat opening a step at a time (eighths, closed to open), the foot
- * swelling it open, then each cymbal on its own */
+ * swelling it open, then each cymbal on its own, a beat of silence between:
+ * ride (8 strokes), the ride's bell (8), crash, second crash, splash, china */
 sound hats_and_cymbals(void) { //viz
     tempo(100bpm);
-    drumkit k = drumkit_new(40 * 4b);
+    drumkit k = drumkit_new(46 * 4b);
     uint32_t at = 0;
     for (int step = 0; step <= 8; step++)
         for (int i = 0; i < 8; i++) hat(&k, at + (uint32_t)(step * 8 + i) * 480, step / 8.0, 90, 400);
@@ -77,19 +78,20 @@ sound hats_and_cymbals(void) { //viz
     for (int i = 0; i < 6; i++) {
         if (c[i] == DRUM_RIDE || c[i] == DRUM_BELL) for (int j = 0; j < 8; j++) strike(&k, at + (uint32_t)j * 480, c[i], j % 2 ? 80 : 100);
         else { strike(&k, at, DRUM_KICK, 100); strike(&k, at, c[i], 115, 3 * 960); }
-        at += 4 * 960;
+        at += 5 * 960;
     }
     return drums_mix(&k);
 }
 
-/* the same groove on each kit: studio, rock, jazz, funk, metal, lo-fi */
+/* the same groove on each kit: studio, rock, jazz, funk, metal, lo-fi, vintage */
 sound kits(void) { //viz
     tempo(104bpm);
     uint32_t bar = groove_bar(GROOVE_ROCK);
     sound out = sound_silence(0);
-    for (int p = DRUMKIT_STUDIO; p <= DRUMKIT_LOFI; p++) {
+    const int kit[7] = { DRUMKIT_STUDIO, DRUMKIT_ROCK, DRUMKIT_JAZZ, DRUMKIT_FUNK, DRUMKIT_METAL, DRUMKIT_LOFI, DRUMKIT_VINTAGE };
+    for (int i = 0; i < 7; i++) {
         drumkit k = drumkit_new(4 * bar);
-        drumkit_preset(&k, p);
+        drumkit_preset(&k, kit[i]);
         drum_section(&k, 0, 3, GROOVE_ROCK, 0.55, 0.85);
         out = then(out, drums_mix(&k));
     }

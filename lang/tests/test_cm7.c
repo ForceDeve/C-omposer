@@ -1139,7 +1139,7 @@ static void test_drum_kit(void)
         "    const int p[8] = { DRUM_SPLASH, DRUM_CHINA, DRUM_CRASH2, DRUM_SWELL, DRUM_HALF, DRUM_CRASH, DRUM_RIDE, DRUM_BELL };\n"
         "    for (int i = 0; i < 8; i++) strike(&k, i * 1920, p[i], 120, 1500); for (int i = 0; i < 10; i++) hat(&k, 960 * i + 480, i / 9.0, 90, 400); return drums_mix(&k); }\n"
         "sound presets(void) { tempo(120bpm); drumkit k = drumkit_new(8 * 4b * 8); uint32_t at = 0;\n"
-        "    for (int p = DRUMKIT_STUDIO; p <= DRUMKIT_HALOGEN; p++) { drumkit_preset(&k, p); at = drum_section(&k, at, 1, GROOVE_ROCK, 0.9, 0.9, END_FILL); }\n"
+        "    for (int p = DRUMKIT_STUDIO; p <= DRUMKIT_VINTAGE; p++) { drumkit_preset(&k, p); at = drum_section(&k, at, 1, GROOVE_ROCK, 0.9, 0.9, END_FILL); }\n"
         "    return drums_mix(&k); }\n";
     cm7_program *p = cm7_compile(src, "kit.cm7");
     CHECK(cm7_ok(p), "kit program: %s", cm7_errors(p));
