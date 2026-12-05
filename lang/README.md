@@ -125,7 +125,7 @@ Each string is a string, not a pitch. `gauge(&g, GAUGE_ELECTRIC_10)` (also `_9`,
 - The kit's feel: `k.loose` (1 human, 0.5 tight, 2 sloppy), `k.swing` (0 straight .. 1 the off sixteenths a triplet late) and `k.seed` (another take: other ghost notes and fills; the same seed always plays the same).
 
 **The kit's controls** (also `<drums>`):
-- **Cymbals:** `k.cymbal_model` is `CYMBALS_NATURAL` (the default) or `CYMBALS_CLASSIC`. Natural cymbals are shaped noise: they bloom, shimmer, and lose their highs first, with a few loose modes for colour. Classic cymbals are tonal (Halogen's), and can sound like a triangle.
+- **Cymbals:** `k.cymbal_model` is `CYMBALS_NATURAL` (the default) or `CYMBALS_CHIME`. Natural cymbals are shaped noise: they bloom, shimmer, and lose their highs first, with a few loose modes for colour. Chime cymbals are ringing pitched tones, like a triangle or a bell tree: an effect, not a real cymbal.
 - **More pieces:**
   - `DRUM_SPLASH`, `DRUM_CHINA`, `DRUM_CRASH2`;
   - `hat(&k, at, openness, vel, len)` for any openness 0..1 (a half-open hat sizzles as its plates clash, and the foot closes it at the note's end with a "chick");
@@ -138,10 +138,10 @@ Each string is a string, not a pitch. `gauge(&g, GAUGE_ELECTRIC_10)` (also `_9`,
 - **Stems:** `drums_stem(&k, STEM_KICK / SNARE / TOMS / CYMBALS)` for your own mix.
 - **Character:** `k.kick_decay`, `k.kick_click`, `k.snare_ring`, `k.tom_decay` (1 stock: 0.5 dead, 1.5 long), and the natural cymbals' `k.cym_bright`, `k.cym_size`.
 - **Bus colour:** `k.drive` (tape/console saturation 0..1), `k.tilt_db` (a high shelf), `k.lofi` (band-limited and crunchy).
-- **Presets:** `drumkit_preset(&k, DRUMKIT_STUDIO / ROCK / JAZZ / FUNK / METAL / LOFI / VINTAGE / HALOGEN)`. Each changes the drums themselves, not just the mix: a booming rock kit, a small high-tuned jazz kit with a dark ride, a dead funk kit, a clicky metal kick, a '60s kit on tape.
+- **Presets:** `drumkit_preset(&k, ...)`: six normal kits, `DRUMKIT_STUDIO / POP / ROCK / JAZZ / FUNK / METAL`, and three coloured ones, `DRUMKIT_VINTAGE / LOFI / CHIME`. Each changes the drums themselves, not just the mix: a clean tight pop kit, a booming rock kit, a small high-tuned jazz kit with a dark ride, a dead funk kit, a clicky metal kick, a '60s kit on tape. A preset only sets the kit's fields, so tune any of them after it.
 - **Sympathy:** `k.sympathy` (1 by default, 0 off). The kit rings along: a kick or a tom stirs the snare's wires, and a kick or a hard snare hit makes the rack tom hum. It sits about 22–25 dB under the drum itself, and costs about 4% render time.
 
-`demo/drummer.cm7` plays each groove rising from 0.2 to 1, a song's arc as sections, the same arc from an energy curve, the cymbals A/B (classic, natural), every hat opening and cymbal, each kit preset, and sympathy A/B.
+`demo/drummer.cm7` plays each groove rising from 0.2 to 1, a song's arc as sections, the same arc from an energy curve, the cymbals A/B (chime, natural), every hat opening and cymbal, each kit preset, and sympathy A/B.
 
 The acoustic and the classical ring as long as a real guitar: measured against a recording of a steel-string's open strings (Wikimedia Commons, CC BY-SA), whose notes hold about 7 s and whose G holds as long as its low E. They used to die in about 2 s, the treble fastest, and a pluck that dies that fast is a harpsichord's "plink". The banjo is heard through its head (its honk around 500 Hz-1 kHz) more than straight off the strings, and the head takes the pluck's energy faster; measured against a recorded banjo, it was 8-12 dB too bright above 2 kHz. `fingerpick()` and `roll()` play with a hand: the thumb a little heavier and a hair early, the ring finger the weakest and a hair late, the first note and the beats leaning and the off-beats lighter, and the hand's intensity swelling and ebbing slowly over the bars.
 

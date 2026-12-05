@@ -1117,9 +1117,9 @@ static void test_drum_kit(void)
         "#include <drums>\n"
         "sound cym(int model, int piece, float beats) { tempo(60bpm); drumkit k = drumkit_new(4b); k.machine = true; k.cymbal_model = model;\n"
         "    strike(&k, 0, piece, 100, (uint32_t)(beats * 960)); return drums_stem(&k, STEM_CYMBALS); }\n"
-        "sound hat_classic(void) { return cym(CYMBALS_CLASSIC, DRUM_HAT, 0.25); }\n"
+        "sound hat_chime(void) { return cym(CYMBALS_CHIME, DRUM_HAT, 0.25); }\n"
         "sound hat_natural(void) { return cym(CYMBALS_NATURAL, DRUM_HAT, 0.25); }\n"
-        "sound ride_classic(void) { return cym(CYMBALS_CLASSIC, DRUM_RIDE, 1); }\n"
+        "sound ride_chime(void) { return cym(CYMBALS_CHIME, DRUM_RIDE, 1); }\n"
         "sound ride_natural(void) { return cym(CYMBALS_NATURAL, DRUM_RIDE, 1); }\n"
         "sound hatk(float o) { tempo(60bpm); drumkit k = drumkit_new(4b); k.machine = true; hat(&k, 0, o, 100, 1920); return drums_stem(&k, STEM_CYMBALS); }\n"
         "sound h_closed(void) { return hatk(0); }\n"
@@ -1139,21 +1139,21 @@ static void test_drum_kit(void)
         "    const int p[8] = { DRUM_SPLASH, DRUM_CHINA, DRUM_CRASH2, DRUM_SWELL, DRUM_HALF, DRUM_CRASH, DRUM_RIDE, DRUM_BELL };\n"
         "    for (int i = 0; i < 8; i++) strike(&k, i * 1920, p[i], 120, 1500); for (int i = 0; i < 10; i++) hat(&k, 960 * i + 480, i / 9.0, 90, 400); return drums_mix(&k); }\n"
         "sound presets(void) { tempo(120bpm); drumkit k = drumkit_new(8 * 4b * 8); uint32_t at = 0;\n"
-        "    for (int p = DRUMKIT_STUDIO; p <= DRUMKIT_VINTAGE; p++) { drumkit_preset(&k, p); at = drum_section(&k, at, 1, GROOVE_ROCK, 0.9, 0.9, END_FILL); }\n"
+        "    for (int p = DRUMKIT_STUDIO; p <= DRUMKIT_POP; p++) { drumkit_preset(&k, p); at = drum_section(&k, at, 1, GROOVE_ROCK, 0.9, 0.9, END_FILL); }\n"
         "    return drums_mix(&k); }\n";
     cm7_program *p = cm7_compile(src, "kit.cm7");
     CHECK(cm7_ok(p), "kit program: %s", cm7_errors(p));
     if (!cm7_ok(p)) { cm7_free(p); return; }
     uint32_t R = audio.rate;
     sound a, b, c;
-    if (cm7_render(p, "hat_classic", &a) && cm7_render(p, "hat_natural", &b)) {
+    if (cm7_render(p, "hat_chime", &a) && cm7_render(p, "hat_natural", &b)) {
         double pa = peakiness_db(&a, 0, R / 16, 4000, 12000), pb = peakiness_db(&b, 0, R / 16, 4000, 12000);
-        CHECK(pb < 20 && pa > pb + 10, "the natural hat is a hiss, the classic one rings tones: %.0f dB vs %.0f dB peak over median", pb, pa);
+        CHECK(pb < 20 && pa > pb + 10, "the natural hat is a hiss, the chime one rings tones: %.0f dB vs %.0f dB peak over median", pb, pa);
         sound_free(&a); sound_free(&b);
     } else CHECK(0, "render hats: %s", cm7_last_error(p));
-    if (cm7_render(p, "ride_classic", &a) && cm7_render(p, "ride_natural", &b)) {
+    if (cm7_render(p, "ride_chime", &a) && cm7_render(p, "ride_natural", &b)) {
         double pa = peakiness_db(&a, R / 10, R / 8, 3000, 12000), pb = peakiness_db(&b, R / 10, R / 8, 3000, 12000);
-        CHECK(pb < pa - 10, "the natural ride washes, the classic one rings: %.0f vs %.0f dB", pb, pa);
+        CHECK(pb < pa - 10, "the natural ride washes, the chime one rings: %.0f vs %.0f dB", pb, pa);
         sound_free(&a); sound_free(&b);
     } else CHECK(0, "render rides: %s", cm7_last_error(p));
     if (cm7_render(p, "h_closed", &a) && cm7_render(p, "h_half", &b) && cm7_render(p, "h_open", &c)) {

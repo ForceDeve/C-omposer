@@ -49,12 +49,12 @@ sound follow(void) { //viz
     return drums_mix(&k);
 }
 
-/* A/B: 4 bars on the classic (tonal) cymbals, then the same 4 on the natural ones */
+/* A/B: 4 bars on the chime cymbals (ringing tones), then the same 4 on the natural ones */
 sound cymbals_ab(void) { //viz
     tempo(112bpm);
     uint32_t bar = groove_bar(GROOVE_ROCK);
     drumkit a = drumkit_new(5 * bar);
-    a.cymbal_model = CYMBALS_CLASSIC;
+    a.cymbal_model = CYMBALS_CHIME;
     drum_section(&a, 0, 4, GROOVE_ROCK, 0.6, 0.9);
     drumkit b = drumkit_new(5 * bar);
     drum_section(&b, 0, 4, GROOVE_ROCK, 0.6, 0.9);
@@ -83,13 +83,14 @@ sound hats_and_cymbals(void) { //viz
     return drums_mix(&k);
 }
 
-/* the same groove on each kit: studio, rock, jazz, funk, metal, lo-fi, vintage */
+/* the same groove on each kit: the normal ones (studio, pop, rock, jazz, funk, metal), then
+ * the coloured ones (vintage, lo-fi, chime) */
 sound kits(void) { //viz
     tempo(104bpm);
     uint32_t bar = groove_bar(GROOVE_ROCK);
     sound out = sound_silence(0);
-    const int kit[7] = { DRUMKIT_STUDIO, DRUMKIT_ROCK, DRUMKIT_JAZZ, DRUMKIT_FUNK, DRUMKIT_METAL, DRUMKIT_LOFI, DRUMKIT_VINTAGE };
-    for (int i = 0; i < 7; i++) {
+    const int kit[9] = { DRUMKIT_STUDIO, DRUMKIT_POP, DRUMKIT_ROCK, DRUMKIT_JAZZ, DRUMKIT_FUNK, DRUMKIT_METAL, DRUMKIT_VINTAGE, DRUMKIT_LOFI, DRUMKIT_CHIME };
+    for (int i = 0; i < 9; i++) {
         drumkit k = drumkit_new(4 * bar);
         drumkit_preset(&k, kit[i]);
         drum_section(&k, 0, 3, GROOVE_ROCK, 0.55, 0.85);
