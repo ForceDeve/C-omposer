@@ -1,0 +1,101 @@
+/*
+ * vocals.cm7 — the singers of <vocals>, each on its own.
+ *
+ *   ▶ gregorian    a schola of men: "Kyrie eleison", in D dorian, in a stone church
+ *   ▶ choir        a mixed choir, four parts, on "a" and "o"
+ *   ▶ hum          humming: a tune over a hummed chord
+ *   ▶ tibetan      monks: a deep drone with the undertone, vowels turning slowly
+ *   ▶ overtone     the same drone, the 8th, 10th and 12th harmonics whistling above it
+ *   ▶ solo         one singer, a line on the words "a-ve ma-ri-a"
+ *
+ * (The melodies are new; the texts are the old Latin ones.)
+ */
+#include <vocals>
+
+sound gregorian(void) { //viz
+    tempo(76bpm);
+    vocals c = vocals_new(VOCALS_GREGORIAN, 40b);
+    /* free rhythm, written as beats; a phrase's last note held */
+    note k1[7] = { D3, F3, G3, A3, A3, G3, A3 };
+    sing_words(&c, 0, k1, 7, 1b, "ky-ri-e e-le-i-son");
+    sing(&c, 7b, 3b, A3, 84, "on");
+    note k2[8] = { A3, C4, A3, G3, F3, G3, E3, D3 };
+    sing_words(&c, 11b, k2, 8, 1b, "ky-ri-e _ e-le-i-son");
+    sing(&c, 19b, 4b, D3, 80, "on");
+    note k3[9] = { D3, E3, F3, G3, A3, G3, F3, E3, D3 };
+    sing_words(&c, 24b, k3, 9, 1b, "ky-ri-e e-le-i-son _ _");
+    sing(&c, 33b, 5b, D3, 78, "o-n");
+    return vocals_mix(&c);
+}
+
+sound choir(void) { //viz
+    tempo(66bpm);
+    vocals c = vocals_new(VOCALS_CHOIR, 26b);
+    /* D major: I vi IV V, I IV V I, a bar each (bass, tenor, alto, soprano) */
+    note ch[8][4] = {
+        { D3, A3, F#4, D5 }, { B2, B3, F#4, D5 }, { G2, B3, G4, D5 }, { A2, A3, E4, C#5 },
+        { D3, A3, F#4, A4 }, { G2, B3, G4, B4 }, { A2, C#4, E4, A4 }, { D3, A3, F#4, D5 },
+    };
+    const string vow[8] = { "a", "a", "o", "o-a", "a", "o", "a", "a-o" };
+    for (int b = 0; b < 8; b++)
+        for (int v = 0; v < 4; v++)
+            sing(&c, (uint32_t)b * 3b, b == 7 ? 4b : 3b, ch[b][v], v == 3 ? 92 : 82, vow[b]);
+    return vocals_mix(&c);
+}
+
+sound hum(void) { //viz
+    tempo(72bpm);
+    vocals pad = vocals_new(VOCALS_HUM, 26b);
+    pad.level_db = -7;
+    note chords[4][3] = { { F3, A3, C4 }, { D3, F3, A3 }, { A#2, D3, F3 }, { C3, E3, G3 } };
+    for (int b = 0; b < 6; b++)
+        for (int v = 0; v < 3; v++) sing(&pad, (uint32_t)b * 4b, 4b, chords[b % 4][v], 70, "m");
+    vocals tune = vocals_new(VOCALS_HUM, 26b);
+    tune.singers = 1; tune.vibrato = 0.12; tune.width = 0;
+    note mel[16] = { C4, A3, C4, D4, C4, A3, G3, F3, A3, C4, F4, E4, D4, C4, A3, G3 };
+    const float len[16] = { 1, 1, 1, 1, 2, 1, 1, 0, 1, 1, 1, 1, 2, 1, 1, 0 };
+    uint32_t at = 0;
+    for (int i = 0; i < 16; i++) {
+        float l = len[i] > 0 ? len[i] : 4;
+        sing(&tune, at, (uint32_t)(l * 960), mel[i], 80, "m");
+        at += (uint32_t)(l * 960);
+    }
+    return mix(vocals_mix(&pad), vocals_mix(&tune));
+}
+
+sound tibetan(void) { //viz
+    tempo(60bpm);
+    vocals c = vocals_new(VOCALS_TIBETAN, 30b);
+    sing(&c, 0, 8b, G2, 92, "o-a-o");
+    sing(&c, 8b, 8b, G2, 96, "u-o-a");
+    sing(&c, 16b, 4b, F2, 92, "a-o");
+    sing(&c, 20b, 8b, G2, 90, "o-u-m");
+    return vocals_mix(&c);
+}
+
+sound overtone(void) { //viz
+    tempo(60bpm);
+    sound out = sound_silence(0);
+    const float h[3] = { 8, 10, 12 };
+    for (int i = 0; i < 3; i++) {
+        vocals c = vocals_new(VOCALS_TIBETAN, 9b);
+        c.singers = 1; c.overtone = h[i]; c.width = 0;
+        sing(&c, 0, 7b, G2, 92, "o-u");
+        out = then(out, vocals_mix(&c));
+    }
+    return out;
+}
+
+sound solo(void) { //viz
+    tempo(70bpm);
+    vocals c = vocals_new(VOCALS_SOLO, 20b);
+    note line[8] = { G3, A3, B3, D4, C4, B3, A3, G3 };
+    sing_words(&c, 0, line, 8, 1b, "a-ve ma-ri-a _ _ _");
+    sing(&c, 8b, 4b, A3, 84, "a");
+    note line2[6] = { B3, C4, D4, E4, D4, B3 };
+    sing_words(&c, 12b, line2, 6, 1b, "gra-ti-a ple-na _");
+    sing(&c, 18b, 2b, G3, 80, "a");
+    return vocals_mix(&c);
+}
+
+sound main(void) { return then(then(gregorian(), choir()), then(hum(), tibetan())); }

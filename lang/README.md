@@ -160,6 +160,26 @@ What a real guitar does by itself:
 
 An electric hears the string where its pickups sit, through the coil. Measured: every kind in tune within 2 cents; a bend from C4 lands on D4 within 3 cents; the bridge pickup hears the 4th harmonic 10+ dB more than the neck. A guitar's sound is as long as `finish(&g, at, ring)` says (`at`); what still rings is a tail, under whatever plays next (`sound_until(s, ticks)` does this for any sound). Fast because everything that doesn't change is worked out once per note, pitch moves are followed every 16 samples, and the body, sympathy and coil run once on the whole guitar: `demo/guitars.cm7` (82 s of music) renders in 24 s on 2 threads, the same bits on any number of threads, and every piece starts playing within 250 ms. `sympathy_ab`, `buzz` and `fingerpicking_low` in the demo play each effect and then without it.
 
+### `<vocals>`: singing, vowels only
+
+```c
+#include <vocals>
+vocals c = vocals_new(VOCALS_GREGORIAN, 16b);
+note line[7] = { D3, F3, G3, A3, A3, G3, A3 };
+sing_words(&c, 0, line, 7, 1b, "ky-ri-e e-le-i-son");   /* the vowels of the words, one syllable a note */
+sing(&c, 7b, 3b, A3, 84, "on");                          /* a note: o, closing to a hummed n */
+play(vocals_mix(&c));                                    /* the singers, in their room */
+```
+
+- **Styles:** `VOCALS_GREGORIAN` (a schola of men, nearly straight, a stone church), `VOCALS_CHOIR` (four parts: each note goes to bass, tenor, alto or soprano by its pitch), `VOCALS_HUM`, `VOCALS_TIBETAN` (deep monks; `c.sub` the undertone an octave down, `c.overtone = 10` a harmonic whistling above it), `VOCALS_SOLO`.
+- **Vowels:** `a e i o u @` (the "uh" of "sofa") and the hums `m n`. A string glides through them across the note (`"o-a"`); an `m`/`n` before the vowel hums in, after it hums out. `sing_words` keeps only the vowels of the syllables, and `_` holds the vowel before over another note.
+- **Everything is a field** you can set after the style: `voice` (`SINGERS_AUTO / MEN / WOMEN`, or one `SINGER_BASS … SINGER_SOPRANO`), `singers` (1–8 a note), `detune`, `spread` (ms), `drift`, `vibrato` (semitones), `vib_rate`, `vib_delay`, `scoop`, `glide`, `breath`, `bright`, `size`, `morph` (vowels change quickly or glide over the whole note), `attack`, `release`, `width`, `room` (s), `room_db`, `level_db`.
+- **How it works:** a source and a filter, the behaviour rather than a throat. The vocal folds are a band-limited buzz with breath noise. The mouth is five formant resonances in a row, from sung-vowel measurements for each voice type, and the nose is a notch. Most of the realism is in the pitch: a scoop into the note, vibrato that waits and then grows, drift, and a cycle-to-cycle tremble; louder singing is brighter. Notes that touch in a line are slurred.
+- **Sections are cheap:** each singer is only a source, with their own detune, drift, vibrato and late entry, and they share one mouth (two, for left and right). A choir costs little more than a solo: the demo's four-part choir renders 27 s in 2.6 s.
+- **Measured (tests):** an "a" is open (660 Hz) and an "i" is front (1980 Hz); the hum is ≥15 dB darker than an "a"; the undertone sits within 25 dB of the pitch; a 10th-harmonic overtone is within 6 dB of the loudest harmonic and 10 dB over its neighbours.
+
+`demo/vocals.cm7` has each style: `gregorian`, `choir`, `hum`, `tibetan`, `overtone`, `solo`.
+
 ### `humanize()` (always there)
 
 `humanize(part, tightness)` plays a part the way a person would: notes off the grid, louder and softer, longer and shorter. `tightness` 0 is a loose amateur (timing spread ~30 ms), 0.5 a good player (~10 ms), 0.8 a tight session pro (~3 ms), 1 the perfect performer: no note further than one tick (1/960 beat, half a millisecond at 120 bpm, the finest time a part has) or one velocity step from where it was written. Most of the error is a drift shared by neighbouring notes at every time scale (1/f, as measured in human players: Hennig et al. 2011), the rest each note's own; chords drift together. Deterministic: the same part humanizes the same way each render (`seed` picks another way; by default each part gets its own). Works on anything made of a part: `synth(p, humanize(notes, 0.8))`, `drum_machine(KIT_808, humanize(beat, 0.7))`. A guitar: `humanize(&g, 0.8)` before playing it (it replaces `loose_ms`). `demo/paper_angels.cm7` has the same intro and heavy part played perfectly (`intro_robot`) and by people (`intro_human`).

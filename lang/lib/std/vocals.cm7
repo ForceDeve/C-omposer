@@ -1,0 +1,582 @@
+/*
+ * <vocals> — singing voices: vowels, no consonants.
+ *
+ *   #include <vocals>
+ *
+ *   vocals c = vocals_new(VOCALS_CHOIR, 8bars);
+ *   sing(&c, 0, 2b, C3, 90, "a");            a note on a vowel
+ *   sing(&c, 2b, 2b, G3, 90, "o-a");         vowels glide across the note
+ *   note line[4] = { D3, F3, G3, A3 };
+ *   sing_words(&c, 4b, line, 4, 1b, "al-le-lu-ia");   the vowels of the words
+ *   play(vocals_mix(&c));
+ *
+ * The styles (each only a starting point: every field below can be changed):
+ *   VOCALS_GREGORIAN  a schola of men in unison, sung almost straight, in a stone church
+ *   VOCALS_CHOIR      a mixed choir: each note sung by a section, bass to soprano by its pitch
+ *   VOCALS_HUM        closed-mouth humming ("mmm")
+ *   VOCALS_TIBETAN    a few monks, very deep: an undertone an octave down (sub), an
+ *                     overtone that can whistle above it (overtone: which harmonic)
+ *   VOCALS_SOLO       one plain singer
+ *
+ * Vowels: a e i o u, @ (the "uh" of "sofa"), and the hums m n. A string of
+ * them is sung across the note ("o-a": o, then a); an m or n before the first
+ * vowel is a short hum in, after the last a hum out ("am": a, closing to m).
+ * sing_words takes syllables ("glo-ri-a in ex-cel-sis") and sings their
+ * vowels, keeping a syllable's m and n.
+ *
+ * How it is made (a source-filter singer: the behaviour that matters, not a
+ * throat): the vocal folds are a buzz (a band-limited sawtooth, its closing
+ * edge the click that excites the voice), breath noise louder while they
+ * are open, the mouth five vowel resonances in a row (the formants: their
+ * frequencies and widths, measured from sung vowels, for bass, tenor, alto
+ * and soprano), a nose a notch. What keeps it from sounding like a machine
+ * is the pitch: a scoop up into the note, vibrato that waits and grows, a
+ * slow drift, a tremble from cycle to cycle, louder singing brighter. A
+ * section is several singers, each its own detune, drift, vibrato and late
+ * start, through one shared mouth (the vowel is the same, and that is where
+ * the cost is): a choir costs little more than a solo.
+ */
+
+#pragma private vc_ VC_
+
+#define VC_PI 3.14159265358979
+#define VC_N 8                       /* the most singers on one note */
+#define VC_MAX 2048                  /* the most notes in a vocals */
+#define VC_NF 5                      /* formants */
+
+/* the styles */
+#define VOCALS_GREGORIAN 0
+#define VOCALS_CHOIR     1
+#define VOCALS_HUM       2
+#define VOCALS_TIBETAN   3
+#define VOCALS_SOLO      4
+
+/* who sings a note (vocals.voice) */
+#define SINGERS_AUTO   (-1)          /* by its pitch: bass, tenor, alto, soprano */
+#define SINGERS_MEN    (-2)          /* by its pitch: bass or tenor */
+#define SINGERS_WOMEN  (-3)          /* by its pitch: alto or soprano */
+#define SINGER_BASS     0
+#define SINGER_TENOR    1
+#define SINGER_ALTO     2
+#define SINGER_SOPRANO  3
+
+/* the vowels */
+#define VC_A 0
+#define VC_E 1
+#define VC_I 2
+#define VC_O 3
+#define VC_U 4
+#define VC_SCHWA 5
+#define VC_M 6
+#define VC_NN 7
+
+/* Formants of sung vowels: F1..F5 (Hz), then their bandwidths (Hz), per
+ * singer (bass, tenor, alto, soprano) and vowel (a e i o u @ m n). The
+ * vowels a..u are the classic measurements of sung vowels (as tabulated in
+ * the Csound manual's formant table); @ is the neutral tube; m and n are the
+ * nasal murmur (the mouth closed: one strong low resonance, the rest weak
+ * and wide), with a notch for the nose (vc_zero). */
+const float vc_form[320] = {
+    /* bass */
+    600, 1040, 2250, 2450, 2750,   60,  70, 110, 120, 130,
+    400, 1620, 2400, 2800, 3100,   40,  80, 100, 120, 120,
+    250, 1750, 2600, 3050, 3340,   60,  90, 100, 120, 120,
+    400,  750, 2400, 2600, 2900,   40,  80, 100, 120, 120,
+    350,  600, 2400, 2675, 2950,   40,  80, 100, 120, 120,
+    500, 1350, 2300, 2700, 3100,   60,  80, 110, 120, 130,
+    270, 1050, 2200, 2700, 3300,   50, 200, 250, 300, 350,
+    270, 1600, 2300, 2800, 3400,   50, 200, 250, 300, 350,
+    /* tenor */
+    650, 1080, 2650, 2900, 3250,   80,  90, 120, 130, 140,
+    400, 1700, 2600, 3200, 3580,   70,  80, 100, 120, 120,
+    290, 1870, 2800, 3250, 3540,   40,  90, 100, 120, 120,
+    400,  800, 2600, 2800, 3000,   40,  80, 100, 120, 120,
+    350,  600, 2700, 2900, 3300,   40,  60, 100, 120, 120,
+    520, 1400, 2500, 3000, 3400,   70,  80, 110, 120, 130,
+    280, 1100, 2300, 2900, 3500,   50, 200, 250, 300, 350,
+    280, 1700, 2400, 3000, 3500,   50, 200, 250, 300, 350,
+    /* alto */
+    800, 1150, 2800, 3500, 4950,   80,  90, 120, 130, 140,
+    400, 1600, 2700, 3300, 4950,   60,  80, 120, 150, 200,
+    350, 1700, 2700, 3700, 4950,   50, 100, 120, 150, 200,
+    450,  800, 2830, 3500, 4950,   70,  80, 100, 130, 135,
+    325,  700, 2530, 3500, 4950,   50,  60, 170, 180, 200,
+    600, 1500, 2800, 3600, 4950,   70,  90, 120, 140, 160,
+    320, 1250, 2600, 3400, 4500,   60, 220, 280, 320, 380,
+    320, 1900, 2700, 3500, 4500,   60, 220, 280, 320, 380,
+    /* soprano */
+    800, 1150, 2900, 3900, 4950,   80,  90, 120, 130, 140,
+    350, 2000, 2800, 3600, 4950,   60, 100, 120, 150, 200,
+    270, 2140, 2950, 3900, 4950,   60,  90, 100, 120, 120,
+    450,  800, 2830, 3800, 4950,   70,  80, 100, 130, 135,
+    325,  700, 2700, 3800, 4950,   50,  60, 170, 180, 200,
+    620, 1550, 2900, 3800, 4950,   70,  90, 120, 140, 160,
+    340, 1300, 2700, 3600, 4600,   60, 220, 280, 320, 380,
+    340, 2000, 2800, 3700, 4600,   60, 220, 280, 320, 380,
+};
+
+/* One note's vowels */
+typedef struct {
+    uint8_t code[6];                 /* the vowels in order */
+    int32_t n;                       /* how many */
+    int32_t lead, tail;              /* code[0] is a hum in, code[n-1] a hum out */
+    int32_t type;                    /* SINGER_BASS .. SINGER_SOPRANO */
+    int32_t legato_in, legato_out;   /* joined to the note before / after (a line, not a chord) */
+} vc_note;
+
+/* What the voice reads (copied in by vocals_mix) */
+typedef struct {
+    int singers;
+    float detune, spread, drift, vibrato, vib_rate, vib_delay, scoop, glide;
+    float breath, bright, size, sub, overtone, morph, attack, release, width, nasal;
+} vc_style;
+vc_style VC;
+vc_note vc_tab[VC_MAX];
+
+typedef struct {
+    part notes;
+    vc_note art[VC_MAX];
+    int count;
+    int style;
+    int voice;                       /* SINGERS_AUTO, _MEN, _WOMEN or one SINGER_ */
+    int singers;                     /* on each note: 1 a soloist .. 8 */
+    float detune;                    /* how far apart the singers are (cents) */
+    float spread;                    /* how far apart they come in (ms) */
+    float drift;                     /* the slow wander of each one's pitch (cents) */
+    float vibrato;                   /* depth (semitones: 0.05 straight, 0.2 a choir, 0.5 an opera singer) */
+    float vib_rate;                  /* Hz */
+    float vib_delay;                 /* s before it comes in (it grows after) */
+    float scoop;                     /* cents below the note a note starts (sliding up into it) */
+    float glide;                     /* s, a slur from one note to the next (in a line) */
+    float breath;                    /* 0 .. 1 */
+    float bright;                    /* 1 stock: 0.6 dark and soft, 1.5 pressed */
+    float size;                      /* the mouth and throat: 1 stock, 0.9 bigger (darker), 1.1 smaller */
+    float sub;                       /* 0..1: an undertone an octave down (the Tibetan monks' voice) */
+    float overtone;                  /* 0 off, or which harmonic sings out above (8, 10, 12: a whistle) */
+    float morph;                     /* 0..1: vowels change quickly (0) or glide across the whole note (1) */
+    float attack, release;           /* s */
+    float width;                     /* 0 mono .. 1 the section across the stereo field */
+    float room;                      /* the reverb's time (s); 0 dry */
+    float room_db;                   /* its level */
+    float level_db;
+} vocals;
+
+/* 0..1 -> -1..1, the same for the same number */
+float vc_hash(uint32_t x) {
+    x ^= x >> 15; x *= 0x2c1b3c6du; x ^= x >> 12; x *= 0x297a2d39u; x ^= x >> 15;
+    return x / 2147483648.0 - 1.0;
+}
+
+void vocals_style(vocals *c, int style) {
+    c->style = style;
+    c->voice = SINGERS_AUTO; c->singers = 5; c->detune = 10; c->spread = 30; c->drift = 6;
+    c->vibrato = 0.18; c->vib_rate = 5.4; c->vib_delay = 0.25; c->scoop = 40; c->glide = 0.07;
+    c->breath = 0.15; c->bright = 1; c->size = 1; c->sub = 0; c->overtone = 0; c->morph = 0.2;
+    c->attack = 0.12; c->release = 0.3; c->width = 0.8; c->room = 2.2; c->room_db = -6; c->level_db = 0;
+    if (style == VOCALS_GREGORIAN) {
+        c->voice = SINGERS_MEN; c->singers = 6; c->detune = 7; c->spread = 25; c->drift = 5;
+        c->vibrato = 0.05; c->vib_rate = 5; c->vib_delay = 0.5; c->scoop = 25; c->glide = 0.09;
+        c->breath = 0.12; c->bright = 0.85; c->attack = 0.1; c->release = 0.35;
+        c->width = 0.6; c->room = 5.5; c->room_db = -3;
+    } else if (style == VOCALS_CHOIR) {
+        c->level_db = -4;                  /* (four parts at once) */
+    } else if (style == VOCALS_HUM) {
+        c->singers = 3; c->detune = 6; c->spread = 40; c->vibrato = 0.08; c->scoop = 20;
+        c->breath = 0.06; c->bright = 0.8; c->attack = 0.18; c->release = 0.3;
+        c->width = 0.5; c->room = 1.4; c->room_db = -10;
+    } else if (style == VOCALS_TIBETAN) {
+        c->voice = SINGER_BASS; c->singers = 3; c->detune = 5; c->spread = 70; c->drift = 9;
+        c->vibrato = 0; c->scoop = 30; c->glide = 0.3; c->breath = 0.1; c->bright = 0.75; c->size = 0.9;
+        c->sub = 0.6; c->morph = 1; c->attack = 0.3; c->release = 0.7;
+        c->width = 0.45; c->room = 4.5; c->room_db = -5;
+    } else if (style == VOCALS_SOLO) {
+        c->singers = 1; c->detune = 0; c->spread = 0; c->vibrato = 0.25; c->width = 0;
+        c->room = 1.6; c->room_db = -10;
+    }
+}
+
+vocals vocals_new(int style, uint32_t length) {
+    vocals c;
+    c.notes = part_new(length);
+    c.count = 0;
+    vocals_style(&c, style);
+    return c;
+}
+
+/* the singer for a pitch */
+int vc_type(vocals *c, int p) {
+    if (c->voice >= 0) return c->voice;
+    if (c->voice == SINGERS_MEN) return p < 55 ? SINGER_BASS : SINGER_TENOR;
+    if (c->voice == SINGERS_WOMEN) return p < 67 ? SINGER_ALTO : SINGER_SOPRANO;
+    return p < 52 ? SINGER_BASS : p < 60 ? SINGER_TENOR : p < 67 ? SINGER_ALTO : SINGER_SOPRANO;
+}
+
+int vc_code(char ch) {
+    if (ch == 'a' || ch == 'A') return VC_A;
+    if (ch == 'e' || ch == 'E') return VC_E;
+    if (ch == 'i' || ch == 'I' || ch == 'y' || ch == 'Y') return VC_I;
+    if (ch == 'o' || ch == 'O') return VC_O;
+    if (ch == 'u' || ch == 'U') return VC_U;
+    if (ch == '@') return VC_SCHWA;
+    if (ch == 'm' || ch == 'M') return VC_M;
+    if (ch == 'n' || ch == 'N') return VC_NN;
+    return -1;
+}
+
+/* a note's vowels from text: vowels in order, and an m/n at either edge */
+vc_note vc_parse(string s, int from, int to, int fallback) {
+    vc_note r;
+    r.n = 0; r.lead = 0; r.tail = 0; r.legato_in = 0; r.legato_out = 0; r.type = 0;
+    for (int i = from; i < to && s[i]; i++) {
+        int k = vc_code(s[i]);
+        if (k < 0 || r.n >= 6) continue;
+        if (r.n > 0 && (int)r.code[r.n - 1] == k) continue;      /* "aa" is one a */
+        r.code[r.n] = (uint8_t)k; r.n++;
+    }
+    /* the hums: kept only at the edges of the vowels (a nasal in the middle of a syllable is dropped) */
+    int m = 0;
+    uint8_t kept[6];
+    for (int i = 0; i < r.n; i++) {
+        bool nasal = (int)r.code[i] >= VC_M;
+        bool vowel_before = false, vowel_after = false;
+        for (int j = 0; j < i; j++) if ((int)r.code[j] < VC_M) vowel_before = true;
+        for (int j = i + 1; j < r.n; j++) if ((int)r.code[j] < VC_M) vowel_after = true;
+        if (nasal && vowel_before && vowel_after) continue;
+        kept[m] = r.code[i]; m++;
+    }
+    r.n = m;
+    for (int i = 0; i < m; i++) r.code[i] = kept[i];
+    if (r.n == 0) { r.code[0] = (uint8_t)fallback; r.n = 1; }
+    if (r.n > 1 && (int)r.code[0] >= VC_M) r.lead = 1;
+    if (r.n > 1 && (int)r.code[r.n - 1] >= VC_M) r.tail = 1;
+    if (r.n == 2 && r.lead && r.tail) r.tail = 0;               /* "mn": hum in, then n */
+    return r;
+}
+
+int vc_default(vocals *c) { return c->style == VOCALS_HUM ? VC_M : VC_A; }
+
+void vc_add(vocals *c, uint32_t at, uint32_t len, note pitch, int vel, vc_note r) {
+    if (c->count >= VC_MAX) return;
+    r.type = vc_type(c, (int)pitch);
+    c->art[c->count] = r;
+    c->count++;
+    part_note(&c->notes, at, len, pitch, (uint8_t)(vel < 1 ? 1 : vel > 127 ? 127 : vel));
+}
+
+/* One note: its vowels ("a", "o-a", "am"; "" the style's own: a, or m humming) */
+void sing(vocals *c, uint32_t at, uint32_t len, note pitch, int vel = 90, string vowels = "") {
+    int n = 0;
+    while (vowels[n]) n++;
+    vc_add(c, at, len, pitch, vel, vc_parse(vowels, 0, n, vc_default(c)));
+}
+
+/* A line of notes, `step` long each, on the vowels of the words: one
+ * syllable a note ("-" or a space between syllables; "_" holds the vowel
+ * before over another note, a melisma). Notes past the last syllable hold
+ * its last vowel. */
+void sing_words(vocals *c, uint32_t at, const note *melody, int n, uint32_t step, string words, int vel = 90) {
+    int pos = 0, len = 0;
+    while (words[len]) len++;
+    int last = vc_default(c);
+    for (int i = 0; i < n; i++) {
+        while (pos < len && (words[pos] == '-' || words[pos] == ' ')) pos++;
+        int start = pos;
+        while (pos < len && words[pos] != '-' && words[pos] != ' ') pos++;
+        vc_note r;
+        if (pos == start || (pos - start == 1 && words[start] == '_')) {
+            vc_note h; h.n = 1; h.code[0] = (uint8_t)last; h.lead = 0; h.tail = 0; h.legato_in = 0; h.legato_out = 0; h.type = 0;
+            r = h;
+        } else {
+            r = vc_parse(words, start, pos, vc_default(c));
+            int k = r.n - 1;
+            while (k > 0 && (int)r.code[k] >= VC_M) k--;
+            last = (int)r.code[k];
+        }
+        vc_add(c, at + (uint32_t)i * step, step, melody[i], vel, r);
+    }
+}
+
+/* the singer's state: each singer's buzz, and the mouth (two of them, left and right) */
+typedef struct {
+    bool init;
+    int n;
+    float ph[VC_N], det[VC_N], drift[VC_N], jit[VC_N], vrate[VC_N], vph[VC_N], delay[VC_N], pl[VC_N], pr[VC_N];
+    float inc[VC_N], amp[VC_N];
+    uint32_t rng;
+    float y1[2 * VC_NF], y2[2 * VC_NF];          /* the formants, mouth b at b * VC_NF */
+    float A[2 * VC_NF], B[2 * VC_NF], C[2 * VC_NF];
+    float zx1[2], zx2[2], oy1[2], oy2[2], ox1[2], ox2[2], tilt[2], nhp;
+    float zA, zB, zC, nasal;
+    float oA, oB, oC, ot;
+    float tk, nk;
+    int ctr;
+} vc_st;
+
+uint32_t vc_xs(uint32_t x) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x; }
+float vc_u(uint32_t x) { return x / 2147483648.0 - 1.0; }
+
+/* the envelope of a singer, t seconds after they came in */
+float vc_env(float t, float held, float att, float rel) {
+    if (t <= 0) return 0;
+    float a = 1 - exp(-t / att);
+    if (t > held) a *= exp(-(t - held) / rel);
+    return a;
+}
+
+/* a resonance's coefficients (Klatt's: unity gain at DC, as a tube's resonances are) */
+typedef struct { float A, B, C; } vc_c3;
+vc_c3 vc_coef(float f, float bw, float rate) {
+    vc_c3 c;
+    if (f > 0.45 * rate) f = 0.45 * rate;
+    float r = exp(-VC_PI * bw / rate);
+    c.C = -r * r;
+    c.B = 2 * r * cos(2 * VC_PI * f / rate);
+    c.A = 1 - c.B - c.C;
+    return c;
+}
+
+stereo vc_voice(voice v) {
+    keep vc_st st;
+    float rate = v->rate, t = v->t, vel = v->vel, held = v->held;
+    vc_note nt = vc_tab[v->id < VC_MAX ? v->id : 0];
+    int type = nt.type < 0 ? 0 : nt.type > 3 ? 3 : nt.type;
+    if (!st.init) {
+        st.init = true;
+        int n = VC.singers < 1 ? 1 : VC.singers > VC_N ? VC_N : VC.singers;
+        st.n = n;
+        st.rng = v->id * 2654435761u + 977u;
+        for (int i = 0; i < n; i++) {
+            uint32_t h = v->id * 7919u + (uint32_t)i * 104729u;
+            st.ph[i] = 0.5 + 0.5 * vc_hash(h + 1);
+            /* the singers spread evenly in pitch (a section isn't one voice detuned at random) */
+            float d = n > 1 ? (2.0 * i / (n - 1) - 1) : 0;
+            st.det[i] = VC.detune * (0.7 * d + 0.3 * vc_hash(h + 2));
+            st.drift[i] = 0; st.jit[i] = 0;
+            st.vrate[i] = VC.vib_rate * (1 + 0.07 * vc_hash(h + 3));
+            st.vph[i] = VC_PI * (1 + vc_hash(h + 4));
+            st.delay[i] = n > 1 ? 0.001 * VC.spread * (0.5 + 0.5 * vc_hash(h + 5)) : 0;
+            float pan = n > 1 ? VC.width * (2.0 * ((i * 5 + 2) % n) / (n - 1) - 1) : 0;
+            st.pl[i] = sqrt(0.5 * (1 - pan)) / sqrt(n); st.pr[i] = sqrt(0.5 * (1 + pan)) / sqrt(n);
+            st.amp[i] = 0; st.inc[i] = 0;
+        }
+        st.ctr = 0; st.tk = 0.5; st.nk = 0; st.nasal = 0; st.ot = 0; st.nhp = 0;
+        for (int b = 0; b < 2; b++) { st.zx1[b] = 0; st.zx2[b] = 0; st.oy1[b] = 0; st.oy2[b] = 0; st.ox1[b] = 0; st.ox2[b] = 0; st.tilt[b] = 0; }
+        for (int k = 0; k < 2 * VC_NF; k++) { st.y1[k] = 0; st.y2[k] = 0; }
+    }
+    int n = st.n;
+    float att = nt.legato_in ? 0.035 : VC.attack;
+    float rel = nt.legato_out ? 0.05 : VC.release;
+    if (t > held + 7 * rel + 0.001 * VC.spread + 0.05) { v->done = true; return stereo_of(0, 0); }
+    uint32_t rng = st.rng;
+
+    /* control rate: the vowel, the pitches, the levels (every 32 samples) */
+    if (st.ctr <= 0) {
+        st.ctr = 32;
+        float cdt = 32 / rate;
+        float hz = v->hz;
+        /* where in its vowels the note is */
+        float dur = held > 0.02 ? held : 0.02;
+        float tl = nt.lead ? (0.12 < 0.15 * dur ? 0.12 : 0.15 * dur) : 0;
+        float tt = nt.tail ? (0.3 < 0.25 * dur ? 0.3 : 0.25 * dur) : 0;
+        int nv = nt.n - nt.lead - nt.tail;
+        if (nv < 1) nv = 1;
+        float share = (dur - tl - tt) / nv;
+        if (share < 0.01) share = 0.01;
+        float tw = share * (0.15 + 0.85 * VC.morph);
+        if (tw > share) tw = share;
+        if (!(VC.morph > 0.5) && tw > 0.09) tw = 0.09;
+        /* the segments: [hum in] vowels... [hum out], each its own stretch of the note */
+        int nseg = nt.n;
+        int j = 0;
+        float s0 = 0, s1 = 0;
+        for (j = 0; j < nseg; j++) {
+            float len = (nt.lead && j == 0) ? tl : (nt.tail && j == nseg - 1) ? tt : share;
+            s1 = s0 + len;
+            if (t < s1 || j == nseg - 1) break;
+            s0 = s1;
+        }
+        int ca = j, cb = j;
+        float w = 0;
+        if (j > 0 && t < s0 + 0.5 * tw) { ca = j - 1; cb = j; w = 0.5 + (t - s0) / tw; }
+        else if (j < nseg - 1 && t > s1 - 0.5 * tw) { ca = j; cb = j + 1; w = (t - (s1 - 0.5 * tw)) / tw; }
+        if (w < 0) w = 0;
+        if (w > 1) w = 1;
+        w = w * w * (3 - 2 * w);
+        int va = (int)nt.code[ca], vb = (int)nt.code[cb];
+        int ia = type * 80 + va * 10, ib = type * 80 + vb * 10;
+        float nas = (va >= VC_M ? 1 - w : 0) + (vb >= VC_M ? w : 0);
+        /* the formants */
+        for (int b = 0; b < 2; b++) {
+            float sc = VC.size > 0 ? 1 / VC.size : 1;
+            if (b == 1) sc *= 1.015;                       /* the other side of the section: another mouth */
+            for (int k = 0; k < VC_NF; k++) {
+                float f = (vc_form[ia + k] + w * (vc_form[ib + k] - vc_form[ia + k])) * sc;
+                float bw = vc_form[ia + 5 + k] + w * (vc_form[ib + 5 + k] - vc_form[ia + 5 + k]);
+                /* a singer moves the first formant up with a high note (it never sits below the pitch) */
+                if (k == 0 && f < 1.1 * hz) { bw *= 1 + (1.1 * hz - f) / f; f = 1.1 * hz; }
+                vc_c3 c = vc_coef(f, bw, rate);
+                st.A[b * VC_NF + k] = c.A; st.B[b * VC_NF + k] = c.B; st.C[b * VC_NF + k] = c.C;
+            }
+        }
+        /* the nose: a notch (m ~1.1 kHz, n ~1.75 kHz; higher in a smaller head) */
+        st.nasal = nas;
+        if (nas > 0.001) {
+            bool nn = (va == VC_NN && w < 0.5) || (vb == VC_NN && w >= 0.5);
+            vc_c3 z = vc_coef((nn ? 1750 : 1100) * (type >= 2 ? 1.13 : 1), 150, rate);
+            st.zA = 1 / z.A; st.zB = -z.B / z.A; st.zC = -z.C / z.A;
+        }
+        /* the overtone: one harmonic held in a narrow resonance (a tongue shaping it) */
+        if (VC.overtone > 0) {
+            float fo = VC.overtone * hz;
+            if (fo > 0.45 * rate) fo = 0.45 * rate;
+            float r = exp(-VC_PI * 30 / rate);
+            st.oC = -r * r; st.oB = 2 * r * cos(2 * VC_PI * fo / rate); st.oA = (1 - r * r) * 0.5;
+            /* it grows in as the tongue finds it; the source's harmonics fall as 1/k, so k makes it up */
+            st.ot = 2.7 * VC.overtone * (1 - exp(-t / 0.6));
+        }
+        /* louder is brighter; the closed mouth darker */
+        float fc = VC.bright * (700 + 3800 * vel) * (1 - 0.78 * nas);
+        st.tk = 1 - exp(-2 * VC_PI * fc / rate);
+        st.nk = 1 - exp(-2 * VC_PI * 900 / rate);
+        /* the pitches */
+        float into = 1;
+        if (nt.legato_in && v->from_hz > 0) into = exp2(log2(v->from_hz / hz) * exp(-t / (VC.glide > 0.005 ? VC.glide : 0.005)));
+        else into = exp2(-VC.scoop / 1200 * exp(-t / 0.07));
+        float vfade = (t - VC.vib_delay) / 0.5;
+        if (vfade < 0) vfade = 0;
+        if (vfade > 1) vfade = 1;
+        float dk = cdt / 0.45, jk = cdt / 0.012;
+        for (int i = 0; i < n; i++) {
+            rng = vc_xs(rng); st.drift[i] += dk * (VC.drift * 1.7 * vc_u(rng) - st.drift[i]);
+            rng = vc_xs(rng); st.jit[i] += jk * (4.5 * vc_u(rng) - st.jit[i]);
+            st.vph[i] += 2 * VC_PI * st.vrate[i] * cdt;
+            if (st.vph[i] > 2 * VC_PI) st.vph[i] -= 2 * VC_PI;
+            float cents = st.det[i] + st.drift[i] + st.jit[i] + 100 * VC.vibrato * vfade * sin(st.vph[i]);
+            float f = hz * into * exp2(cents / 1200);
+            if (VC.sub > 0) f *= 0.5;                      /* the phase runs at the undertone; see below */
+            st.inc[i] = f / rate;
+            rng = vc_xs(rng);
+            st.amp[i] = vc_env(t - st.delay[i], held, att, rel) * (1 + 0.06 * vc_u(rng));   /* shimmer */
+        }
+    }
+    st.ctr--;
+
+    /* the folds: each singer's buzz */
+    float sl = 0, sr = 0, open = 0;
+    float g = pow(vel, 1.1);
+    for (int i = 0; i < n; i++) {
+        float dt = st.inc[i];
+        st.ph[i] += dt;
+        if (st.ph[i] >= 1) st.ph[i] -= 1;
+        float p = st.ph[i], s;
+        if (VC.sub > 0) {
+            /* the undertone: the period doubled (every other closure weaker, as the monks'
+             * false folds damp it): saws at f and f/2, closing together */
+            float q = p * 2;
+            if (q >= 1) q -= 1;
+            float d2 = dt * 2;
+            float s1 = 2 * q - 1;
+            if (q < d2) { float x = q / d2; s1 -= x + x - x * x - 1; }
+            else if (q > 1 - d2) { float x = (q - 1) / d2; s1 -= x * x + x + x + 1; }
+            float s2 = 2 * p - 1;
+            if (p < dt) { float x = p / dt; s2 -= x + x - x * x - 1; }
+            else if (p > 1 - dt) { float x = (p - 1) / dt; s2 -= x * x + x + x + 1; }
+            s = -((1 - 0.5 * VC.sub) * s1 + 0.9 * VC.sub * s2);
+            p = q;
+        } else {
+            s = 2 * p - 1;
+            if (p < dt) { float x = p / dt; s -= x + x - x * x - 1; }
+            else if (p > 1 - dt) { float x = (p - 1) / dt; s -= x * x + x + x + 1; }
+            s = -s;                                        /* the closing edge: the falling step */
+        }
+        if (i == 0) open = p;
+        float a = st.amp[i] * g;
+        sl += a * st.pl[i] * s; sr += a * st.pr[i] * s;
+    }
+    /* breath: louder while the folds are open, through the same mouth */
+    rng = vc_xs(rng);
+    float nz = vc_u(rng);
+    st.rng = rng;
+    float asp = VC.breath * g * st.amp[0] * (open < 0.6 ? 1 : 0.55) * 0.85;
+    st.nhp += st.nk * (nz - st.nhp);
+    float nh = nz - st.nhp;
+    sl += asp * nh; sr += asp * nh;
+    /* the source's tilt, then the mouth */
+    st.tilt[0] += st.tk * (sl - st.tilt[0]);
+    st.tilt[1] += st.tk * (sr - st.tilt[1]);
+    int banks = n == 1 || VC.width <= 0 ? 1 : 2;
+    float y[2];
+    y[0] = banks == 1 ? 0.7071 * (st.tilt[0] + st.tilt[1]) : st.tilt[0];
+    y[1] = st.tilt[1];
+    for (int b = 0; b < banks; b++) {
+        float x = y[b], src = y[b];
+        for (int k = 0; k < VC_NF; k++) {
+            int ix = b * VC_NF + k;
+            float o = st.A[ix] * x + st.B[ix] * st.y1[ix] + st.C[ix] * st.y2[ix];
+            st.y2[ix] = st.y1[ix]; st.y1[ix] = o;
+            x = o;
+        }
+        float z = st.zA * x + st.zB * st.zx1[b] + st.zC * st.zx2[b];
+        st.zx2[b] = st.zx1[b]; st.zx1[b] = x;
+        if (st.nasal > 0.001) x += st.nasal * (z - x);
+        if (st.ot > 0) {
+            /* the overtone: the tongue and lips make one very narrow resonance that picks out one
+             * harmonic over the rest, whatever the vowel around it (so: from the folds, alongside) */
+            float o = st.oA * (src - st.ox2[b]) + st.oB * st.oy1[b] + st.oC * st.oy2[b];
+            st.ox2[b] = st.ox1[b]; st.ox1[b] = src;
+            st.oy2[b] = st.oy1[b]; st.oy1[b] = o;
+            x += st.ot * o;
+        }
+        y[b] = x;
+    }
+    if (banks == 1) y[1] = y[0] = 0.7071 * y[0];
+    float out = 0.14;
+    return stereo_of(out * y[0], out * y[1]);
+}
+
+/* which notes form a line (one ends where the next starts, and no other note starts there) */
+void vc_lines(vocals *c) {
+    int n = c->count < VC_MAX ? c->count : VC_MAX;
+    int alone[VC_MAX];
+    for (int i = 0; i < n; i++) {
+        c->art[i].legato_in = 0; c->art[i].legato_out = 0;
+        /* a note no other starts with (a line's, not a chord's) */
+        alone[i] = 1;
+        for (int j = 0; j < n; j++) {
+            if (j == i) continue;
+            int d = (int)c->notes.events[i].start - (int)c->notes.events[j].start;
+            if (d <= 30 && d >= -30) { alone[i] = 0; break; }
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        if (!alone[i]) continue;
+        note_event e = c->notes.events[i];
+        int prev = -1;
+        for (int j = 0; j < n; j++) {
+            if (j == i) continue;
+            note_event f = c->notes.events[j];
+            int gap = (int)e.start - (int)(f.start + f.length);
+            if (gap <= 30 && gap >= -60 && f.start < e.start) prev = j;
+        }
+        if (prev >= 0 && alone[prev]) { c->art[i].legato_in = 1; c->art[prev].legato_out = 1; }
+    }
+}
+
+/* The singing, in its room */
+sound vocals_mix(vocals *c) {
+    VC.singers = c->singers; VC.detune = c->detune; VC.spread = c->spread; VC.drift = c->drift;
+    VC.vibrato = c->vibrato; VC.vib_rate = c->vib_rate; VC.vib_delay = c->vib_delay;
+    VC.scoop = c->scoop; VC.glide = c->glide; VC.breath = c->breath; VC.bright = c->bright;
+    VC.size = c->size; VC.sub = c->sub; VC.overtone = c->overtone; VC.morph = c->morph;
+    VC.attack = c->attack > 0.005 ? c->attack : 0.005; VC.release = c->release > 0.01 ? c->release : 0.01;
+    VC.width = c->width;
+    vc_lines(c);
+    int n = c->count < VC_MAX ? c->count : VC_MAX;
+    for (int i = 0; i < n; i++) vc_tab[i] = c->art[i];
+    sound dry = synth(vc_voice, c->notes);
+    dry = fx_eq(dry, EQ_HIGHPASS, c->sub > 0 ? 35 : 60, 0, 0.7);
+    if (c->level_db != 0) dry = sound_gain(dry, c->level_db);
+    if (c->room <= 0) return dry;
+    float size = c->room > 4 ? 0.85 : 0.35 + 0.12 * c->room;
+    return mix(dry, sound_gain(fx_reverb(dry, size, c->room, 0.5, 1), c->room_db));
+}

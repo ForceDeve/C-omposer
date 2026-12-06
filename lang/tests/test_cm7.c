@@ -1111,6 +1111,76 @@ static double peakiness_db(const sound *s, uint32_t a, uint32_t n, double f0, do
 }
 
 /* the kit's controls: cymbals that wash, hats half open, tunings, wires, sympathy, presets */
+/* <vocals>: vowels where they should be, the hum dark, the monks' undertone, an overtone, a section */
+static double hdb(const sound *s, double t0, double hz)
+{
+    return 20 * log10(level_at(s, (uint32_t)(t0 * audio.rate), audio.rate / 4, hz) + 1e-12);
+}
+static void test_vocals(void)
+{
+    const char *src =
+        "#include <vocals>\n"
+        "sound one(int style, string v, note n, float sub, float ot) { tempo(60bpm); vocals c = vocals_new(style, 4b);\n"
+        "    c.singers = 1; c.vibrato = 0; c.drift = 0; c.scoop = 0; c.room = 0; c.width = 0; c.sub = sub; c.overtone = ot;\n"
+        "    sing(&c, 0, 3b, n, 100, v); return vocals_mix(&c); }\n"
+        "sound v_a(void) { return one(VOCALS_SOLO, \"a\", A3, 0, 0); }\n"
+        "sound v_i(void) { return one(VOCALS_SOLO, \"i\", A3, 0, 0); }\n"
+        "sound v_m(void) { return one(VOCALS_HUM, \"m\", A3, 0, 0); }\n"
+        "sound monk(void) { return one(VOCALS_TIBETAN, \"o\", G2, 0.6, 0); }\n"
+        "sound monk0(void) { return one(VOCALS_TIBETAN, \"o\", G2, 0, 0); }\n"
+        "sound monk_ot(void) { return one(VOCALS_TIBETAN, \"o-u\", G2, 0, 10); }\n"
+        "sound section(void) { tempo(60bpm); vocals c = vocals_new(VOCALS_CHOIR, 4b); c.room = 0;\n"
+        "    sing(&c, 0, 2b, D3, 90, \"a\"); sing(&c, 0, 2b, A3, 90, \"a\"); sing(&c, 0, 2b, F#4, 90, \"a\"); return vocals_mix(&c); }\n"
+        "sound solo_dry(void) { tempo(60bpm); vocals c = vocals_new(VOCALS_SOLO, 4b); c.room = 0; sing(&c, 0, 2b, A3, 90, \"a\"); return vocals_mix(&c); }\n"
+        "int words(void) { vocals c = vocals_new(VOCALS_GREGORIAN, 8b); note m[4] = { D3, F3, G3, A3 };\n"
+        "    sing_words(&c, 0, m, 4, 1b, \"glo-ri-am\"); return c.count * 100 + c.art[2].n * 10 + c.art[2].tail; }\n"
+        "int line(void) { tempo(60bpm); vocals c = vocals_new(VOCALS_SOLO, 8b); c.room = 0;\n"
+        "    sing(&c, 0, 1b, C4, 90, \"a\"); sing(&c, 1b, 1b, D4, 90, \"a\");\n"
+        "    sing(&c, 4b, 1b, C4, 90, \"a\"); sing(&c, 4b, 1b, E4, 90, \"a\"); sing(&c, 5b, 1b, F4, 90, \"a\");\n"
+        "    vocals_mix(&c); return c.art[1].legato_in * 100 + c.art[0].legato_out * 10 + c.art[4].legato_in; }\n";
+    cm7_program *p = cm7_compile(src, "vocals.cm7");
+    CHECK(cm7_ok(p), "vocals program: %s", cm7_errors(p));
+    if (!cm7_ok(p)) { cm7_free(p); return; }
+    sound a, b;
+    if (cm7_render(p, "v_a", &a) && cm7_render(p, "v_i", &b)) {
+        double a660 = hdb(&a, 1, 660), i660 = hdb(&b, 1, 660), a1980 = hdb(&a, 1, 1980), i1980 = hdb(&b, 1, 1980);
+        CHECK(a660 > i660 + 10 && (i1980 - i660) > (a1980 - a660) + 20,
+              "an a is open (660 Hz: a %.0f, i %.0f dB), an i is front (1980 over 660 Hz: i %.0f, a %.0f dB)", a660, i660, i1980 - i660, a1980 - a660);
+        sound m;
+        if (cm7_render(p, "v_m", &m)) {
+            double ah = hdb(&a, 1, 2200) - hdb(&a, 1, 220), mh = hdb(&m, 1, 2200) - hdb(&m, 1, 220);
+            CHECK(mh < ah - 15, "a hum is dark (2.2 kHz over the pitch: %.0f dB, an a %.0f dB)", mh, ah);
+            sound_free(&m);
+        } else CHECK(0, "render hum: %s", cm7_last_error(p));
+        sound_free(&a); sound_free(&b);
+    } else CHECK(0, "render vowels: %s", cm7_last_error(p));
+    if (cm7_render(p, "monk", &a) && cm7_render(p, "monk0", &b)) {
+        double s1 = hdb(&a, 1.5, 49) - hdb(&a, 1.5, 98), s0 = hdb(&b, 1.5, 49) - hdb(&b, 1.5, 98);
+        CHECK(s1 > -25 && s0 < -40, "the monks' undertone: an octave under G2 at %.0f dB (none without it: %.0f dB)", s1, s0);
+        sound_free(&a); sound_free(&b);
+    } else CHECK(0, "render monks: %s", cm7_last_error(p));
+    if (cm7_render(p, "monk_ot", &a)) {
+        double top = -1e9;
+        for (int h = 1; h <= 14; h++) { double v = hdb(&a, 2.2, 98 * h); if (v > top) top = v; }
+        double o = hdb(&a, 2.2, 980), lo = hdb(&a, 2.2, 882), hi = hdb(&a, 2.2, 1078);
+        CHECK(o > top - 6 && o > lo + 10 && o > hi + 10, "the 10th harmonic whistles: %.0f dB (loudest %.0f, beside it %.0f, %.0f)", o, top, lo, hi);
+        sound_free(&a);
+    } else CHECK(0, "render overtone: %s", cm7_last_error(p));
+    if (cm7_render(p, "section", &a) && cm7_render(p, "solo_dry", &b)) {
+        double e = 0, d = 0, sd = 0;
+        for (uint32_t i = audio.rate / 2; i < audio.rate * 2 && i < a.frames; i++) { e += a.l[i] * a.l[i] + a.r[i] * a.r[i]; d += (a.l[i] - a.r[i]) * (a.l[i] - a.r[i]); }
+        for (uint32_t i = 0; i < b.frames; i++) sd += fabs(b.l[i] - b.r[i]);
+        bool fin = true;
+        for (uint32_t i = 0; i < a.frames; i++) if (!isfinite(a.l[i]) || !isfinite(a.r[i])) { fin = false; break; }
+        CHECK(fin && e > 0 && d / e > 0.02 && sd == 0, "a section is wide (side/total %.3f), a soloist in the middle (%.3g), all finite", d / (e + 1e-30), sd);
+        sound_free(&a); sound_free(&b);
+    } else CHECK(0, "render section: %s", cm7_last_error(p));
+    double got = 0;
+    CHECK(cm7_call_number(p, "words", &got) && got == 421, "sing_words: 4 notes on 3 syllables, \"am\" sung a then m (%.0f, want 421)", got);
+    CHECK(cm7_call_number(p, "line", &got) && got == 110, "touching notes are a line (legato), a chord isn't (%.0f, want 110)", got);
+    cm7_free(p);
+}
+
 static void test_drum_kit(void)
 {
     const char *src =
@@ -1218,6 +1288,7 @@ int main(void)
     test_drums();
     test_drummer();
     test_drum_kit();
+    test_vocals();
     test_humanize();
     test_convolve();
     test_modal();
