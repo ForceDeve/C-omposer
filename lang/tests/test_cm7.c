@@ -1136,6 +1136,13 @@ static void test_vocals(void)
         "sound lama_dry(void) { tempo(60bpm); vocals c = vocals_new(VOCALS_TIBETAN, 6b); c.echo = 0; sing(&c, 0, 2b, C3, 100, \"a\"); return vocals_mix(&c); }\n"
         "int words(void) { vocals c = vocals_new(VOCALS_GREGORIAN, 8b); note m[4] = { D3, F3, G3, A3 };\n"
         "    sing_words(&c, 0, m, 4, 1b, \"glo-ri-am\"); return c.count * 100 + c.art[2].n * 10 + c.art[2].tail; }\n"
+        "int gabc(void) { tempo(60bpm); vocals c = vocals_new(VOCALS_GREGORIAN, 60b);\n"
+        "    uint32_t e = sing_gabc(&c, 0, \"(c3) VE(e[alt:x])ni(f) Cre(e[ll:1]d)á(e)tor(fe) Spí(h')ri(i)tus,(h.) (;) Men(h)tes(e') tu(f)ó(h)rum(ih) ví(i')si(j)ta :(i.) (:) \"\n"
+        "        \"Im(h)ple(ij) su(hg)pér(fe)na(hi) grá(e')ti(f)a(h.) (;) Quae(gh) tu(f) cre(e[ll:1]d)á(f)sti(fgf) pé(e')cto(d)ra.(e.) (::)\", 1b);\n"
+        "    int ok = c.count == 43 && (int)c.notes.events[0].pitch == 55 && (int)c.notes.events[3].pitch == 53 && (int)c.notes.events[17].pitch == 64\n"
+        "        && c.notes.events[9].length == 2b && (int)c.notes.events[31].pitch == 59 && (int)c.art[31].code[0] == VC_E\n"
+        "        && c.art[10].lead == 1 && c.art[10].tail == 1 && (int)c.art[10].code[1] == VC_E && (int)c.art[2].code[0] == VC_E && (int)c.art[3].code[0] == VC_E;\n"
+        "    return ok * 1000000 + (int)(e / 960); }\n"
         "int line(void) { tempo(60bpm); vocals c = vocals_new(VOCALS_SOLO, 8b); c.room = 0;\n"
         "    sing(&c, 0, 1b, C4, 90, \"a\"); sing(&c, 1b, 1b, D4, 90, \"a\");\n"
         "    sing(&c, 4b, 1b, C4, 90, \"a\"); sing(&c, 4b, 1b, E4, 90, \"a\"); sing(&c, 5b, 1b, F4, 90, \"a\");\n"
@@ -1151,7 +1158,8 @@ static void test_vocals(void)
         sound m;
         if (cm7_render(p, "v_m", &m)) {
             double ah = hdb(&a, 1, 2200) - hdb(&a, 1, 220), mh = hdb(&m, 1, 2200) - hdb(&m, 1, 220);
-            CHECK(mh < ah - 15, "a hum is dark (2.2 kHz over the pitch: %.0f dB, an a %.0f dB)", mh, ah);
+            /* real humming: the harmonics ~30-40 dB under the pitch by 2 kHz (the lips closed) */
+            CHECK(mh < -35 && mh < ah - 8, "a hum is dark (2.2 kHz over the pitch: %.0f dB, an a %.0f dB)", mh, ah);
             sound_free(&m);
         } else CHECK(0, "render hum: %s", cm7_last_error(p));
         sound_free(&a); sound_free(&b);
@@ -1188,6 +1196,8 @@ static void test_vocals(void)
     } else CHECK(0, "render monk: %s", cm7_last_error(p));
     double got = 0;
     CHECK(cm7_call_number(p, "words", &got) && got == 421, "sing_words: 4 notes on 3 syllables, \"am\" sung a then m (%.0f, want 421)", got);
+    /* 43 notes + dots (4) + breaths (0.5 + 1 + 0.5 + 1.5) = 50.5 beats */
+    CHECK(cm7_call_number(p, "gabc", &got) && got == 1000050, "sing_gabc reads Veni Creator: pitches, dots, breaths, Latin vowels (%.0f, want 1000050)", got);
     CHECK(cm7_call_number(p, "line", &got) && got == 110, "touching notes are a line (legato), a chord isn't (%.0f, want 110)", got);
     cm7_free(p);
 }

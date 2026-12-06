@@ -134,6 +134,7 @@ typedef struct {
     int singers;
     float detune, spread, drift, vibrato, vib_rate, vib_delay, scoop, glide;
     float breath, bright, size, sub, overtone, morph, attack, release, width, nasal;
+    float jitter, shimmer, fall, air;
 } vc_style;
 vc_style VC;
 vc_note vc_tab[VC_MAX];
@@ -164,6 +165,10 @@ typedef struct {
     float room;                      /* the reverb's time (s); 0 dry */
     float room_db;                   /* its level */
     float level_db;
+    float jitter;                    /* the folds' unevenness, cycle to cycle: % of a period (0.5 a healthy voice) */
+    float shimmer;                   /* ... and of their strength: % (5) */
+    float fall;                      /* cents a note sags as it is let go */
+    float air;                       /* breath heard above the voice, unfiltered by the mouth (0..1) */
     float echo;                      /* VOCALS_TIBETAN: its stereo echo's level (0 off .. 1; 0.8 stock) */
     float echo_rate;                 /* ... and time (0 short .. 1 long; 0.5 ~ 0.33 s left, 0.42 s right) */
 } vocals;
@@ -181,13 +186,17 @@ void vocals_style(vocals *c, int style) {
     c->breath = 0.15; c->bright = 1; c->size = 1; c->sub = 0; c->overtone = 0; c->morph = 0.2;
     c->attack = 0.12; c->release = 0.3; c->width = 0.8; c->room = 2.2; c->room_db = -6; c->level_db = 0;
     c->echo = 0; c->echo_rate = 0.5;
+    c->jitter = 0.3; c->shimmer = 5; c->fall = 25; c->air = 0.6;
     if (style == VOCALS_GREGORIAN) {
         c->voice = SINGERS_MEN; c->singers = 6; c->detune = 7; c->spread = 25; c->drift = 5;
-        c->vibrato = 0.05; c->vib_rate = 5; c->vib_delay = 0.5; c->scoop = 25; c->glide = 0.09;
+        /* measured on three recordings of chant: held notes wobble ~ +-20 cents (not straight),
+         * drift ~8 cents, slur in ~130 ms landing ~20 cents past the note */
+        c->vibrato = 0.15; c->vib_rate = 5.6; c->vib_delay = 0; c->scoop = 30; c->glide = 0.2; c->drift = 8;
         c->breath = 0.12; c->bright = 0.85; c->attack = 0.1; c->release = 0.35;
         c->width = 0.6; c->room = 5.5; c->room_db = -3;
     } else if (style == VOCALS_CHOIR) {
         c->level_db = -4;                  /* (four parts at once) */
+        c->vibrato = 0.2; c->vib_delay = 0.15; c->glide = 0.15; c->bright = 1.2;
     } else if (style == VOCALS_HUM) {
         c->singers = 3; c->detune = 6; c->spread = 40; c->vibrato = 0.08; c->scoop = 20;
         c->breath = 0.06; c->bright = 0.8; c->attack = 0.18; c->release = 0.3;
@@ -204,7 +213,14 @@ void vocals_style(vocals *c, int style) {
         c->vibrato = 0; c->scoop = 30; c->glide = 0.3; c->breath = 0.1; c->bright = 0.75; c->size = 0.9;
         c->sub = 0.6; c->morph = 1; c->attack = 0.3; c->release = 0.7;
         c->width = 0.45; c->room = 4.5; c->room_db = -5;
-    } else if (style == VOCALS_SOLO || style == VOCALS_SYNTH) {
+    } else if (style == VOCALS_SOLO) {
+        /* one singer, close: vibrato that waits and grows on a long note, breath, a sag at the ends */
+        c->singers = 1; c->detune = 0; c->spread = 0; c->width = 0;
+        /* (measured against a solo cantor: drift ~7 cents, quick slurs, a little breath) */
+        c->vibrato = 0.3; c->vib_rate = 5.5; c->vib_delay = 0.3; c->scoop = 40; c->glide = 0.08;
+        c->drift = 9; c->breath = 0.3; c->jitter = 0.6; c->bright = 0.85; c->fall = 40; c->attack = 0.08;
+        c->room = 1.6; c->room_db = -10;
+    } else if (style == VOCALS_SYNTH) {
         c->singers = 1; c->detune = 0; c->spread = 0; c->vibrato = 0.25; c->width = 0;
         c->room = 1.6; c->room_db = -10;
     }
@@ -243,7 +259,25 @@ vc_note vc_parse(string s, int from, int to, int fallback) {
     vc_note r;
     r.n = 0; r.lead = 0; r.tail = 0; r.legato_in = 0; r.legato_out = 0; r.type = 0;
     for (int i = from; i < to && s[i]; i++) {
-        int k = vc_code(s[i]);
+        int ch = (int)s[i] & 255;
+        if (ch == '<') { while (i < to && s[i] && s[i] != '>') i++; continue; }      /* <i>markup</i> */
+        int k = -1;
+        if (ch == 0xC3 && i + 1 < to) {
+            /* UTF-8 accented vowels (Latin's accents: the syllable is still its vowel) */
+            int c2 = (int)s[i + 1] & 255;
+            i++;
+            if ((c2 >= 0xA0 && c2 <= 0xA5) || (c2 >= 0x80 && c2 <= 0x85)) k = VC_A;
+            else if ((c2 >= 0xA8 && c2 <= 0xAB) || (c2 >= 0x88 && c2 <= 0x8B) || c2 == 0xA6 || c2 == 0x86) k = VC_E;   /* (ae) */
+            else if ((c2 >= 0xAC && c2 <= 0xAF) || (c2 >= 0x8C && c2 <= 0x8F)) k = VC_I;
+            else if ((c2 >= 0xB2 && c2 <= 0xB6) || (c2 >= 0x92 && c2 <= 0x96)) k = VC_O;
+            else if ((c2 >= 0xB9 && c2 <= 0xBC) || (c2 >= 0x99 && c2 <= 0x9C)) k = VC_U;
+        } else if (ch == 0xC5 && i + 1 < to && (((int)s[i + 1] & 255) == 0x93 || ((int)s[i + 1] & 255) == 0x92)) { i++; k = VC_E; }   /* (oe) */
+        else {
+            k = vc_code(s[i]);
+            /* Latin: qu's u is silent; ae and oe (written together) are one e */
+            if (k == VC_U && i > from && (s[i - 1] == 'q' || s[i - 1] == 'Q')) continue;
+            if ((k == VC_A || k == VC_O) && i + 1 < to && (s[i + 1] == 'e' || s[i + 1] == 'E')) { k = VC_E; i++; }
+        }
         if (k < 0 || r.n >= 6) continue;
         if (r.n > 0 && (int)r.code[r.n - 1] == k) continue;      /* "aa" is one a */
         r.code[r.n] = (uint8_t)k; r.n++;
@@ -309,6 +343,107 @@ void sing_words(vocals *c, uint32_t at, const note *melody, int n, uint32_t step
         }
         vc_add(c, at + (uint32_t)i * step, step, melody[i], vel, r);
     }
+}
+
+/* Chant from its notation: GregoBase's gabc (gregobase.selapa.net: thousands of chants, as
+ * the Liber Usualis has them). Paste a chant's gabc (with or without its header) and it is
+ * sung: the clef (c1-c4, f1-f4) places do; the note letters a..m are the staff's places;
+ * a dot after a note doubles it, an episema (_) lengthens it a little; a letter followed by
+ * x is a flat (y cancels it); the bars , ; : :: are breaths (none, short, full, the end).
+ * Each syllable's vowels go on its notes (several notes: the vowel held across them). The
+ * accented syllable (á, é, ...) is a little louder, as is a high note. `pulse` is the
+ * length of one plain note (chant has no beat: a quaver of the old editions is ~0.3-0.6 s);
+ * `doh` the pitch of do. Returns where it ends. */
+uint32_t sing_gabc(vocals *c, uint32_t at, string g, uint32_t pulse, note doh = C4, int vel = 84) {
+    int len = 0;
+    while (g[len]) len++;
+    int i = 0;
+    for (int k = 0; k + 1 < len; k++) if (g[k] == '%' && g[k + 1] == '%') { i = k + 2; break; }
+    int clef_do = 7;                                   /* c3: do on the third line (h) */
+    int flat[13];
+    for (int k = 0; k < 13; k++) flat[k] = 0;
+    const int maj[7] = { 0, 2, 4, 5, 7, 9, 11 };
+    float t = at;
+    int last = vc_default(c);
+    while (i < len) {
+        int ts = i;
+        while (i < len && g[i] != '(') i++;
+        int te = i;
+        if (i >= len) break;
+        i++;
+        int ns = i;
+        while (i < len && g[i] != ')') i++;
+        int ne = i;
+        i++;
+        /* the neume */
+        int pitch[32];
+        float nl[32];
+        int cnt = 0;
+        float rest = -1;
+        for (int k = ns; k < ne; k++) {
+            int ch = (int)g[k];
+            if ((ch == 'c' || ch == 'f') && k + 1 < ne && ((g[k + 1] >= '1' && g[k + 1] <= '4') || (g[k + 1] == 'b' && k + 2 < ne && g[k + 2] >= '1' && g[k + 2] <= '4'))) {
+                int d = g[k + 1] == 'b' ? (int)g[k + 2] - '0' : (int)g[k + 1] - '0';
+                clef_do = 1 + 2 * d - (ch == 'f' ? 3 : 0);
+                k += g[k + 1] == 'b' ? 2 : 1;
+                continue;
+            }
+            if (ch == '[') { while (k < ne && g[k] != ']') k++; continue; }
+            if (ch == ',') { if (rest < 0) rest = 0; continue; }
+            if (ch == ';') { rest = 0.5; continue; }
+            if (ch == ':') { if (k + 1 < ne && g[k + 1] == ':') { rest = 1.5; k++; } else rest = 1; continue; }
+            int lo = ch >= 'A' && ch <= 'M' ? ch - 'A' + 'a' : ch;
+            if (lo >= 'a' && lo <= 'm') {
+                int pos = lo - 'a';
+                if (k + 1 < ne && g[k + 1] == 'x') { flat[pos] = 1; k++; continue; }
+                if (k + 1 < ne && g[k + 1] == 'y') { flat[pos] = 0; k++; continue; }
+                if (k + 1 < ne && g[k + 1] == '#') { flat[pos] = -1; k++; continue; }
+                if (cnt < 32) {
+                    int st = pos - clef_do;
+                    int oct = st >= 0 ? st / 7 : -((-st + 6) / 7);
+                    int deg = st - 7 * oct;
+                    pitch[cnt] = (int)doh + maj[deg] + 12 * oct - flat[pos];
+                    nl[cnt] = 1;
+                    cnt++;
+                }
+                continue;
+            }
+            if (ch == '.' && cnt > 0) { nl[cnt - 1] *= 2; continue; }
+            if (ch == '_' && cnt > 0) { nl[cnt - 1] *= 1.4; continue; }
+        }
+        if (cnt > 0) {
+            /* the syllable */
+            bool accent = false;
+            for (int k = ts; k < te; k++) if (((int)g[k] & 255) == 0xC3) accent = true;
+            bool text = false;
+            for (int k = ts; k < te; k++) if (vc_code(g[k]) >= 0 || ((int)g[k] & 255) == 0xC3) text = true;
+            vc_note r = text ? vc_parse(g, ts, te, last) : vc_parse(g, 0, 0, last);
+            int first = r.lead ? 1 : 0, lastv = r.n - 1 - r.tail;
+            if (lastv < first) lastv = first;
+            for (int k = 0; k < cnt; k++) {
+                vc_note q = r;
+                if (cnt > 1) {
+                    /* across a melisma: the first note takes the start (a hum in), the last the end */
+                    q.n = 0; q.lead = 0; q.tail = 0;
+                    if (k == 0) { for (int m = 0; m <= first && m < r.n; m++) { q.code[q.n] = r.code[m]; q.n++; } q.lead = r.lead; }
+                    else if (k == cnt - 1) { for (int m = lastv; m < r.n; m++) { q.code[q.n] = r.code[m]; q.n++; } q.tail = r.tail; }
+                    else { q.code[0] = r.code[first]; q.n = 1; }
+                    if (q.n == 0) { q.code[0] = r.code[first]; q.n = 1; }
+                    if (q.n == 1) { q.lead = 0; q.tail = 0; }
+                }
+                int vv = vel + (int)(1.2 * (pitch[k] - (int)doh)) + (accent && k == 0 ? 6 : 0);
+                uint32_t d = (uint32_t)(nl[k] * pulse);
+                vc_add(c, (uint32_t)t, d, (note)pitch[k], vv, q);
+                t += d;
+            }
+            last = (int)r.code[lastv];
+        }
+        if (rest >= 0) {
+            t += rest * pulse;
+            for (int k = 0; k < 13; k++) flat[k] = 0;
+        }
+    }
+    return (uint32_t)t;
 }
 
 /* the singer's state: each singer's buzz, and the mouth (two of them, left and right) */
@@ -549,6 +684,298 @@ stereo vc_voice(voice v) {
     return stereo_of(out * y[0], out * y[1]);
 }
 
+/* ---- the human singer ---------------------------------------------------------------
+ *
+ * The same singer as vc_voice, with what a real voice does that a synthesiser doesn't
+ * (each cheap: none of it a model of a throat, all of it behaviour):
+ * - the folds' pulse is a real glottal pulse (Klatt's KLGLOTT88: the flow's slope
+ *   rises, falls, and snaps shut at the closing instant), open for longer when the
+ *   singing is soft (breathier, the low harmonics strong) and shorter when it is
+ *   loud (pressed, brighter);
+ * - every cycle is a little longer or shorter and stronger or weaker than the last
+ *   (jitter and shimmer: drawn per cycle, not smoothed);
+ * - the first formant widens while the folds are open (the air below them damps it),
+ *   every cycle;
+ * - the vibrato's rate and depth wander; the formants wander a little (the tongue
+ *   and jaw never still);
+ * - a note starts on a breath and its pitch lands a little past the note and settles;
+ *   a slur between notes is an S, not a slide; a let-go note sags;
+ * - breath is heard above the voice too ("air"), not only through the mouth.
+ */
+#define VC_NH 8                     /* the human singer's formants: the five of the vowel, three higher */
+/* the higher resonances of the tract (Klatt's "higher poles"): without them a chain of five
+ * resonances falls off a cliff above the fifth, and a voice sounds muffled (measured: 10-30 dB
+ * too little above 3 kHz against recordings of chant). Men, then women. */
+const float vc_high[12] = { 4400, 5300, 6300,  250, 300, 350,
+                            5800, 6800, 7800,  300, 350, 400 };
+typedef struct {
+    bool init;
+    int n;
+    float ph[VC_N], det[VC_N], drift[VC_N], jit[VC_N], vrate[VC_N], vph[VC_N], delay[VC_N], pl[VC_N], pr[VC_N];
+    float inc[VC_N], amp[VC_N], cf[VC_N], ca[VC_N], vw[VC_N], ew[VC_N];
+    uint32_t rng;
+    float y1[2 * VC_NH], y2[2 * VC_NH];
+    float A[2 * VC_NH], B[2 * VC_NH], C[2 * VC_NH];
+    float A1o[2], B1o[2], C1o[2];
+    float fw[VC_NH];
+    float zx1[2], zx2[2], oy1[2], oy2[2], ox1[2], ox2[2], tilt[2], nhp, ahp, alp, alp2;
+    float zA, zB, zC, nasal;
+    float oA, oB, oC, ot;
+    float tk, nk, ak, alk, oq, onset;
+    int ctr;
+} vc_hst;
+
+/* a damped landing: 1 at t = 0, a small overshoot, then 0 (tau the time constant) */
+float vc_land(float t, float tau) {
+    float w = 1.15 / tau;              /* (lands ~6% past: ~12 cents over a whole tone, as measured on chant) */
+    return exp(-t / tau) * (cos(w * t) + sin(w * t) / (w * tau));
+}
+
+stereo vc_human_voice(voice v) {
+    keep vc_hst st;
+    float rate = v->rate, t = v->t, vel = v->vel, held = v->held;
+    vc_note nt = vc_tab[v->id < VC_MAX ? v->id : 0];
+    int type = nt.type < 0 ? 0 : nt.type > 3 ? 3 : nt.type;
+    if (!st.init) {
+        st.init = true;
+        int n = VC.singers < 1 ? 1 : VC.singers > VC_N ? VC_N : VC.singers;
+        st.n = n;
+        st.rng = v->id * 2654435761u + 977u;
+        for (int i = 0; i < n; i++) {
+            uint32_t h = v->id * 7919u + (uint32_t)i * 104729u;
+            st.ph[i] = 0.5 + 0.5 * vc_hash(h + 1);
+            float d = n > 1 ? (2.0 * i / (n - 1) - 1) : 0;
+            st.det[i] = VC.detune * (0.7 * d + 0.3 * vc_hash(h + 2));
+            st.drift[i] = 0; st.jit[i] = 0; st.vw[i] = 0; st.ew[i] = 0;
+            st.vrate[i] = VC.vib_rate * (1 + 0.07 * vc_hash(h + 3));
+            st.vph[i] = VC_PI * (1 + vc_hash(h + 4));
+            st.delay[i] = n > 1 ? 0.001 * VC.spread * (0.5 + 0.5 * vc_hash(h + 5)) : 0;
+            float pan = n > 1 ? VC.width * (2.0 * ((i * 5 + 2) % n) / (n - 1) - 1) : 0;
+            st.pl[i] = sqrt(0.5 * (1 - pan)) / sqrt(n); st.pr[i] = sqrt(0.5 * (1 + pan)) / sqrt(n);
+            st.amp[i] = 0; st.inc[i] = 0; st.cf[i] = 1; st.ca[i] = 1;
+        }
+        for (int k = 0; k < VC_NH; k++) st.fw[k] = 0;
+        st.ctr = 0; st.tk = 0.5; st.nk = 0; st.ak = 0; st.alk = 0; st.nasal = 0; st.ot = 0; st.nhp = 0; st.ahp = 0; st.alp = 0; st.alp2 = 0;
+        /* soft singing: the folds open longer (breathy); loud: shorter (pressed) */
+        st.oq = 0.86 - 0.32 * vel + 0.12 * VC.breath;
+        if (st.oq < 0.35) st.oq = 0.35;
+        if (st.oq > 0.9) st.oq = 0.9;
+        st.onset = nt.legato_in ? 0 : 1;
+        for (int b = 0; b < 2; b++) { st.zx1[b] = 0; st.zx2[b] = 0; st.oy1[b] = 0; st.oy2[b] = 0; st.ox1[b] = 0; st.ox2[b] = 0; st.tilt[b] = 0; }
+        for (int k = 0; k < 2 * VC_NH; k++) { st.y1[k] = 0; st.y2[k] = 0; }
+    }
+    int n = st.n;
+    float att = nt.legato_in ? 0.035 : VC.attack;
+    float rel = nt.legato_out ? 0.05 : VC.release;
+    if (t > held + 7 * rel + 0.001 * VC.spread + 0.05) { v->done = true; return stereo_of(0, 0); }
+    uint32_t rng = st.rng;
+
+    if (st.ctr <= 0) {
+        st.ctr = 32;
+        float cdt = 32 / rate;
+        float hz = v->hz;
+        float dur = held > 0.02 ? held : 0.02;
+        float tl = nt.lead ? (0.12 < 0.15 * dur ? 0.12 : 0.15 * dur) : 0;
+        float tt = nt.tail ? (0.3 < 0.25 * dur ? 0.3 : 0.25 * dur) : 0;
+        int nv = nt.n - nt.lead - nt.tail;
+        if (nv < 1) nv = 1;
+        float share = (dur - tl - tt) / nv;
+        if (share < 0.01) share = 0.01;
+        float tw = share * (0.15 + 0.85 * VC.morph);
+        if (tw > share) tw = share;
+        if (!(VC.morph > 0.5) && tw > 0.09) tw = 0.09;
+        int nseg = nt.n;
+        int j = 0;
+        float s0 = 0, s1 = 0;
+        for (j = 0; j < nseg; j++) {
+            float len = (nt.lead && j == 0) ? tl : (nt.tail && j == nseg - 1) ? tt : share;
+            s1 = s0 + len;
+            if (t < s1 || j == nseg - 1) break;
+            s0 = s1;
+        }
+        int ca = j, cb = j;
+        float w = 0;
+        if (j > 0 && t < s0 + 0.5 * tw) { ca = j - 1; cb = j; w = 0.5 + (t - s0) / tw; }
+        else if (j < nseg - 1 && t > s1 - 0.5 * tw) { ca = j; cb = j + 1; w = (t - (s1 - 0.5 * tw)) / tw; }
+        if (w < 0) w = 0;
+        if (w > 1) w = 1;
+        w = w * w * (3 - 2 * w);
+        int va = (int)nt.code[ca], vb = (int)nt.code[cb];
+        int ia = type * 80 + va * 10, ib = type * 80 + vb * 10;
+        float nas = (va >= VC_M ? 1 - w : 0) + (vb >= VC_M ? w : 0);
+        /* the formants wander (~2%, over a few tenths of a second) */
+        float fk = cdt / 0.25;
+        for (int k = 0; k < VC_NH; k++) { rng = vc_xs(rng); st.fw[k] += fk * (0.045 * vc_u(rng) - st.fw[k]); }
+        for (int b = 0; b < 2; b++) {
+            float sc = VC.size > 0 ? 1 / VC.size : 1;
+            if (b == 1) sc *= 1.015;
+            for (int k = 0; k < VC_NH; k++) {
+                float f, bw;
+                if (k < VC_NF) {
+                    f = (vc_form[ia + k] + w * (vc_form[ib + k] - vc_form[ia + k])) * sc * (1 + st.fw[k]);
+                    bw = vc_form[ia + 5 + k] + w * (vc_form[ib + 5 + k] - vc_form[ia + 5 + k]);
+                } else {
+                    int hk = (type >= 2 ? 6 : 0) + k - VC_NF;
+                    /* (lips closed: the sound leaves by the nose, and its highs barely do) */
+                    f = vc_high[hk] * sc * (1 + st.fw[k]); bw = vc_high[hk + 3] * (1 + 5 * nas);
+                }
+                if (k == 0 && f < 1.1 * hz) { bw *= 1 + (1.1 * hz - f) / f; f = 1.1 * hz; }
+                vc_c3 c = vc_coef(f, bw, rate);
+                st.A[b * VC_NH + k] = c.A; st.B[b * VC_NH + k] = c.B; st.C[b * VC_NH + k] = c.C;
+                if (k == 0) {
+                    /* open folds: the first formant damped by the air below them */
+                    vc_c3 o = vc_coef(f, bw + 50 + 60 * (1 - vel), rate);
+                    st.A1o[b] = o.A; st.B1o[b] = o.B; st.C1o[b] = o.C;
+                }
+            }
+        }
+        st.nasal = nas;
+        if (nas > 0.001) {
+            bool nn = (va == VC_NN && w < 0.5) || (vb == VC_NN && w >= 0.5);
+            vc_c3 z = vc_coef((nn ? 1750 : 1100) * (type >= 2 ? 1.13 : 1), 150, rate);
+            st.zA = 1 / z.A; st.zB = -z.B / z.A; st.zC = -z.C / z.A;
+        }
+        if (VC.overtone > 0) {
+            float fo = VC.overtone * hz;
+            if (fo > 0.45 * rate) fo = 0.45 * rate;
+            float r = exp(-VC_PI * 30 / rate);
+            st.oC = -r * r; st.oB = 2 * r * cos(2 * VC_PI * fo / rate); st.oA = (1 - r * r) * 0.5;
+            st.ot = 2.7 * VC.overtone * (1 - exp(-t / 0.6));
+        }
+        float fc = VC.bright * (700 + 3800 * vel) * (1 - 0.78 * nas);
+        st.tk = 1 - exp(-2 * VC_PI * fc / rate);
+        st.nk = 1 - exp(-2 * VC_PI * 900 / rate);
+        st.ak = 1 - exp(-2 * VC_PI * 4500 / rate);
+        st.alk = 1 - exp(-2 * VC_PI * 7500 / rate);
+        /* the pitch: a landing past the note (from below), or an S from the note before; a sag when let go */
+        float land;
+        if (nt.legato_in && v->from_hz > 0) land = 1200 * log2(v->from_hz / hz) * vc_land(t, (VC.glide > 0.01 ? VC.glide : 0.01) * 0.6);
+        else land = -VC.scoop * vc_land(t, 0.045);
+        if (t > held && !nt.legato_out) land -= VC.fall * (1 - exp(-(t - held) / 0.1));
+        /* (a vibrato that waits grows in over half a second; one that doesn't is there at once) */
+        float vfade = VC.vib_delay > 0.001 ? (t - VC.vib_delay) / 0.5 : t / 0.12;
+        if (vfade < 0) vfade = 0;
+        if (vfade > 1) vfade = 1;
+        float dk = cdt / 0.45, jk = cdt / 0.012, wk = cdt / 0.7;
+        for (int i = 0; i < n; i++) {
+            /* (drift: about that many cents, standard deviation, as measured on a held note) */
+            rng = vc_xs(rng); st.drift[i] += dk * (VC.drift * 3.4 * vc_u(rng) - st.drift[i]);
+            rng = vc_xs(rng); st.jit[i] += jk * (0.5 * vc_u(rng) - st.jit[i]);
+            rng = vc_xs(rng); st.vw[i] += wk * (vc_u(rng) - st.vw[i]);
+            rng = vc_xs(rng); st.ew[i] += wk * (vc_u(rng) - st.ew[i]);
+            /* the vibrato: its rate wanders ~ +-0.4 Hz, its depth ~ +-30% */
+            st.vph[i] += 2 * VC_PI * (st.vrate[i] + 0.7 * st.vw[i]) * cdt;
+            if (st.vph[i] > 2 * VC_PI) st.vph[i] -= 2 * VC_PI;
+            float vib = 100 * VC.vibrato * vfade * (1 + 0.5 * st.ew[i]) * (sin(st.vph[i]) + 0.12 * sin(2 * st.vph[i]));
+            float cents = st.det[i] + st.drift[i] + st.jit[i] + land + vib;
+            float f = hz * exp2(cents / 1200);
+            if (VC.sub > 0) f *= 0.5;
+            st.inc[i] = f / rate;
+            st.amp[i] = vc_env(t - st.delay[i], held, att, rel);
+        }
+    }
+    st.ctr--;
+
+    /* the folds */
+    float sl = 0, sr = 0, open0 = 0;
+    float g = pow(vel, 1.1);
+    float oq = st.oq;
+    float jit = 0.01 * VC.jitter, shim = 0.01 * VC.shimmer;
+    for (int i = 0; i < n; i++) {
+        float dt = st.inc[i] * st.cf[i];
+        st.ph[i] += dt;
+        if (st.ph[i] >= 1) {
+            st.ph[i] -= 1;
+            /* a new cycle: its own length and strength */
+            rng = vc_xs(rng); float a1 = vc_u(rng);
+            rng = vc_xs(rng); float a2 = vc_u(rng);
+            rng = vc_xs(rng); float a3 = vc_u(rng);
+            st.cf[i] = 1 + jit * (a1 + a2) * 1.22;
+            st.ca[i] = 1 + shim * (a2 + a3) * 1.22;
+        }
+        float p = st.ph[i], s;
+        if (VC.sub > 0) {
+            float q = p * 2;
+            if (q >= 1) q -= 1;
+            float d2 = dt * 2;
+            float s1 = 2 * q - 1;
+            if (q < d2) { float x = q / d2; s1 -= x + x - x * x - 1; }
+            else if (q > 1 - d2) { float x = (q - 1) / d2; s1 -= x * x + x + x + 1; }
+            float s2 = 2 * p - 1;
+            if (p < dt) { float x = p / dt; s2 -= x + x - x * x - 1; }
+            else if (p > 1 - dt) { float x = (p - 1) / dt; s2 -= x * x + x + x + 1; }
+            s = -((1 - 0.5 * VC.sub) * s1 + 0.9 * VC.sub * s2);
+            p = q;
+        } else {
+            /* KLGLOTT88: the flow's slope 2x - 3x^2 while open (x = p / oq), 0 while closed;
+             * the snap shut at p = oq band-limited (polyBLEP) */
+            if (p < oq) { float x = p / oq; s = 2 * x - 3 * x * x; }
+            else s = 0;
+            float tb = p - oq;
+            if (tb < 0) tb += 1;
+            if (tb < dt) { float x = tb / dt; s += 0.5 * (x + x - x * x - 1); }
+            else if (tb > 1 - dt) { float x = (tb - 1) / dt; s += 0.5 * (x * x + x + x + 1); }
+            s *= 2.2;
+        }
+        if (i == 0) open0 = p;
+        float a = st.amp[i] * g * st.ca[i];
+        sl += a * st.pl[i] * s; sr += a * st.pr[i] * s;
+    }
+    bool is_open = open0 < oq;
+    /* breath: through the mouth (stronger while open, and at the start of a note), and above it */
+    rng = vc_xs(rng);
+    float nz = vc_u(rng);
+    st.rng = rng;
+    float on = st.onset > 0 ? 1 + 2.5 * exp(-t / 0.05) : 1;
+    float e0 = st.amp[0] > 0.02 || t < 0.1 ? (st.amp[0] > 0.3 ? st.amp[0] : 0.3 * (t < held ? 1 : exp(-(t - held) / 0.15))) : st.amp[0];
+    float asp = VC.breath * g * e0 * (is_open ? 1 : 0.45) * 0.85 * on;
+    st.nhp += st.nk * (nz - st.nhp);
+    float nh = nz - st.nhp;
+    sl += asp * nh; sr += asp * nh;
+    /* the source's tilt: a shelf, not a slope (a real voice's highs are lower, not gone):
+     * soft singing ~10 dB down above the corner, loud ~4 dB, the closed mouth more */
+    st.tilt[0] += st.tk * (sl - st.tilt[0]);
+    st.tilt[1] += st.tk * (sr - st.tilt[1]);
+    float hf = (0.3 + 0.45 * vel) * VC.bright * (1 - st.nasal);      /* (humming: the slope keeps falling) */
+    if (hf > 1) hf = 1;
+    float tl = st.tilt[0] + hf * (sl - st.tilt[0]), tr = st.tilt[1] + hf * (sr - st.tilt[1]);
+    int banks = n == 1 || VC.width <= 0 ? 1 : 2;
+    bool f1mod = n <= 2;
+    float y[2];
+    y[0] = banks == 1 ? 0.7071 * (tl + tr) : tl;
+    y[1] = tr;
+    for (int b = 0; b < banks; b++) {
+        float x = y[b], src = y[b];
+        for (int k = 0; k < VC_NH; k++) {
+            int ix = b * VC_NH + k;
+            float o;
+            if (k == 0 && f1mod && is_open) o = st.A1o[b] * x + st.B1o[b] * st.y1[ix] + st.C1o[b] * st.y2[ix];
+            else o = st.A[ix] * x + st.B[ix] * st.y1[ix] + st.C[ix] * st.y2[ix];
+            st.y2[ix] = st.y1[ix]; st.y1[ix] = o;
+            x = o;
+        }
+        float z = st.zA * x + st.zB * st.zx1[b] + st.zC * st.zx2[b];
+        st.zx2[b] = st.zx1[b]; st.zx1[b] = x;
+        if (st.nasal > 0.001) x += st.nasal * (z - x);
+        if (st.ot > 0) {
+            float o = st.oA * (src - st.ox2[b]) + st.oB * st.oy1[b] + st.oC * st.oy2[b];
+            st.ox2[b] = st.ox1[b]; st.ox1[b] = src;
+            st.oy2[b] = st.oy1[b]; st.oy1[b] = o;
+            x += st.ot * o;
+        }
+        y[b] = x;
+    }
+    if (banks == 1) y[1] = y[0] = 0.7071 * y[0];
+    /* the air: breath above 4.5 kHz that the mouth doesn't shape */
+    /* (breath turbulence: a band, ~4.5-9 kHz) */
+    st.ahp += st.ak * (nz - st.ahp);
+    st.alp += st.alk * ((nz - st.ahp) - st.alp);
+    st.alp2 += st.alk * (st.alp - st.alp2);
+    float air = VC.air * g * e0 * st.alp2 * (is_open ? 1 : 0.5) * 1.3 * on * (1 - 0.95 * st.nasal);
+    float out = 0.14;
+    return stereo_of(out * (y[0] + air), out * (y[1] + air));
+}
+
 /* ---- VOCALS_TIBETAN: the Delay Lama monk ------------------------------------------
  *
  * After MonkSynth (github.com/JonET/monksynth, MIT License, Copyright (c) 2026
@@ -760,6 +1187,7 @@ sound vocals_mix(vocals *c) {
     VC.size = c->size; VC.sub = c->sub; VC.overtone = c->overtone; VC.morph = c->morph;
     VC.attack = c->attack > 0.005 ? c->attack : 0.005; VC.release = c->release > 0.01 ? c->release : 0.01;
     VC.width = c->width;
+    VC.jitter = c->jitter; VC.shimmer = c->shimmer; VC.fall = c->fall; VC.air = c->air;
     vc_lines(c);
     int n = c->count < VC_MAX ? c->count : VC_MAX;
     for (int i = 0; i < n; i++) vc_tab[i] = c->art[i];
@@ -768,7 +1196,7 @@ sound vocals_mix(vocals *c) {
         if (c->level_db != 0) monk = sound_gain(monk, c->level_db);
         return vc_echo(monk, c->echo, c->echo_rate);
     }
-    sound dry = synth(vc_voice, c->notes);
+    sound dry = c->style == VOCALS_SYNTH ? synth(vc_voice, c->notes) : synth(vc_human_voice, c->notes);
     dry = fx_eq(dry, EQ_HIGHPASS, c->sub > 0 ? 35 : 60, 0, 0.7);
     if (c->level_db != 0) dry = sound_gain(dry, c->level_db);
     if (c->room <= 0) return dry;

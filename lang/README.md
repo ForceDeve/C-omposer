@@ -164,21 +164,45 @@ An electric hears the string where its pickups sit, through the coil. Measured: 
 
 ```c
 #include <vocals>
-vocals c = vocals_new(VOCALS_GREGORIAN, 16b);
-note line[7] = { D3, F3, G3, A3, A3, G3, A3 };
-sing_words(&c, 0, line, 7, 1b, "ky-ri-e e-le-i-son");   /* the vowels of the words, one syllable a note */
-sing(&c, 7b, 3b, A3, 84, "on");                          /* a note: o, closing to a hummed n */
-play(vocals_mix(&c));                                    /* the singers, in their room */
+vocals c = vocals_new(VOCALS_GREGORIAN, 32b);
+sing_gabc(&c, 0, "(c3) VE(e)ni(f) Cre(ed)á(e)tor(fe) Spí(h')ri(i)tus,(h.) (;) ...", 0.5b);   /* a chant from its notation */
+note line[4] = { D3, F3, G3, A3 };
+sing_words(&c, 32b, line, 4, 1b, "al-le-lu-ia");     /* the vowels of the words, one syllable a note */
+sing(&c, 36b, 3b, A3, 84, "on");                     /* a note: o, closing to a hummed n */
+play(vocals_mix(&c));                                /* the singers, in their room */
 ```
 
-- **Styles:** `VOCALS_GREGORIAN` (a schola of men, nearly straight, a stone church), `VOCALS_CHOIR` (four parts: each note goes to bass, tenor, alto or soprano by its pitch), `VOCALS_HUM`, `VOCALS_TIBETAN` (deep monks; `c.sub` the undertone an octave down, `c.overtone = 10` a harmonic whistling above it), `VOCALS_SOLO`.
-- **Vowels:** `a e i o u @` (the "uh" of "sofa") and the hums `m n`. A string glides through them across the note (`"o-a"`); an `m`/`n` before the vowel hums in, after it hums out. `sing_words` keeps only the vowels of the syllables, and `_` holds the vowel before over another note.
-- **Everything is a field** you can set after the style: `voice` (`SINGERS_AUTO / MEN / WOMEN`, or one `SINGER_BASS … SINGER_SOPRANO`), `singers` (1–8 a note), `detune`, `spread` (ms), `drift`, `vibrato` (semitones), `vib_rate`, `vib_delay`, `scoop`, `glide`, `breath`, `bright`, `size`, `morph` (vowels change quickly or glide over the whole note), `attack`, `release`, `width`, `room` (s), `room_db`, `level_db`.
-- **How it works:** a source and a filter, the behaviour rather than a throat. The vocal folds are a band-limited buzz with breath noise. The mouth is five formant resonances in a row, from sung-vowel measurements for each voice type, and the nose is a notch. Most of the realism is in the pitch: a scoop into the note, vibrato that waits and then grows, drift, and a cycle-to-cycle tremble; louder singing is brighter. Notes that touch in a line are slurred.
-- **Sections are cheap:** each singer is only a source, with their own detune, drift, vibrato and late entry, and they share one mouth (two, for left and right). A choir costs little more than a solo: the demo's four-part choir renders 27 s in 2.6 s.
-- **Measured (tests):** an "a" is open (660 Hz) and an "i" is front (1980 Hz); the hum is ≥15 dB darker than an "a"; the undertone sits within 25 dB of the pitch; a 10th-harmonic overtone is within 6 dB of the loudest harmonic and 10 dB over its neighbours.
+- **Styles:**
+  - `VOCALS_GREGORIAN`: a schola of men.
+  - `VOCALS_CHOIR`: four parts; each note goes to bass, tenor, alto or soprano by its pitch.
+  - `VOCALS_HUM`.
+  - `VOCALS_SOLO`: one singer, close.
+  - `VOCALS_THROAT`: deep monks; `c.sub` is the undertone an octave down, and `c.overtone = 10` makes that harmonic whistle above it.
+  - `VOCALS_TIBETAN`: the cartoon monk of the 2002 Delay Lama plugin, as MonkSynth remade it (MIT, credited in the library). It isn't realistic: it has its own sound, made of grains, with a slide between joined notes and a two-tap echo (`c.echo`, `c.echo_rate`).
+  - `VOCALS_SYNTH`: the first version's singer, clean and a little robotic.
+- **Vowels:** `a e i o u @` (the "uh" of "sofa") and the hums `m n`. A string glides through them across the note (`"o-a"`). An `m` or `n` before the vowel hums in, and after it hums out. `sing_words` keeps only the vowels of the syllables, and `_` holds the vowel before over another note.
+- **`sing_gabc`** sings GregoBase's notation (gregobase.selapa.net): clefs, note letters, dots, episemas, flats and bars as breaths. Latin syllables become their vowels: accents, æ/œ and the silent u of "qu" are handled, and the accented syllable is sung a little louder.
+- **Every setting is a field** you can set after the style: `voice` (`SINGERS_AUTO / MEN / WOMEN`, or one `SINGER_BASS … SINGER_SOPRANO`), `singers` (1–8 a note), `detune`, `spread` (ms), `drift` (cents), `vibrato` (semitones), `vib_rate`, `vib_delay` (0: there at once), `scoop`, `glide`, `fall` (the sag of a let-go note), `breath`, `air`, `jitter` and `shimmer` (cycle to cycle, %), `bright`, `size`, `morph`, `attack`, `release`, `width`, `room` (s), `room_db`, `level_db`.
+- **How the singers work:** a source and a filter that emulate behaviour rather than model a throat:
+  - The folds are a real glottal pulse (KLGLOTT88). It is open longer when soft (breathy) and shorter when loud (pressed), and every cycle varies a little in length and strength.
+  - The mouth is the vowel's five formants plus the tract's higher resonances, and the first formant widens while the folds are open. The nose is a notch.
+  - The breath goes through the mouth, plus a band of air above it.
+  - The vibrato's rate and depth wander, and so do the formants. A note lands slightly past its pitch, a slur is an S-curve, and a let-go note sags.
+- **Calibrated against recordings:** three recordings of chant, from Wikimedia Commons, measured with the same analysis as the renders:
+  - pitch: wobble on held notes (~±20 cents in about half of them), slow drift (~8 cents), slur time and overshoot;
+  - the vocal-fold pulse (H1−H2) and breathiness (harmonics-to-noise);
+  - the spectrum by band.
 
-`demo/vocals.cm7` has each style: `gregorian`, `choir`, `hum`, `tibetan`, `overtone`, `solo`.
+  The first version was 10–30 dB too dark above 1.5 kHz and sang chant almost straight.
+- **Sections are cheap:** each singer is only a source, with their own detune, drift, vibrato and late entry, and they share one mouth (two, for left and right). The demo's four-part choir renders 27 s in under 3 s.
+- **Measured (tests):**
+  - an "a" is open and an "i" is front;
+  - a hum's harmonics are 35 dB down by 2.2 kHz;
+  - the undertone and the overtone work;
+  - the monk's "a" sits on its formants, and its echo is in stereo;
+  - `sing_gabc` reads Veni Creator note for note.
+
+`demo/vocals.cm7` has each style: `gregorian` (Veni Creator Spiritus, from GregoBase's gabc), `choir`, `hum`, `tibetan`, `throat`, `overtone`, `solo`, `synth`.
 
 ### `humanize()` (always there)
 

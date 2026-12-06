@@ -1,7 +1,7 @@
 /*
  * vocals.cm7 — the singers of <vocals>, each on its own.
  *
- *   ▶ gregorian    a schola of men: "Kyrie eleison", in D dorian, in a stone church
+ *   ▶ gregorian    a schola of men: "Veni Creator Spiritus" from its notation, in a stone church
  *   ▶ choir        a mixed choir, four parts, on "a" and "o"
  *   ▶ hum          humming: a tune over a hummed chord
  *   ▶ tibetan      the Delay Lama monk: a sliding line, vowels sweeping, the echo
@@ -10,23 +10,18 @@
  *   ▶ solo         one singer, a line on the words "a-ve ma-ri-a"
  *   ▶ synth        the same line on the synthesised singer
  *
- * (The melodies are new; the texts are the old Latin ones.)
+ * (The Gregorian is the real chant; the other melodies are new.)
  */
 #include <vocals>
 
+/* "Veni Creator Spiritus" (hymn, mode 8), its first verse as the Liber Usualis has it (p. 885):
+ * the gabc is GregoBase's (chant 2923), pasted as it is */
 sound gregorian(void) { //viz
-    tempo(76bpm);
-    vocals c = vocals_new(VOCALS_GREGORIAN, 40b);
-    /* free rhythm, written as beats; a phrase's last note held */
-    note k1[7] = { D3, F3, G3, A3, A3, G3, A3 };
-    sing_words(&c, 0, k1, 7, 1b, "ky-ri-e e-le-i-son");
-    sing(&c, 7b, 3b, A3, 84, "on");
-    note k2[8] = { A3, C4, A3, G3, F3, G3, E3, D3 };
-    sing_words(&c, 11b, k2, 8, 1b, "ky-ri-e _ e-le-i-son");
-    sing(&c, 19b, 4b, D3, 80, "on");
-    note k3[9] = { D3, E3, F3, G3, A3, G3, F3, E3, D3 };
-    sing_words(&c, 24b, k3, 9, 1b, "ky-ri-e e-le-i-son _ _");
-    sing(&c, 33b, 5b, D3, 78, "o-n");
+    tempo(54bpm);
+    vocals c = vocals_new(VOCALS_GREGORIAN, 32b);
+    sing_gabc(&c, 0, "(c3) VE(e[alt:Hic genuflectitur.])ni(f) Cre(e[ll:1]d)á(e)tor(fe) Spí(h')ri(i)tus,(h.) (;) "
+                     "Men(h)tes(e') tu(f)ó(h)rum(ih) ví(i')si(j)ta :(i.) (:) Im(h)ple(ij) su(hg)pér(fe)na(hi) grá(e')ti(f)a(h.) (;) "
+                     "Quae(gh) tu(f) cre(e[ll:1]d)á(f)sti(fgf) pé(e')cto(d)ra.(e.) (::)", 0.5b);
     return vocals_mix(&c);
 }
 
