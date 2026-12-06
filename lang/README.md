@@ -176,24 +176,15 @@ play(vocals_mix(&c));                                /* the singers, in their ro
   - `VOCALS_GREGORIAN`: a schola of men.
   - `VOCALS_CHOIR`: four parts; each note goes to bass, tenor, alto or soprano by its pitch.
   - `VOCALS_HUM`.
-  - `VOCALS_SOLO`: one singer, close.
+  - `VOCALS_SOLO`: one singer, close (for now the same singer as `VOCALS_SYNTH`).
   - `VOCALS_THROAT`: deep monks; `c.sub` is the undertone an octave down, and `c.overtone = 10` makes that harmonic whistle above it.
   - `VOCALS_TIBETAN`: the cartoon monk of the 2002 Delay Lama plugin, as MonkSynth remade it (MIT, credited in the library). It isn't realistic: it has its own sound, made of grains, with a slide between joined notes and a two-tap echo (`c.echo`, `c.echo_rate`).
   - `VOCALS_SYNTH`: the first version's singer, clean and a little robotic.
 - **Vowels:** `a e i o u @` (the "uh" of "sofa") and the hums `m n`. A string glides through them across the note (`"o-a"`). An `m` or `n` before the vowel hums in, and after it hums out. `sing_words` keeps only the vowels of the syllables, and `_` holds the vowel before over another note.
 - **`sing_gabc`** sings GregoBase's notation (gregobase.selapa.net): clefs, note letters, dots, episemas, flats and bars as breaths. Latin syllables become their vowels: accents, æ/œ and the silent u of "qu" are handled, and the accented syllable is sung a little louder.
 - **Every setting is a field** you can set after the style: `voice` (`SINGERS_AUTO / MEN / WOMEN`, or one `SINGER_BASS … SINGER_SOPRANO`), `singers` (1–8 a note), `detune`, `spread` (ms), `drift` (cents), `vibrato` (semitones), `vib_rate`, `vib_delay` (0: there at once), `scoop`, `glide`, `fall` (the sag of a let-go note), `breath`, `air`, `jitter` and `shimmer` (cycle to cycle, %), `bright`, `size`, `morph`, `attack`, `release`, `width`, `room` (s), `room_db`, `level_db`.
-- **How the singers work:** a source and a filter that emulate behaviour rather than model a throat:
-  - The folds are a real glottal pulse (KLGLOTT88). It is open longer when soft (breathy) and shorter when loud (pressed), and every cycle varies a little in length and strength.
-  - The mouth is the vowel's five formants plus the tract's higher resonances, and the first formant widens while the folds are open. The nose is a notch.
-  - The breath goes through the mouth, plus a band of air above it.
-  - The vibrato's rate and depth wander, and so do the formants. A note lands slightly past its pitch, a slur is an S-curve, and a let-go note sags.
-- **Calibrated against recordings:** three recordings of chant, from Wikimedia Commons, measured with the same analysis as the renders:
-  - pitch: wobble on held notes (~±20 cents in about half of them), slow drift (~8 cents), slur time and overshoot;
-  - the vocal-fold pulse (H1−H2) and breathiness (harmonics-to-noise);
-  - the spectrum by band.
-
-  The first version was 10–30 dB too dark above 1.5 kHz and sang chant almost straight.
+- **How the singers work:** a buzz through the vowel's formants, with a notch for the nose. Each singer has their own detune, drift, vibrato and late entry.
+- **`c.human = 1`** (experimental, off by default) switches to a second singer. It has a real glottal pulse, cycle-to-cycle `jitter`/`shimmer`, the tract's higher resonances, a `fall` at the ends and band-limited `air`. It was tuned to measurements of chant recordings, but by ear it added static and sounded more robotic, so it stays opt-in until A/B listening shows which parts help.
 - **Sections are cheap:** each singer is only a source, with their own detune, drift, vibrato and late entry, and they share one mouth (two, for left and right). The demo's four-part choir renders 27 s in under 3 s.
 - **Measured (tests):**
   - an "a" is open and an "i" is front;

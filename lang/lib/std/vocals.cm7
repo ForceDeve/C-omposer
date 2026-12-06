@@ -165,6 +165,7 @@ typedef struct {
     float room;                      /* the reverb's time (s); 0 dry */
     float room_db;                   /* its level */
     float level_db;
+    int human;                       /* 1: the experimental singer (and the four fields below); 0 the stock one */
     float jitter;                    /* the folds' unevenness, cycle to cycle: % of a period (0.5 a healthy voice) */
     float shimmer;                   /* ... and of their strength: % (5) */
     float fall;                      /* cents a note sags as it is let go */
@@ -186,17 +187,15 @@ void vocals_style(vocals *c, int style) {
     c->breath = 0.15; c->bright = 1; c->size = 1; c->sub = 0; c->overtone = 0; c->morph = 0.2;
     c->attack = 0.12; c->release = 0.3; c->width = 0.8; c->room = 2.2; c->room_db = -6; c->level_db = 0;
     c->echo = 0; c->echo_rate = 0.5;
-    c->jitter = 0.3; c->shimmer = 5; c->fall = 25; c->air = 0.6;
+    /* the experimental singer (c.human = 1): off by default until it's proven by ear */
+    c->human = 0; c->jitter = 0.3; c->shimmer = 5; c->fall = 25; c->air = 0.6;
     if (style == VOCALS_GREGORIAN) {
         c->voice = SINGERS_MEN; c->singers = 6; c->detune = 7; c->spread = 25; c->drift = 5;
-        /* measured on three recordings of chant: held notes wobble ~ +-20 cents (not straight),
-         * drift ~8 cents, slur in ~130 ms landing ~20 cents past the note */
-        c->vibrato = 0.15; c->vib_rate = 5.6; c->vib_delay = 0; c->scoop = 30; c->glide = 0.2; c->drift = 8;
+        c->vibrato = 0.05; c->vib_rate = 5; c->vib_delay = 0.5; c->scoop = 25; c->glide = 0.09;
         c->breath = 0.12; c->bright = 0.85; c->attack = 0.1; c->release = 0.35;
         c->width = 0.6; c->room = 5.5; c->room_db = -3;
     } else if (style == VOCALS_CHOIR) {
         c->level_db = -4;                  /* (four parts at once) */
-        c->vibrato = 0.2; c->vib_delay = 0.15; c->glide = 0.15; c->bright = 1.2;
     } else if (style == VOCALS_HUM) {
         c->singers = 3; c->detune = 6; c->spread = 40; c->vibrato = 0.08; c->scoop = 20;
         c->breath = 0.06; c->bright = 0.8; c->attack = 0.18; c->release = 0.3;
@@ -213,14 +212,8 @@ void vocals_style(vocals *c, int style) {
         c->vibrato = 0; c->scoop = 30; c->glide = 0.3; c->breath = 0.1; c->bright = 0.75; c->size = 0.9;
         c->sub = 0.6; c->morph = 1; c->attack = 0.3; c->release = 0.7;
         c->width = 0.45; c->room = 4.5; c->room_db = -5;
-    } else if (style == VOCALS_SOLO) {
-        /* one singer, close: vibrato that waits and grows on a long note, breath, a sag at the ends */
-        c->singers = 1; c->detune = 0; c->spread = 0; c->width = 0;
-        /* (measured against a solo cantor: drift ~7 cents, quick slurs, a little breath) */
-        c->vibrato = 0.3; c->vib_rate = 5.5; c->vib_delay = 0.3; c->scoop = 40; c->glide = 0.08;
-        c->drift = 9; c->breath = 0.3; c->jitter = 0.6; c->bright = 0.85; c->fall = 40; c->attack = 0.08;
-        c->room = 1.6; c->room_db = -10;
-    } else if (style == VOCALS_SYNTH) {
+    } else if (style == VOCALS_SOLO || style == VOCALS_SYNTH) {
+        /* (for now the solo is the first version's singer: its successor is being A/B'd) */
         c->singers = 1; c->detune = 0; c->spread = 0; c->vibrato = 0.25; c->width = 0;
         c->room = 1.6; c->room_db = -10;
     }
@@ -1196,7 +1189,7 @@ sound vocals_mix(vocals *c) {
         if (c->level_db != 0) monk = sound_gain(monk, c->level_db);
         return vc_echo(monk, c->echo, c->echo_rate);
     }
-    sound dry = c->style == VOCALS_SYNTH ? synth(vc_voice, c->notes) : synth(vc_human_voice, c->notes);
+    sound dry = c->human ? synth(vc_human_voice, c->notes) : synth(vc_voice, c->notes);
     dry = fx_eq(dry, EQ_HIGHPASS, c->sub > 0 ? 35 : 60, 0, 0.7);
     if (c->level_db != 0) dry = sound_gain(dry, c->level_db);
     if (c->room <= 0) return dry;
