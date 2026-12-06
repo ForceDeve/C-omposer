@@ -1126,12 +1126,14 @@ static void test_vocals(void)
         "sound v_a(void) { return one(VOCALS_SOLO, \"a\", A3, 0, 0); }\n"
         "sound v_i(void) { return one(VOCALS_SOLO, \"i\", A3, 0, 0); }\n"
         "sound v_m(void) { return one(VOCALS_HUM, \"m\", A3, 0, 0); }\n"
-        "sound monk(void) { return one(VOCALS_TIBETAN, \"o\", G2, 0.6, 0); }\n"
-        "sound monk0(void) { return one(VOCALS_TIBETAN, \"o\", G2, 0, 0); }\n"
-        "sound monk_ot(void) { return one(VOCALS_TIBETAN, \"o-u\", G2, 0, 10); }\n"
+        "sound monk(void) { return one(VOCALS_THROAT, \"o\", G2, 0.6, 0); }\n"
+        "sound monk0(void) { return one(VOCALS_THROAT, \"o\", G2, 0, 0); }\n"
+        "sound monk_ot(void) { return one(VOCALS_THROAT, \"o-u\", G2, 0, 10); }\n"
         "sound section(void) { tempo(60bpm); vocals c = vocals_new(VOCALS_CHOIR, 4b); c.room = 0;\n"
         "    sing(&c, 0, 2b, D3, 90, \"a\"); sing(&c, 0, 2b, A3, 90, \"a\"); sing(&c, 0, 2b, F#4, 90, \"a\"); return vocals_mix(&c); }\n"
         "sound solo_dry(void) { tempo(60bpm); vocals c = vocals_new(VOCALS_SOLO, 4b); c.room = 0; sing(&c, 0, 2b, A3, 90, \"a\"); return vocals_mix(&c); }\n"
+        "sound lama(void) { tempo(60bpm); vocals c = vocals_new(VOCALS_TIBETAN, 6b); sing(&c, 0, 2b, C3, 100, \"a\"); return vocals_mix(&c); }\n"
+        "sound lama_dry(void) { tempo(60bpm); vocals c = vocals_new(VOCALS_TIBETAN, 6b); c.echo = 0; sing(&c, 0, 2b, C3, 100, \"a\"); return vocals_mix(&c); }\n"
         "int words(void) { vocals c = vocals_new(VOCALS_GREGORIAN, 8b); note m[4] = { D3, F3, G3, A3 };\n"
         "    sing_words(&c, 0, m, 4, 1b, \"glo-ri-am\"); return c.count * 100 + c.art[2].n * 10 + c.art[2].tail; }\n"
         "int line(void) { tempo(60bpm); vocals c = vocals_new(VOCALS_SOLO, 8b); c.room = 0;\n"
@@ -1175,6 +1177,15 @@ static void test_vocals(void)
         CHECK(fin && e > 0 && d / e > 0.02 && sd == 0, "a section is wide (side/total %.3f), a soloist in the middle (%.3g), all finite", d / (e + 1e-30), sd);
         sound_free(&a); sound_free(&b);
     } else CHECK(0, "render section: %s", cm7_last_error(p));
+    if (cm7_render(p, "lama", &a) && cm7_render(p, "lama_dry", &b)) {
+        /* MonkSynth's a: formants at 800 and 1150 Hz (C3's 6th and 9th harmonics) over the rest */
+        double h6 = hdb(&b, 1, 130.81 * 6), h9 = hdb(&b, 1, 130.81 * 9), h3 = hdb(&b, 1, 130.81 * 3), h14 = hdb(&b, 1, 130.81 * 14);
+        double tail = rms_db(&a, 2.2, 2.6), dry_tail = rms_db(&b, 2.2, 2.6), lmr = 0;
+        for (uint32_t i = (uint32_t)(2.1 * audio.rate); i < (uint32_t)(2.6 * audio.rate) && i < a.frames; i++) lmr += fabs(a.l[i] - a.r[i]);
+        CHECK(h6 > h3 + 10 && h9 > h14 + 20 && tail > dry_tail + 40 && lmr > 0,
+              "the monk's a sits on 800/1150 Hz (%.0f, %.0f vs %.0f, %.0f dB) and echoes after the note, left and right apart (%.0f vs %.0f dB)", h6, h9, h3, h14, tail, dry_tail);
+        sound_free(&a); sound_free(&b);
+    } else CHECK(0, "render monk: %s", cm7_last_error(p));
     double got = 0;
     CHECK(cm7_call_number(p, "words", &got) && got == 421, "sing_words: 4 notes on 3 syllables, \"am\" sung a then m (%.0f, want 421)", got);
     CHECK(cm7_call_number(p, "line", &got) && got == 110, "touching notes are a line (legato), a chord isn't (%.0f, want 110)", got);

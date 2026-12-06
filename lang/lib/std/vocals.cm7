@@ -14,9 +14,12 @@
  *   VOCALS_GREGORIAN  a schola of men in unison, sung almost straight, in a stone church
  *   VOCALS_CHOIR      a mixed choir: each note sung by a section, bass to soprano by its pitch
  *   VOCALS_HUM        closed-mouth humming ("mmm")
- *   VOCALS_TIBETAN    a few monks, very deep: an undertone an octave down (sub), an
- *                     overtone that can whistle above it (overtone: which harmonic)
+ *   VOCALS_TIBETAN    the cartoon monk of the 2002 Delay Lama plugin, as remade by
+ *                     MonkSynth: not realistic, its own sound (grains, a slide, an echo)
+ *   VOCALS_THROAT     throat-singing monks: very deep, an undertone an octave down (sub),
+ *                     an overtone that can whistle above it (overtone: which harmonic)
  *   VOCALS_SOLO       one plain singer
+ *   VOCALS_SYNTH      a synthesised singer (vowels on a buzz: clean, a little robotic)
  *
  * Vowels: a e i o u, @ (the "uh" of "sofa"), and the hums m n. A string of
  * them is sung across the note ("o-a": o, then a); an m or n before the first
@@ -50,6 +53,8 @@
 #define VOCALS_HUM       2
 #define VOCALS_TIBETAN   3
 #define VOCALS_SOLO      4
+#define VOCALS_THROAT    5
+#define VOCALS_SYNTH     6
 
 /* who sings a note (vocals.voice) */
 #define SINGERS_AUTO   (-1)          /* by its pitch: bass, tenor, alto, soprano */
@@ -159,6 +164,8 @@ typedef struct {
     float room;                      /* the reverb's time (s); 0 dry */
     float room_db;                   /* its level */
     float level_db;
+    float echo;                      /* VOCALS_TIBETAN: its stereo echo's level (0 off .. 1; 0.8 stock) */
+    float echo_rate;                 /* ... and time (0 short .. 1 long; 0.5 ~ 0.33 s left, 0.42 s right) */
 } vocals;
 
 /* 0..1 -> -1..1, the same for the same number */
@@ -173,6 +180,7 @@ void vocals_style(vocals *c, int style) {
     c->vibrato = 0.18; c->vib_rate = 5.4; c->vib_delay = 0.25; c->scoop = 40; c->glide = 0.07;
     c->breath = 0.15; c->bright = 1; c->size = 1; c->sub = 0; c->overtone = 0; c->morph = 0.2;
     c->attack = 0.12; c->release = 0.3; c->width = 0.8; c->room = 2.2; c->room_db = -6; c->level_db = 0;
+    c->echo = 0; c->echo_rate = 0.5;
     if (style == VOCALS_GREGORIAN) {
         c->voice = SINGERS_MEN; c->singers = 6; c->detune = 7; c->spread = 25; c->drift = 5;
         c->vibrato = 0.05; c->vib_rate = 5; c->vib_delay = 0.5; c->scoop = 25; c->glide = 0.09;
@@ -185,11 +193,18 @@ void vocals_style(vocals *c, int style) {
         c->breath = 0.06; c->bright = 0.8; c->attack = 0.18; c->release = 0.3;
         c->width = 0.5; c->room = 1.4; c->room_db = -10;
     } else if (style == VOCALS_TIBETAN) {
+        /* the monk's own settings (MonkSynth's defaults): one voice, 0.2 st of vibrato at 5-7 Hz,
+         * a slide of ~23 semitones a second between joined notes, aspiration 0.5, no room: the echo */
+        c->voice = SINGER_BASS; c->singers = 1; c->detune = 0; c->spread = 0; c->drift = 0;
+        c->vibrato = 0.2; c->vib_rate = 6; c->vib_delay = 0; c->scoop = 0; c->glide = 0.5;
+        c->breath = 0.5; c->size = 1; c->morph = 1; c->attack = 0; c->release = 0;
+        c->width = 0; c->room = 0; c->echo = 0.8; c->echo_rate = 0.5;
+    } else if (style == VOCALS_THROAT) {
         c->voice = SINGER_BASS; c->singers = 3; c->detune = 5; c->spread = 70; c->drift = 9;
         c->vibrato = 0; c->scoop = 30; c->glide = 0.3; c->breath = 0.1; c->bright = 0.75; c->size = 0.9;
         c->sub = 0.6; c->morph = 1; c->attack = 0.3; c->release = 0.7;
         c->width = 0.45; c->room = 4.5; c->room_db = -5;
-    } else if (style == VOCALS_SOLO) {
+    } else if (style == VOCALS_SOLO || style == VOCALS_SYNTH) {
         c->singers = 1; c->detune = 0; c->spread = 0; c->vibrato = 0.25; c->width = 0;
         c->room = 1.6; c->room_db = -10;
     }
@@ -534,6 +549,181 @@ stereo vc_voice(voice v) {
     return stereo_of(out * y[0], out * y[1]);
 }
 
+/* ---- VOCALS_TIBETAN: the Delay Lama monk ------------------------------------------
+ *
+ * After MonkSynth (github.com/JonET/monksynth, MIT License, Copyright (c) 2026
+ * Jonathan Taylor), the open remake of AudioNerdz' Delay Lama (2002): its sound,
+ * written again here from its description (FOF synthesis, Xavier Rodet's, IRCAM).
+ * Every pitch period starts a grain, 20 ms long: three sines that start together
+ * at the formants and die away at their bandwidths, plus two short bright sines
+ * (the aspiration), under a window that rises in 1.8 ms, holds to 13 ms and falls
+ * (not quite to zero: its "open tail"). The grains overlap and add. The vowel is a
+ * place on one line, u - o - a - e - i, its three formants a smooth curve along it,
+ * so a vowel that moves passes through the ones between (the monk's "uuoaa").
+ * The pitch slides between joined notes at 12/(glide + 0.01) semitones a second and
+ * wobbles 0.2 semitones at 5-7 Hz (the rate wandering every ~0.1 s).
+ *
+ *   Permission is hereby granted, free of charge, to any person obtaining a copy
+ *   of this software and associated documentation files (the "Software"), to deal
+ *   in the Software without restriction, including without limitation the rights
+ *   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ *   copies of the Software, and to permit persons to whom the Software is
+ *   furnished to do so, subject to the following conditions: The above copyright
+ *   notice and this permission notice shall be included in all copies or
+ *   substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS",
+ *   WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+ *   THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+ *   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+ *   FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+ *   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR
+ *   THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+#define VC_G 24                     /* grains at once (a 20 ms grain, a period down to ~1 ms) */
+#define VC_W 2048                   /* the window, sample by sample (20 ms at up to ~100 kHz) */
+const float vc_mf1[5] = { 280, 450, 800, 350, 270 };     /* u o a e i (as MonkSynth's line runs) */
+const float vc_mf2[5] = { 600, 800, 1150, 2000, 2140 };
+const float vc_mf3[5] = { 2240, 2830, 2900, 2800, 2950 };
+const float vc_mbw[3] = { 32.5, 47.5, 62.5 };
+
+typedef struct {
+    bool init;
+    float win[VC_W];
+    int wn;
+    int age[VC_G];
+    float re[VC_G * 5], im[VC_G * 5], cr[VC_G * 5], ci[VC_G * 5];
+    float dk[5];
+    float semi, vib_ph, vib_hz, vib_left;
+    int since;
+    uint32_t rng;
+} vc_monk_st;
+
+/* a vowel's place on the monk's line */
+float vc_place(int code) {
+    if (code == VC_U || code == VC_M || code == VC_NN) return 0;
+    if (code == VC_O) return 0.25;
+    if (code == VC_E) return 0.75;
+    if (code == VC_I) return 1;
+    return 0.5;                     /* a, @ */
+}
+/* the formant at a place: Catmull-Rom through the five vowels (ends doubled) */
+float vc_curve(const float *p, float x) {
+    if (x < 0) x = 0;
+    if (x > 1) x = 1;
+    float u = x * 4;
+    int s = (int)u;
+    if (s > 3) s = 3;
+    float t = u - s;
+    float p0 = p[s > 0 ? s - 1 : 0], p1 = p[s], p2 = p[s + 1], p3 = p[s + 2 < 5 ? s + 2 : 4];
+    return 0.5 * (2 * p1 + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t + (-p0 + 3 * p1 - 3 * p2 + p3) * t * t * t);
+}
+
+stereo vc_monk_voice(voice v) {
+    keep vc_monk_st st;
+    float rate = v->rate, t = v->t, held = v->held;
+    vc_note nt = vc_tab[v->id < VC_MAX ? v->id : 0];
+    float target = 69 + 12 * log2(v->hz / 440);
+    if (!st.init) {
+        st.init = true;
+        int wn = (int)(0.02 * rate);
+        if (wn > VC_W) wn = VC_W;
+        st.wn = wn;
+        float al = 0.0018 * rate, rs = 0.013 * rate, rl = 0.007 * rate;
+        for (int i = 0; i < wn; i++)
+            st.win[i] = i < al ? 0.5 * (1 - cos(VC_PI * i / al)) : i < rs ? 1 : 0.5 * (1 - cos(VC_PI * (rl + i) / rl));
+        for (int g = 0; g < VC_G; g++) st.age[g] = -1;
+        for (int k = 0; k < 3; k++) st.dk[k] = exp(-VC_PI * vc_mbw[k] / rate);
+        st.dk[3] = exp(-150 * VC_PI / rate); st.dk[4] = exp(-175 * VC_PI / rate);
+        st.semi = nt.legato_in && v->from_hz > 0 ? 69 + 12 * log2(v->from_hz / 440) : target;
+        st.since = 1 << 30;
+        st.rng = 12345 + v->id * 7919u;
+        st.vib_ph = 0; st.vib_left = 0; st.vib_hz = 6;
+    }
+    if (t > held + 0.03) { v->done = true; return stereo_of(0, 0); }
+    /* the slide */
+    float g = VC.glide;
+    if (g <= 0.001) st.semi = target;
+    else {
+        float step = 12 / ((g + 0.01) * rate);
+        float d = target - st.semi;
+        if (d > -0.2 && d < 0.2) st.semi = target;
+        else st.semi += d > 0 ? step : -step;
+    }
+    /* the wobble: 5-7 Hz, a new rate every ~0.1 s */
+    st.vib_left -= 1;
+    if (st.vib_left <= 0) {
+        st.rng = st.rng * 1103515245u + 12345u;
+        float u = ((st.rng >> 16) & 0x7FFF) / 32768.0;
+        st.vib_hz = VC.vib_rate * (5 + 2 * u) / 6;
+        st.vib_left = 4586.0 / 44100.0 * rate;
+    }
+    st.vib_ph += 2 * VC_PI * st.vib_hz / rate;
+    if (st.vib_ph > 2 * VC_PI) st.vib_ph -= 2 * VC_PI;
+    float hz = 440 * exp2((st.semi + VC.vibrato * sin(st.vib_ph) - 69) / 12);
+    /* a new grain each period (while the note is held) */
+    st.since++;
+    int period = (int)(rate / hz);
+    if (period < 1) period = 1;
+    if (t < held && st.since >= period) {
+        st.since = 0;
+        int g0 = -1;
+        for (int k = 0; k < VC_G; k++) if (st.age[k] < 0) { g0 = k; break; }
+        if (g0 >= 0) {
+            /* the vowel now: its place moves across the note through the vowels given */
+            int nseg = nt.n > 0 ? nt.n : 1;
+            float dur = held > 0.02 ? held : 0.02;
+            float u = t / dur * nseg - 0.5;
+            if (u < 0) u = 0;
+            if (u > nseg - 1) u = nseg - 1;
+            int i0 = (int)u;
+            int i1 = i0 + 1 < nseg ? i0 + 1 : i0;
+            float x = vc_place((int)nt.code[i0]) + (u - i0) * (vc_place((int)nt.code[i1]) - vc_place((int)nt.code[i0]));
+            float sc = VC.size > 0 ? VC.size : 1;
+            float f[5];
+            f[0] = vc_curve(vc_mf1, x) * sc; f[1] = vc_curve(vc_mf2, x) * sc; f[2] = vc_curve(vc_mf3, x) * sc;
+            f[3] = rate * 0.5 > 4951 ? 4951 : 0.4 * rate; f[4] = 3802;
+            for (int k = 0; k < 5; k++) {
+                float w = 2 * VC_PI * f[k] / rate;
+                st.cr[g0 * 5 + k] = st.dk[k] * cos(w); st.ci[g0 * 5 + k] = st.dk[k] * sin(w);
+                st.re[g0 * 5 + k] = 1; st.im[g0 * 5 + k] = 0;
+            }
+            st.age[g0] = 0;
+        }
+    }
+    /* the grains, added */
+    float y = 0, asp = VC.breath;
+    for (int k = 0; k < VC_G; k++) {
+        int a = st.age[k];
+        if (a < 0) continue;
+        float s3 = 0, sa = 0;
+        for (int m = 0; m < 5; m++) {
+            int ix = k * 5 + m;
+            float r = st.re[ix], i = st.im[ix];
+            if (m < 3) s3 += i; else sa += i;
+            st.re[ix] = r * st.cr[ix] - i * st.ci[ix];
+            st.im[ix] = r * st.ci[ix] + i * st.cr[ix];
+        }
+        y += (s3 + asp * sa) * st.win[a];
+        a++;
+        st.age[k] = a < st.wn ? a : -1;
+    }
+    /* louder low (as MonkSynth: 2 - note/72), quieter high */
+    float comp = 2 - (target) / 72;
+    if (comp < 0.1) comp = 0.1;
+    if (comp > 3) comp = 3;
+    float o = 0.11 * comp * v->vel * y;
+    return stereo_of(o, o);
+}
+
+/* MonkSynth's echo: two taps, ~0.33 s left and ~0.42 s right, fed back by half the mix */
+sound vc_echo(sound dry, float amount, float rate) {
+    if (amount <= 0) return dry;
+    float sc = 0.1 + 1.9 * rate;
+    uint32_t tl = (uint32_t)(SECONDS(1) * 13653.0 / 44100.0 * sc), tr = (uint32_t)(SECONDS(1) * 17570.0 / 44100.0 * sc);
+    sound l = fx_delay(sound_pan(dry, -1), tl, 0.5 * amount, 1, amount);
+    sound r = fx_delay(sound_pan(dry, 1), tr, 0.5 * amount, 1, amount);
+    return mix(l, r);
+}
+
 /* which notes form a line (one ends where the next starts, and no other note starts there) */
 void vc_lines(vocals *c) {
     int n = c->count < VC_MAX ? c->count : VC_MAX;
@@ -573,6 +763,11 @@ sound vocals_mix(vocals *c) {
     vc_lines(c);
     int n = c->count < VC_MAX ? c->count : VC_MAX;
     for (int i = 0; i < n; i++) vc_tab[i] = c->art[i];
+    if (c->style == VOCALS_TIBETAN) {
+        sound monk = synth(vc_monk_voice, c->notes);
+        if (c->level_db != 0) monk = sound_gain(monk, c->level_db);
+        return vc_echo(monk, c->echo, c->echo_rate);
+    }
     sound dry = synth(vc_voice, c->notes);
     dry = fx_eq(dry, EQ_HIGHPASS, c->sub > 0 ? 35 : 60, 0, 0.7);
     if (c->level_db != 0) dry = sound_gain(dry, c->level_db);

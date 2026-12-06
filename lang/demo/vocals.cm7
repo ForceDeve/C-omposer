@@ -4,9 +4,11 @@
  *   ▶ gregorian    a schola of men: "Kyrie eleison", in D dorian, in a stone church
  *   ▶ choir        a mixed choir, four parts, on "a" and "o"
  *   ▶ hum          humming: a tune over a hummed chord
- *   ▶ tibetan      monks: a deep drone with the undertone, vowels turning slowly
+ *   ▶ tibetan      the Delay Lama monk: a sliding line, vowels sweeping, the echo
+ *   ▶ throat       throat-singing monks: a deep drone with the undertone
  *   ▶ overtone     the same drone, the 8th, 10th and 12th harmonics whistling above it
  *   ▶ solo         one singer, a line on the words "a-ve ma-ri-a"
+ *   ▶ synth        the same line on the synthesised singer
  *
  * (The melodies are new; the texts are the old Latin ones.)
  */
@@ -63,9 +65,22 @@ sound hum(void) { //viz
     return mix(vocals_mix(&pad), vocals_mix(&tune));
 }
 
+/* the monk: joined notes slide, each note's vowels sweep through the ones between */
 sound tibetan(void) { //viz
+    tempo(96bpm);
+    vocals c = vocals_new(VOCALS_TIBETAN, 36b);
+    note n[12] = { C3, C3, D#3, F3, G3, F3, D#3, C3, A#2, C3, G2, C3 };
+    const string vw[12] = { "u-a", "a", "o-a", "a-e", "a-i", "e-a", "a-o", "o-u", "u-a", "a-e-i", "i-a-o", "o-u" };
+    const float len[12] = { 2, 1, 1, 2, 3, 1, 1, 2, 2, 2, 3, 6 };
+    uint32_t at = 0;
+    for (int i = 0; i < 12; i++) { uint32_t l = (uint32_t)(len[i] * 960); sing(&c, at, l, n[i], 100, vw[i]); at += l; }
+    return vocals_mix(&c);
+}
+
+/* throat-singing monks: a drone, the undertone an octave down */
+sound throat(void) { //viz
     tempo(60bpm);
-    vocals c = vocals_new(VOCALS_TIBETAN, 30b);
+    vocals c = vocals_new(VOCALS_THROAT, 30b);
     sing(&c, 0, 8b, G2, 92, "o-a-o");
     sing(&c, 8b, 8b, G2, 96, "u-o-a");
     sing(&c, 16b, 4b, F2, 92, "a-o");
@@ -78,7 +93,7 @@ sound overtone(void) { //viz
     sound out = sound_silence(0);
     const float h[3] = { 8, 10, 12 };
     for (int i = 0; i < 3; i++) {
-        vocals c = vocals_new(VOCALS_TIBETAN, 9b);
+        vocals c = vocals_new(VOCALS_THROAT, 9b);
         c.singers = 1; c.overtone = h[i]; c.width = 0;
         sing(&c, 0, 7b, G2, 92, "o-u");
         out = then(out, vocals_mix(&c));
@@ -89,6 +104,18 @@ sound overtone(void) { //viz
 sound solo(void) { //viz
     tempo(70bpm);
     vocals c = vocals_new(VOCALS_SOLO, 20b);
+    note line[8] = { G3, A3, B3, D4, C4, B3, A3, G3 };
+    sing_words(&c, 0, line, 8, 1b, "a-ve ma-ri-a _ _ _");
+    sing(&c, 8b, 4b, A3, 84, "a");
+    note line2[6] = { B3, C4, D4, E4, D4, B3 };
+    sing_words(&c, 12b, line2, 6, 1b, "gra-ti-a ple-na _");
+    sing(&c, 18b, 2b, G3, 80, "a");
+    return vocals_mix(&c);
+}
+
+sound synth(void) { //viz
+    tempo(70bpm);
+    vocals c = vocals_new(VOCALS_SYNTH, 20b);
     note line[8] = { G3, A3, B3, D4, C4, B3, A3, G3 };
     sing_words(&c, 0, line, 8, 1b, "a-ve ma-ri-a _ _ _");
     sing(&c, 8b, 4b, A3, 84, "a");
